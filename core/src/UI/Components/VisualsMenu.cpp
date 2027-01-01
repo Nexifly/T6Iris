@@ -4480,7 +4480,6 @@ namespace IWXMVM::UI
         // the kinds, side by side as far as they fit (the rest go on the next row: all of them can be reached)
         {
             const float rightEdge = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
-            float previousRight = 0.0f;
             const auto& presets = WeatherPresets();
             for (std::size_t i = 0; i < presets.size(); ++i)
             {
@@ -4501,7 +4500,6 @@ namespace IWXMVM::UI
                     changed = true;
                     NameChange(std::format("set the weather to {}", presets[i].name), presets[i].name);
                 }
-                previousRight = ImGui::GetItemRectMax().x;
                 ImGui::SetItemTooltip("%s", presets[i].tip);
             }
             ImGui::Dummy(ImVec2(0.0f, 2.0f));

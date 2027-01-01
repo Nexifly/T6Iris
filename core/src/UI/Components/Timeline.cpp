@@ -1,9 +1,9 @@
 #include "StdInclude.hpp"
 #include "Timeline.hpp"
-#include "TimelineSlip.hpp"
-#include "FaceSpeedPlot.hpp"
-#include "../ClipEdits.hpp"
-#include "../RippleAcrossTracks.hpp"
+#include "Nexifly/UI/Components/TimelineSlip.hpp"
+#include "Nexifly/UI/Components/FaceSpeedPlot.hpp"
+#include "Nexifly/UI/ClipEdits.hpp"
+#include "Nexifly/UI/RippleAcrossTracks.hpp"
 #include "Nexifly/Components/ActorClipTimingBatch.hpp"
 
 #include "UI/Theme.hpp"

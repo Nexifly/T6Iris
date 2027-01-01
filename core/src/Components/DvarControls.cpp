@@ -1,6 +1,6 @@
 #include "StdInclude.hpp"
 #include "DvarControls.hpp"
-#include "GameFogLook.hpp"
+#include "Nexifly/Components/GameFogLook.hpp"
 #include "D3D11.hpp"
 
 #include "Events.hpp"

@@ -1,7 +1,7 @@
 #include "StdInclude.hpp"
 #include "KeyframeManager.hpp"
 #include "DollyAim.hpp"
-#include "DollyAimFollow.hpp"
+#include "Nexifly/Components/DollyAimFollow.hpp"
 
 #include "Resources.hpp"
 #include "Utilities/MathUtils.hpp"

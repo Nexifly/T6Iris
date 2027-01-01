@@ -8,7 +8,7 @@
 
 #include "UI/ImGuiEx/ImGuiExtensions.hpp"
 #include "Mod.hpp"
-#include "../ShotReview.hpp"
+#include "Nexifly/UI/ShotReview.hpp"
 #include "D3D9.hpp"
 #ifdef IRIS_RT
 #include "D3D11.hpp"

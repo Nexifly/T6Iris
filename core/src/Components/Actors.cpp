@@ -9,14 +9,14 @@
 #include "nlohmann/json.hpp"
 
 #include "ActorLogic.hpp"
-#include "ActorClipTimingBatch.hpp"
-#include "RushStockGroup.hpp"
+#include "Nexifly/Components/ActorClipTimingBatch.hpp"
+#include "Nexifly/Components/RushStockGroup.hpp"
 #include "KillstreakLogic.hpp"
 #include "LightLogic.hpp"
 #include "Lights.hpp"
 #include "PropLogic.hpp"
-#include "PropAssemblyScene.hpp"
-#include "PropSurfaceBasis.hpp"
+#include "Nexifly/Components/PropAssemblyScene.hpp"
+#include "Nexifly/Components/PropSurfaceBasis.hpp"
 #include "Props.hpp"
 #include "Utilities/MathUtils.hpp"
 

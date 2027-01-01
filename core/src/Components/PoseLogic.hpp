@@ -3,7 +3,7 @@
 #include "Types/AnimationPose.hpp"
 
 #include <span>
-#include "FaceChannelLogic.hpp"
+#include "Nexifly/Components/FaceChannelLogic.hpp"
 
 namespace IWXMVM::PoseLogic
 {

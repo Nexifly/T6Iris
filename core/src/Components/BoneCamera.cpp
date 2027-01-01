@@ -1,6 +1,6 @@
 #include "StdInclude.hpp"
 #include "BoneCamera.hpp"
-#include "BoneLensLink.hpp"
+#include "Nexifly/Components/BoneLensLink.hpp"
 
 #include "Mod.hpp"
 #include "Events.hpp"

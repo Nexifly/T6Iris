@@ -1,6 +1,6 @@
 #include "StdInclude.hpp"
 #include "Preferences.hpp"
-#include "WorkspacePicker.hpp"
+#include "Nexifly/UI/Components/WorkspacePicker.hpp"
 
 #include "IconsFontAwesome6.h"
 #include "UI/Theme.hpp"

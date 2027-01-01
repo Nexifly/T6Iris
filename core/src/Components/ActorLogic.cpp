@@ -7,9 +7,9 @@
 #include <complex>
 
 #include "CharacterLogic.hpp"
-#include "ClipClock.hpp"
-#include "ClipRateArchive.hpp"
-#include "ClipTakeArchive.hpp"
+#include "Nexifly/Components/ClipClock.hpp"
+#include "Nexifly/Components/ClipRateArchive.hpp"
+#include "Nexifly/Components/ClipTakeArchive.hpp"
 #include "KillstreakLogic.hpp"
 #include "LightLogic.hpp"
 #include "TransitionLogic.hpp"

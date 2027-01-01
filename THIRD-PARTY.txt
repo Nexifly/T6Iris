@@ -1,13 +1,13 @@
-T6Iris 1.4.4
+T6Iris 1.5.2
 Credits and Third-Party Notices
 ================================
 
 Upstream projects
 -----------------
-T6Iris is based on Censoreeddd's T6Iris 1.4.2 (c608a39), which builds on
+T6Iris is based on Censoreeddd's T6Iris 1.5.1 (0acb110), which builds on
 Iris Studio by yerbisonline and IWXMVM by reallyluckyy. This release is an
 unofficial fork. The plugin is distributed under GNU GPL version 3;
-see the included LICENSE and T6Iris-1.4.4-Source.zip.
+see the included LICENSE and T6Iris-1.5.2-Source.zip.
 
   T6Iris       https://github.com/Censoreeddd/T6Iris
   Iris Studio  https://github.com/yerbisonline/IrisStudio
@@ -43,7 +43,7 @@ They do not list additional files installed by this update.
 
 * Redacted is the required Black Ops II host. ReShade is a separate,
   optional effects runtime. Neither runtime is included.
-* FFmpeg supports video encoding. Upstream T6Iris 1.4.2 uses a GPLv3
+* FFmpeg supports video encoding. Upstream T6Iris 1.5.1 uses a GPLv3
   build by Gyan Doshi.
   https://ffmpeg.org/ | https://github.com/FFmpeg/FFmpeg
   https://www.gyan.dev/ffmpeg/builds/ | https://github.com/GyanD/codexffmpeg

@@ -5,7 +5,7 @@
 #include "CaptureOutputDirectory.hpp"
 #include "CaptureFileName.hpp"
 #include "FFmpegLog.hpp"
-#include "CapturePreflight.hpp"
+#include "Nexifly/Components/CapturePreflight.hpp"
 #include "TakeRecipe.hpp"
 #include "Components/Actors.hpp"
 #include "Components/CameraManager.hpp"

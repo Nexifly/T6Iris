@@ -1,6 +1,6 @@
 #include "StdInclude.hpp"
 #include "MenuBar.hpp"
-#include "WorkspacePicker.hpp"
+#include "Nexifly/UI/Components/WorkspacePicker.hpp"
 
 #include "Version.hpp"
 #include "Mod.hpp"

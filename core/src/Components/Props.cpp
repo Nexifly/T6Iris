@@ -1,8 +1,8 @@
 #include "StdInclude.hpp"
 #include "Props.hpp"
-#include "PropAssemblyScene.hpp"
-#include "RushStockGroup.hpp"
-#include "VectorAxisMigration.hpp"
+#include "Nexifly/Components/PropAssemblyScene.hpp"
+#include "Nexifly/Components/RushStockGroup.hpp"
+#include "Nexifly/Components/VectorAxisMigration.hpp"
 
 #include "Actors.hpp"
 #include "Events.hpp"

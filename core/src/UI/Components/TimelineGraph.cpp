@@ -1,6 +1,6 @@
 #include "StdInclude.hpp"
 #include "TimelineGraph.hpp"
-#include "TimelineValueScale.hpp"
+#include "Nexifly/UI/Components/TimelineValueScale.hpp"
 
 #include "UI/Theme.hpp"
 

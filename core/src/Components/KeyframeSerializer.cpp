@@ -1,11 +1,11 @@
 #include "StdInclude.hpp"
 #include "KeyframeSerializer.hpp"
-#include "BoneLensLink.hpp"
-#include "KeyReadValidation.hpp"
+#include "Nexifly/Components/BoneLensLink.hpp"
+#include "Nexifly/Components/KeyReadValidation.hpp"
 #include "LensFlare.hpp"
 #include "Tracking.hpp"
 #include "ProjectEffects.hpp"
-#include "ReplayTimelineOwnership.hpp"
+#include "Nexifly/Components/ReplayTimelineOwnership.hpp"
 
 #include "nlohmann/json.hpp"
 

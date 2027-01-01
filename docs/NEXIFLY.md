@@ -1,6 +1,6 @@
 # Nexifly layer on T6Iris
 
-This branch is upstream T6Iris 1.5.1 (`upstream/t6-phase2` at `0acb1107`) plus the Nexifly 1.4.4 features. The version string is `1.5.1-nexifly`: the plugin is the 1.5.1 upstream base with the Nexifly layer on top. The owner's 1.4.4 source lived only in the `v1.4.4-preview` release asset and was merged from upstream v1.4.2 (`c608a396`).
+This branch is the Nexifly 1.5.2 release: upstream T6Iris 1.5.1 (`upstream/t6-phase2` at `0acb1107`) plus the Nexifly 1.4.4 features. The version string is `1.5.2`. The owner's 1.4.4 source lived only in the `v1.4.4-preview` release asset and was merged from upstream v1.4.2 (`c608a396`). User-facing notes are in `docs/releases/1.5.2.md`. Packages are built with `tools/release/package-nexifly.ps1`.
 
 Owner-only source lives under `core/src/Nexifly/` and `t6/src/Nexifly/`. Upstream files keep thin includes of those headers. The owner's license texts are in `licenses/`, and the owner's notice is `THIRD-PARTY.txt`.
 
