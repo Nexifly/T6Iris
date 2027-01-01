@@ -224,6 +224,15 @@ namespace IWXMVM::Components::ProjectEffects
         return effects;
     }
 
+    void ResetForReplay()
+    {
+        Lens::SetSettings({});
+        CameraShake::SetSettings({});
+        LensFlare::SetSettings({});
+        LensDirt::SetSettings({});
+        SkyReplace::SetSettings({});
+    }
+
     void Read(const nlohmann::json& saved)
     {
         if (!saved.is_object())

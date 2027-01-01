@@ -63,6 +63,7 @@ namespace IWXMVM
         if (j.contains(NODE_LAYOUT) && j[NODE_LAYOUT].is_object())
         {
             Configuration::ReadValueInto<float>(j[NODE_LAYOUT], "panel", layoutPanel);
+            Configuration::ReadValueInto<bool>(j[NODE_LAYOUT], "vegasTimeline", vegasTimeline);
             Configuration::ReadValueInto<float>(j[NODE_LAYOUT], "timeline", layoutTimeline);
             Configuration::ReadValueInto<float>(j[NODE_LAYOUT], "timelineWithGraph", layoutTimelineWithGraph);
         }
@@ -75,6 +76,7 @@ namespace IWXMVM
         Configuration::ReadValueInto<bool>(j, "effectsAfterReShade", effectsAfterReShade);
         Configuration::ReadValueInto<bool>(j, "reshadeAntiAliasedDepth", reshadeAntiAliasedDepth);
         Configuration::ReadValueInto<bool>(j, "hideGameSunFlare", hideGameSunFlare);
+        Configuration::ReadValueInto<bool>(j, "reshadeSceneDepthAt1x", reshadeSceneDepthAt1x);
         Configuration::ReadValueInto<bool>(j, "campathLoadsAtCamera", campathLoadsAtCamera);
         Configuration::ReadValueInto<bool>(j, "bestModelDetail", bestModelDetail);
         Configuration::ReadValueInto<bool>(j, "extraCharacters", extraCharacters);
@@ -124,6 +126,8 @@ namespace IWXMVM
         Configuration::ReadValueInto<std::vector<std::string>>(j, NODE_FAVORITE_CHARACTERS, favoriteCharacters);
         Configuration::ReadValueInto<std::vector<std::string>>(j, NODE_RECENT_ACTOR_ANIMATIONS, recentActorAnimations);
         Configuration::ReadValueInto<std::vector<std::string>>(j, NODE_FAVORITE_EFFECTS, favoriteEffects);
+        Configuration::ReadValueInto<std::vector<std::string>>(j, "favoriteWorldTextures", favoriteWorldTextures);
+        if (favoriteWorldTextures.size() > 256) favoriteWorldTextures.resize(256);
         Configuration::ReadValueInto<std::vector<std::string>>(j, NODE_RECENT_EFFECTS, recentEffects);
         Configuration::ReadValueInto<std::vector<std::string>>(j, NODE_RECENT_PROPS, recentProps);
         Configuration::ReadValueInto<std::vector<std::string>>(j, NODE_ACTORS_ADVANCED, actorsAdvancedOpen);
@@ -135,6 +139,9 @@ namespace IWXMVM
         Configuration::ReadValueInto<nlohmann::json>(j, NODE_BOKEH_PRESETS, bokehPresets);
         if (!bokehPresets.is_object())
             bokehPresets = nlohmann::json::object();
+        Configuration::ReadValueInto<nlohmann::json>(j, "boneRigPresets", boneRigPresets);
+        if (!boneRigPresets.is_object())
+            boneRigPresets = nlohmann::json::object();
         Configuration::ReadValueInto<nlohmann::json>(j, NODE_RELOAD_PROFILES, reloadProfiles);
         if (!reloadProfiles.is_object())
             reloadProfiles = nlohmann::json::object();
@@ -181,7 +188,7 @@ namespace IWXMVM
             j[NODE_GAME_MOD] = *gameMod;
         j[NODE_UI_SCALE] = uiScale;
         j[NODE_LAYOUT] = {
-            {"panel", layoutPanel}, {"timeline", layoutTimeline}, {"timelineWithGraph", layoutTimelineWithGraph}};
+            {"panel", layoutPanel}, {"timeline", layoutTimeline}, {"timelineWithGraph", layoutTimelineWithGraph}, {"vegasTimeline", vegasTimeline}};
         j[NODE_SHOW_CAMPATH] = showCampath;
         j[NODE_SHOW_ACTOR_RINGS] = showActorRings;
         j[NODE_SHOW_ACTOR_PATHS] = showActorPaths;
@@ -192,6 +199,7 @@ namespace IWXMVM
         j["effectsAfterReShade"] = effectsAfterReShade;
         j["reshadeAntiAliasedDepth"] = reshadeAntiAliasedDepth;
         j["hideGameSunFlare"] = hideGameSunFlare;
+        j["reshadeSceneDepthAt1x"] = reshadeSceneDepthAt1x;
         j["campathLoadsAtCamera"] = campathLoadsAtCamera;
         j["bestModelDetail"] = bestModelDetail;
         j["extraCharacters"] = extraCharacters;
@@ -233,6 +241,7 @@ namespace IWXMVM
         j[NODE_FAVORITE_CHARACTERS] = favoriteCharacters;
         j[NODE_RECENT_ACTOR_ANIMATIONS] = recentActorAnimations;
         j[NODE_FAVORITE_EFFECTS] = favoriteEffects;
+        j["favoriteWorldTextures"] = favoriteWorldTextures;
         j[NODE_RECENT_EFFECTS] = recentEffects;
         j[NODE_RECENT_PROPS] = recentProps;
         j[NODE_ACTORS_ADVANCED] = actorsAdvancedOpen;
@@ -240,6 +249,7 @@ namespace IWXMVM
         j[NODE_PANEL_SECTIONS_CLOSED] = panelSectionsClosed;
         j[NODE_ACTOR_PRESETS] = actorPresets;
         j[NODE_BOKEH_PRESETS] = bokehPresets;
+        j["boneRigPresets"] = boneRigPresets;
         j[NODE_RELOAD_PROFILES] = reloadProfiles;
         j[NODE_QUALITY] = quality;
         j[NODE_HIDDEN_MAP_EFFECTS] = hiddenMapEffects;

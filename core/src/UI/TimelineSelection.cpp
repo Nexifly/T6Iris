@@ -7,10 +7,12 @@
 #include "Components/KeyframeManager.hpp"
 #include "Components/Lights.hpp"
 #include "Components/Markers.hpp"
+#include "Nexifly/Components/PropAssemblyScene.hpp"
 #include "Components/Props.hpp"
 #include "Components/RuntimeProperties.hpp"
 #include "Components/UndoHistory.hpp"
 #include "Components/VisualsLogic.hpp"
+#include "Nexifly/UI/TimelineEditorial.hpp"
 #include "UI/Toasts.hpp"
 
 namespace IWXMVM::UI::TimelineSelection
@@ -21,6 +23,17 @@ namespace IWXMVM::UI::TimelineSelection
 
         std::set<Item> selection;
         std::optional<Item> anchor;
+        std::set<std::uint32_t> lockedActorTracks;
+
+        constexpr auto LOCKED_TRACK = "Unlock the actor track to edit it.";
+
+        bool SelectionEditAllowed()
+        {
+            if (!HasLockedSelection())
+                return true;
+            Toasts::Show(LOCKED_TRACK);
+            return false;
+        }
 
         const Types::KeyframeableProperty& PropertyOf(std::uint32_t type)
         {
@@ -59,10 +72,7 @@ namespace IWXMVM::UI::TimelineSelection
             {
                 std::uint32_t property = 0;
                 std::uint32_t tick = 0;
-                Types::KeyframeValue value;
-                Types::KeyInterpolation interpolation = Types::KeyInterpolation::Smooth;
-                float easeIn = 0.0f;
-                float easeOut = 0.0f;
+                Types::AuthoredKeyframe authored;
             };
             std::vector<Key> keys;
             std::vector<std::pair<std::uint32_t, Types::ActorClip>> clips;
@@ -151,8 +161,7 @@ namespace IWXMVM::UI::TimelineSelection
                     if (withBar(item))
                         continue;
                     if (const auto key = FindKey(item))
-                        taken.keys.push_back(
-                            {item.owner, key->tick, key->value, key->interpolation, key->easeIn, key->easeOut});
+                        taken.keys.push_back({item.owner, key->tick, Types::AuthoredKeyframe(*key)});
                 }
                 else if (item.kind == Kind::Marker)
                 {
@@ -189,14 +198,6 @@ namespace IWXMVM::UI::TimelineSelection
             return taken;
         }
 
-        // a tick for a copied key that no key of its property has: the tick, or the first free one after it
-        std::uint32_t FreeTick(const std::vector<Types::Keyframe>& keys, std::uint32_t tick)
-        {
-            while (std::ranges::find(keys, tick, &Types::Keyframe::tick) != keys.end())
-                ++tick;
-            return tick;
-        }
-
         std::uint32_t Shifted(std::int64_t tick, std::int64_t offset)
         {
             return static_cast<std::uint32_t>(std::clamp<std::int64_t>(tick + offset, 0, 0xFFFFFFFFll));
@@ -208,28 +209,73 @@ namespace IWXMVM::UI::TimelineSelection
             return Components::Playback::ShiftActorTick(tick, offset);
         }
 
-        // Adds the copies, offset ticks later, as one step; returns them. Copies of an actor that is gone are left
-        // out.
-        std::vector<Item> AddCopies(const Clipboard& clipboard, std::int64_t offset, const std::string& label)
+        // Adds the copies as one step. An invalid property edit rejects the whole clipboard
+        // before any key, actor or marker is written. Copies of a removed actor are left out.
+        std::optional<std::vector<Item>> AddCopies(const Clipboard& clipboard, std::int64_t offset,
+                                                   const std::string& label)
         {
-            std::vector<Item> added;
             auto& keyframeManager = KeyframeManager::Get();
-            Components::UndoHistory::Get().BeginGroup(label);
+            TimelineEditorial::CopyPlan plan;
+            if (!clipboard.keys.empty())
+            {
+                std::vector<TimelineEditorial::Point> originals, occupied;
+                std::set<std::uint32_t> tracks;
+                for (const auto& key : clipboard.keys)
+                {
+                    const auto type = static_cast<Types::KeyframeablePropertyType>(key.property);
+                    if (!keyframeManager.HasProperty(type) || Components::Props::IsInactivePositionProperty(type))
+                    {
+                        Toasts::Show("A copied key track is no longer active.");
+                        return std::nullopt;
+                    }
+                    originals.push_back({key.property, key.tick});
+                    if (tracks.insert(key.property).second)
+                        for (const auto& existing : keyframeManager.GetKeyframes(PropertyOf(key.property)))
+                            occupied.push_back({key.property, existing.tick});
+                }
+                plan = TimelineEditorial::PlanCopyOffset(originals, occupied, offset, Components::Playback::GetTimelineEnd());
+                if (plan.error != TimelineEditorial::CopyError::None)
+                {
+                    Toasts::Show(plan.error == TimelineEditorial::CopyError::Collision
+                        ? "Choose a free range on the copied key tracks."
+                        : "The copied key range must fit inside the replay.");
+                    return std::nullopt;
+                }
+            }
+
+            // A prop's native map identity belongs only to its original row. Preflight a
+            // mixed clipboard before even creating a key or starting an undo group.
+            std::vector<Types::Actor> barCopies;
+            barCopies.reserve(clipboard.bars.size());
+            for (const auto& bar : clipboard.bars)
+            {
+                auto copy = Components::PropAssemblyScene::PrepareTimelineBarCopy(bar.actor);
+                if (!copy)
+                {
+                    Toasts::Show("Linked prop: use Duplicate current pose in place.");
+                    return std::nullopt;
+                }
+                if (!bar.keys.empty() || !bar.propKeys.empty())
+                {
+                    const auto end = Components::Playback::GetTimelineEnd();
+                    if (!TimelineEditorial::KeyTracksFitCopyOffset(bar.keys, offset, end) ||
+                        !TimelineEditorial::KeyTracksFitCopyOffset(bar.propKeys, offset, end))
+                    {
+                        Toasts::Show("The copied bar's keys must fit inside the replay.");
+                        return std::nullopt;
+                    }
+                }
+                barCopies.push_back(std::move(*copy));
+            }
 
             std::map<std::uint32_t, std::vector<Types::Keyframe>> keysByProperty;
-            for (const auto& key : clipboard.keys)
+            for (std::size_t i = 0; i < clipboard.keys.size(); ++i)
             {
-                const auto& property = PropertyOf(key.property);
-                auto& copies = keysByProperty[key.property];
-                // (apart from the keys there and the other copies)
-                auto tick = FreeTick(keyframeManager.GetKeyframes(property), Shifted(key.tick, offset));
-                while (std::ranges::find(copies, tick, &Types::Keyframe::tick) != copies.end())
-                    tick = FreeTick(keyframeManager.GetKeyframes(property), tick + 1);
-                auto& copy = copies.emplace_back(property, tick, key.value);
-                copy.interpolation = key.interpolation;
-                copy.easeIn = key.easeIn;
-                copy.easeOut = key.easeOut;
+                const auto& key = clipboard.keys[i];
+                keysByProperty[key.property].push_back(key.authored.At(PropertyOf(key.property), plan.targets[i].tick));
             }
+            std::vector<Item> added;
+            Components::UndoHistory::Get().BeginGroup(label);
             for (auto& [type, copies] : keysByProperty)
             {
                 const auto& property = PropertyOf(type);
@@ -300,18 +346,16 @@ namespace IWXMVM::UI::TimelineSelection
             for (const auto& [id, actor] : edited)
                 Components::Actors::Update(actor, false, label);
 
-            for (const auto& bar : clipboard.bars)
+            for (std::size_t i = 0; i < barCopies.size(); ++i)
             {
-                auto copy = bar.actor;
+                auto& copy = barCopies[i];
+                const auto& bar = clipboard.bars[i];
                 copy.name = Components::Actors::MakeName(copy.name);
                 if (const auto ticks = ActorLogic::GetBar(copy))
                     ActorLogic::MoveBar(copy, ShiftedActor(ticks->first, offset));
-                // (a light or prop of its own, with its own keys)
                 if (copy.light)
                     copy.light->id = 0;
-                if (copy.placedProp)
-                    copy.placedProp->id = 0;
-                const auto id = Components::Actors::Add(copy);
+                const auto id = Components::Actors::Add(std::move(copy));
                 const auto actor = Components::Actors::GetActor(id);
                 if (actor && actor->light)
                     Components::Lights::PutKeys(actor->light->id, bar.keys, offset);
@@ -322,7 +366,8 @@ namespace IWXMVM::UI::TimelineSelection
             }
 
             for (const auto& marker : clipboard.markers)
-                added.push_back({Kind::Marker, 0, Components::Markers::Add(Shifted(marker.tick, offset), marker.name)});
+                added.push_back({Kind::Marker, 0,
+                    Components::Markers::Add(Shifted(marker.tick, offset), marker.name, marker.category)});
 
             Components::UndoHistory::Get().EndGroup();
             Components::Actors::EndEditStep();
@@ -481,6 +526,43 @@ namespace IWXMVM::UI::TimelineSelection
             default:
                 return PanelLogic::Kind::Marker;
         }
+    }
+
+    void SetActorLocked(std::uint32_t actor, bool locked)
+    {
+        if (locked)
+            lockedActorTracks.insert(actor);
+        else
+            lockedActorTracks.erase(actor);
+    }
+
+    bool IsActorLocked(std::uint32_t actor)
+    {
+        return lockedActorTracks.contains(actor);
+    }
+
+    void ClearActorLocks()
+    {
+        lockedActorTracks.clear();
+    }
+
+    bool IsLocked(const Item& item)
+    {
+        switch (item.kind)
+        {
+            case Kind::Clip:
+            case Kind::FaceClip:
+            case Kind::Event:
+            case Kind::ActorKey:
+                return IsActorLocked(item.owner);
+            default:
+                return false;
+        }
+    }
+
+    bool HasLockedSelection()
+    {
+        return std::ranges::any_of(selection, IsLocked);
     }
 
     const std::set<Item>& Get()
@@ -649,7 +731,7 @@ namespace IWXMVM::UI::TimelineSelection
     std::size_t Delete()
     {
         Prune();
-        if (selection.empty())
+        if (selection.empty() || !SelectionEditAllowed())
             return 0;
         const std::vector<Item> items(selection.begin(), selection.end());
         const auto label = "delete " + Describe(items);
@@ -725,17 +807,108 @@ namespace IWXMVM::UI::TimelineSelection
     std::size_t Duplicate()
     {
         Prune();
-        if (selection.empty())
+        if (selection.empty() || !SelectionEditAllowed())
             return 0;
         const std::vector<Item> items(selection.begin(), selection.end());
         const auto clipboard = Take(items);
+        if (clipboard.Count() == 0) return 0;
         // right after the selection: after its last clip's end, or half a second after its last key
         const auto [start, end, endsWithPoint] = clipboard.GetExtent();
         const auto offset = end - start + (endsWithPoint ? 500 : 0);
         const auto added = AddCopies(clipboard, offset, "duplicate " + Describe(items));
+        if (!added || added->empty()) return 0;
+        Set(*added);
+        anchor.reset();
+        Toasts::Show("Duplicated " + Describe(*added), true);
+        return added->size();
+    }
+
+    std::size_t DuplicateKeyRangeTo(std::uint32_t playhead, std::uint32_t endTick)
+    {
+        Prune();
+        if (selection.empty() || !SelectionEditAllowed()) return 0;
+        const auto fail = [](const char* message) -> std::size_t { Toasts::Show(message); return 0; };
+        std::vector<Item> items;
+        std::vector<TimelineEditorial::Point> original, occupied;
+        std::map<std::pair<Kind, std::uint32_t>, std::uint32_t> trackIds;
+        std::map<std::uint32_t, Types::Actor> changedActors;
+        for (const auto& item : selection)
+        {
+            if (item.kind != Kind::Key && item.kind != Kind::ActorKey)
+                return fail("Select timeline keys only, not clips or markers.");
+            const auto span = GetSpan(item);
+            if (!span) return fail("One selected key no longer exists.");
+            const auto [track, inserted] = trackIds.try_emplace({item.kind, item.owner},
+                                                                static_cast<std::uint32_t>(trackIds.size()));
+            if (inserted && item.kind == Kind::Key)
+                for (const auto& key : KeyframeManager::Get().GetKeyframes(PropertyOf(item.owner)))
+                    occupied.push_back({track->second, key.tick});
+            if (inserted && item.kind == Kind::ActorKey)
+            {
+                auto actor = Components::Actors::GetActor(item.owner);
+                if (!actor) return fail("The selected actor no longer exists.");
+                for (const auto& key : actor->keys)
+                    occupied.push_back({track->second, Components::Playback::ActorToTimelineTick(key.tick)});
+                changedActors.emplace(item.owner, std::move(*actor));
+            }
+            items.push_back(item);
+            original.push_back({track->second, static_cast<std::uint32_t>(span->start)});
+        }
+        const auto plan = TimelineEditorial::PlanCopy(original, occupied, playhead, endTick);
+        if (plan.error == TimelineEditorial::CopyError::Collision)
+            return fail("No keys copied: the target range would hit an existing key on the same track.");
+        if (plan.error != TimelineEditorial::CopyError::None)
+            return fail("No keys copied: the target range runs past the end of the replay.");
+
+        std::map<std::uint32_t, std::vector<Types::Keyframe>> changed;
+        std::vector<Item> added;
+        for (std::size_t i = 0; i < items.size(); ++i)
+        {
+            const auto& item = items[i];
+            const auto tick = plan.targets[i].tick;
+            if (item.kind == Kind::Key)
+            {
+                const auto* source = FindKey(item);
+                if (!source) return fail("A selected key changed. Try the copy again.");
+                auto copy = Types::AuthoredKeyframe(*source).At(PropertyOf(item.owner), tick);
+                changed[item.owner].push_back(copy);
+                added.push_back({Kind::Key, item.owner, copy.id});
+            }
+            else
+            {
+                auto& keys = changedActors.at(item.owner).keys;
+                const auto source = std::ranges::find(keys, item.id, &Types::ActorKey::tick);
+                if (source == keys.end()) return fail("A selected actor key changed. Try the copy again.");
+                auto copy = *source;
+                copy.tick = Components::Playback::TimelineToActorTick(tick);
+                if (Components::Playback::ActorToTimelineTick(copy.tick) != tick)
+                    return fail("No keys copied: the target crosses frozen time and actor spacing would change.");
+                if (std::ranges::find(keys, copy.tick, &Types::ActorKey::tick) != keys.end())
+                    return fail("No keys copied: the target overlaps an existing actor key.");
+                keys.push_back(copy);
+                added.push_back({Kind::ActorKey, item.owner, copy.tick});
+            }
+        }
+
+        const auto label = "duplicate key range to playhead";
+        Components::UndoHistory::Get().BeginGroup(label);
+        auto& manager = KeyframeManager::Get();
+        for (const auto& [type, keys] : changed)
+        {
+            const auto& property = PropertyOf(type);
+            manager.AddKeyframes(property, keys);
+            manager.SortAndSaveKeyframes(manager.GetKeyframes(property));
+        }
+        for (auto& [id, actor] : changedActors)
+        {
+            std::ranges::stable_sort(actor.keys, {}, &Types::ActorKey::tick);
+            Components::Actors::Update(actor, false, label);
+        }
+        Components::Actors::EndEditStep();
+        Components::UndoHistory::Get().EndGroup();
         Set(added);
         anchor.reset();
-        Toasts::Show("Duplicated " + Describe(items), true);
+        Toasts::Show(std::format("Copied {} to the playhead", Describe(added)), true);
         return added.size();
     }
 
@@ -757,7 +930,14 @@ namespace IWXMVM::UI::TimelineSelection
         // named as the items it pastes would be
         std::vector<Item> pasting;
         for (const auto& key : copied.keys)
+        {
+            if (Components::Props::IsInactivePositionProperty(static_cast<Types::KeyframeablePropertyType>(key.property)))
+            {
+                Toasts::Show("The copied Position track uses the former axis mode. Copy the current keys again.");
+                return 0;
+            }
             pasting.push_back({Kind::Key, key.property});
+        }
         for (const auto& [actor, clip] : copied.clips)
             pasting.push_back({Kind::Clip, actor});
         for (const auto& [actor, clip] : copied.faceClips)
@@ -770,17 +950,23 @@ namespace IWXMVM::UI::TimelineSelection
             pasting.push_back({Kind::Marker});
         for (const auto& bar : copied.bars)
             pasting.push_back(BarItem(bar.actor));
+        if (std::ranges::any_of(pasting, IsLocked))
+        {
+            Toasts::Show(LOCKED_TRACK);
+            return 0;
+        }
         const auto start = std::get<0>(copied.GetExtent());
         const auto added = AddCopies(copied, static_cast<std::int64_t>(tick) - start, "paste " + Describe(pasting));
-        if (added.empty())
+        if (!added) return 0;
+        if (added->empty())
         {
             Toasts::Show("Nothing to paste: the actors it was copied from are gone");
             return 0;
         }
-        Set(added);
+        Set(*added);
         anchor.reset();
-        Toasts::Show(std::format("Pasted {} at {}", Describe(added), Toasts::FormatTime(tick)), true);
-        return added.size();
+        Toasts::Show(std::format("Pasted {} at {}", Describe(*added), Toasts::FormatTime(tick)), true);
+        return added->size();
     }
 
     std::size_t CountCopied()
@@ -796,7 +982,7 @@ namespace IWXMVM::UI::TimelineSelection
     void BeginMove()
     {
         Prune();
-        if (moving || selection.empty())
+        if (moving || selection.empty() || !SelectionEditAllowed())
             return;
         const std::vector<Item> items(selection.begin(), selection.end());
         MoveState state;
@@ -939,6 +1125,7 @@ namespace IWXMVM::UI::TimelineSelection
         std::size_t ChangeKeys(const std::function<void(Types::Keyframe&)>& change, std::string_view what,
                                std::string_view after, std::string_view done, bool message = true)
         {
+            if (!SelectionEditAllowed()) return 0;
             const auto byProperty = GetSelectedKeys();
             std::vector<Item> items;
             for (const auto& [type, keys] : byProperty)

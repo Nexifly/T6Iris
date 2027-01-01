@@ -1,14 +1,23 @@
 #include "StdInclude.hpp"
+#include "Nexifly/Components/TimedLookGraph.hpp"
 #include <random>
 #include <unordered_map>
 #include "Renderer.hpp"
 #include "UI/ImGuiEx/ImGuiExtensions.hpp"
 #include "VisualsMenu.hpp"
 #include "Components/DvarControls.hpp"
+#include "Nexifly/Components/GameFogLook.hpp"
 #include "Mod.hpp"
 #include "D3D11.hpp"
 #include "Graphics/WeatherPresets.hpp"
 #include "UI/TrackTarget.hpp"
+#include "Nexifly/UI/EnvironmentLayers.hpp"
+#include "Nexifly/UI/EnvironmentScope.hpp"
+#include "Nexifly/UI/LookEditHistory.hpp"
+#include "Nexifly/UI/LookVariant.hpp"
+#include "Nexifly/UI/WorldMaterialsPanel.hpp"
+#include "Nexifly/Components/SurfaceTextureSuggestions.hpp"
+#include "Nexifly/UI/WorldTextureFavorites.hpp"
 #include "Components/SkyReplace.hpp"
 #include "Utilities/PathUtils.hpp"
 #include <sstream>
@@ -28,6 +37,7 @@
 #include "Components/KeyframeManager.hpp"
 #include "Components/CaptureManager.hpp"
 #include "Components/Playback.hpp"
+#include "Components/Rewinding.hpp"
 #include "Components/UndoHistory.hpp"
 #include "Components/KeyframeLogic.hpp"
 #include "Components/ReShadeKeys.hpp"
@@ -35,6 +45,9 @@
 #include "Components/SurfaceDepth.hpp"
 #include "Components/SurfaceLogic.hpp"
 #include "Components/TexturePack.hpp"
+#include "Nexifly/Components/StockSurfaceTextures.hpp"
+#include "Nexifly/Components/WorldImageImport.hpp"
+#include "Utilities/Faults.hpp"
 #include "UI/Theme.hpp"
 #include "Events.hpp"
 #include "Resources.hpp"
@@ -67,15 +80,21 @@ namespace IWXMVM::UI
         }
     }  // namespace
 
-    // the Light section's values (and the sun's shine), put back from the preferences at start
     void LoadLightingSettings();
-    // the Weather section's, the same way
-    void LoadWeatherSettings();
+    namespace
+    {
+        void RefreshEnvironmentScope();
+        void DrawWorldMaterials();
+        void EndWorldMaterialsEditWhenIdle();
+        bool worldMaterialsFocusRequested = false;
+        std::atomic<std::uint64_t> lookReplayEpoch{};
+        void SaveEnvironmentIfDirty(bool force = false);
+    }
 
     void VisualsMenu::Initialize()
     {
-        LoadLightingSettings();
-        LoadWeatherSettings();
+        if (Mod::GetGameInterface()->GetGame() != Types::Game::T6)
+            LoadLightingSettings();
         for (const auto& path : PreferencesConfiguration::Get().recentVisualPresets)
         {
             // (config.json can have one more than once: AddPresetToRecent took out only the first)
@@ -103,13 +122,14 @@ namespace IWXMVM::UI
         static constexpr std::int32_t SCENE_SHADOWS_FRAMES = 10;
         static std::int32_t framesToSceneShadows = 0;
 
+        Events::RegisterListener(EventType::PreDemoLoad, [] { ++lookReplayEpoch; });
         Events::RegisterListener(EventType::PostDemoLoad, [&]() {
             justLoadedDemo = true;
         });
 
         Events::RegisterListener(EventType::OnFrame, [&]() {
             const bool inDemo = IWXMVM::Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo;
-            if (inDemo && framesToSceneShadows > 0 && --framesToSceneShadows == 0)
+            if (inDemo && !justLoadedDemo && framesToSceneShadows > 0 && --framesToSceneShadows == 0)
             {
                 // (some frames in: right after a demo's command the game can still say it's in the last demo)
                 ApplySceneShadows();
@@ -160,13 +180,16 @@ namespace IWXMVM::UI
             // (an edit in a control ends when no control is active, drawn or not)
             ImGuiEx::Keyframeable::EndEditWhenIdle();
             EndEditWhenIdle();
+            EndWorldMaterialsEditWhenIdle();
             Components::ReShadeKeys::EndPresetEditWhenIdle(ImGui::IsAnyItemActive() ||
                                                            ImGui::IsMouseDown(ImGuiMouseButton_Left));
             if (Mod::GetGameInterface()->GetGameState() != Types::GameState::InDemo)
                 return;
 
             // a project's depth of field, once the tab has its map's settings
-            if (pendingDepthOfField && visualsInitialized)
+            if (pendingDepthOfField && pendingDepthOfFieldReplayEpoch != lookReplayEpoch.load())
+                pendingDepthOfField.reset();
+            if (pendingDepthOfField && visualsInitialized && framesToSceneShadows == 0)
             {
                 for (const auto& [dvar, values] : pendingDepthOfField->items())
                 {
@@ -203,6 +226,11 @@ namespace IWXMVM::UI
             });
     }
 
+    void RequestWorldMaterialsFocus()
+    {
+        worldMaterialsFocusRequested = true;
+    }
+
     void VisualsMenu::Render()
     {
         ImGuiWindowFlags flags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoTitleBar;
@@ -226,6 +254,7 @@ namespace IWXMVM::UI
             const ImGuiEx::Keyframeable::LabelColumn labels(LOOK_COLUMN);
             ShowRequestedRow();
             RenderConfigSection();
+            DrawWorldMaterials();
             RenderHud();
             RenderMapEffects();
             RenderSun();
@@ -414,7 +443,7 @@ namespace IWXMVM::UI
                                 ImGui::GetStyle().FramePadding.x * 2.0f - ImGui::GetStyle().ItemSpacing.x);
         if (ImGui::BeginCombo("##configCombo", currentPreset.name.c_str()))
         {
-            if (ImGui::Selectable(ICON_FA_CHESS_KING " Default Preset", currentPreset.name == "Default"))
+            if (ImGui::Selectable(ICON_FA_CHESS_KING " Default Preset", currentPreset.path.empty()))
             {
                 LoadDefaultPreset();
             }
@@ -422,14 +451,22 @@ namespace IWXMVM::UI
             ImGui::Separator();
 
 
-            for (auto& preset : recentPresets)
+            std::optional<Preset> chosen;
+            for (const auto& preset : recentPresets)
             {
-                auto label = std::string(ICON_FA_ARROW_ROTATE_RIGHT) + " " + preset.name + "##" + preset.path.string();
-                if (ImGui::Selectable(label.c_str(), currentPreset.name == preset.name))
-                {
-                    LoadPreset(preset);
-                }
+                const auto folder = preset.path.parent_path().filename().string();
+                const auto label = !folder.empty() && std::ranges::count(recentPresets, preset.name, &Preset::name) > 1
+                                       ? std::format("{} ({})", preset.name, folder)
+                                       : preset.name;
+                const auto path = preset.path.string();
+                if (ImGui::Selectable(std::format(ICON_FA_ARROW_ROTATE_RIGHT " {}##{}", label, path).c_str(),
+                                      currentPreset.path == preset.path))
+                    chosen = preset;
+                ImGui::SetItemTooltip("%s", path.c_str());
             }
+            // Loading moves a recent entry. Finish drawing the old list before changing it.
+            if (chosen)
+                LoadPreset(*chosen);
 
             ImGui::Separator();
             if (ImGui::Selectable(ICON_FA_FOLDER_OPEN " Load from file", false))
@@ -456,10 +493,14 @@ namespace IWXMVM::UI
                 true, OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT, "Config\0*.cfg\0", "cfg");
             if (path.has_value())
             {
-                Components::VisualConfiguration::Save(path.value(), visuals);
-                Preset preset = {path.value().filename().string(), path.value()};
-                AddPresetToRecent(preset);
-                currentPreset = preset;
+                if (Components::VisualConfiguration::Save(*path, visuals))
+                {
+                    Preset preset = {path->filename().string(), *path};
+                    AddPresetToRecent(preset);
+                    currentPreset = preset;
+                }
+                else
+                    Toasts::Show(std::format("Couldn't save {}", path->filename().string()));
             }
         }
         ImGui::SetItemTooltip("Save this tab as a preset");
@@ -1295,7 +1336,8 @@ namespace IWXMVM::UI
         if (!Mod::GetGameInterface()->HasFogControls())
             return;
         bool reset = false;
-        const bool open = DrawSection(Section::Fog, ICON_FA_SMOG "  Fog", "Back to the map's fog", &reset);
+        const bool open = DrawSection(Section::Fog, ICON_FA_SMOG "  Game Fog",
+                                      "Restore the map's game fog only", &reset);
         auto state = DvarControls::GetFog();
         bool changed = false;
         // (Reset: the map's fog back, and the values here forgotten: the next time starts over)
@@ -3268,18 +3310,6 @@ namespace IWXMVM::UI
             D3D11::SetShine(sunShine, sunShineGloss);
         }
 
-        // kept once the mouse is let go (a drag changes a value every frame)
-        void KeepLightingSettings()
-        {
-            if (!lightingDirty || ImGui::IsMouseDown(ImGuiMouseButton_Left))
-                return;
-            lightingDirty = false;
-            auto& kept = PreferencesConfiguration::Get().lighting;
-            kept = nlohmann::json::object();
-            for (const auto& [name, value] : LIGHTING_VALUES)
-                kept[name] = *value;
-            Configuration::Get().Write(true);
-        }
     }  // namespace
 
     void LoadLightingSettings()
@@ -3299,10 +3329,11 @@ namespace IWXMVM::UI
         // (the passes are Direct3D 11's: Black Ops II's)
         if (Mod::GetGameInterface()->GetGame() != Types::Game::T6)
             return;
-        KeepLightingSettings();
+        RefreshEnvironmentScope();
+        SaveEnvironmentIfDirty();
         bool reset = false;
         const bool open = DrawSection(Section::Lighting, ICON_FA_LIGHTBULB "  Light",
-                                      "Ambient occlusion, volumetric light, and fog off", &reset);
+                                      "Reset screen lighting and screen fog only; keep weather and game fog", &reset);
         if (reset)
         {
             occlusionStrength = 0.0f;
@@ -3323,6 +3354,21 @@ namespace IWXMVM::UI
         }
         if (!open)
             return;
+
+        ImGui::TextDisabled("Engine lighting");
+        DrawDvarRow("r_lightTweakAmbient", "Ambient strength",
+                    "Adjusts the engine's ambient light. Right-click to restore the map setting.", false);
+        DrawDvarRow("r_lightTweakAmbientColor", "Ambient color",
+                    "Adjusts the color of the engine's ambient light. Right-click to restore the map setting.", false);
+        DrawDvarRow("r_exposureTweak", "Manual exposure",
+                    "Enables the engine exposure override. Right-click to restore the map setting.", false);
+        DrawDvarRow("r_exposureValue", "Exposure (EV)",
+                    "Engine exposure in stops. Enable Manual exposure to apply it.", false);
+        DrawDvarRow("r_sun_from_dvars", "Override map sun flare",
+                    "Uses the engine sun flare settings below for this shot.", false);
+        DrawDvarRow("r_sunflare_max_alpha", "Stock flare opacity",
+                    "Enable Override map sun flare and set this to zero to hide the stock flare.", false);
+        ImGui::Dummy(ImVec2(0.0f, 2.0f));
 
         const auto row = [&](const char* text, const char* id, const char* tooltip, float* value, float least,
                              float most, float resetValue, const char* format) {
@@ -3411,20 +3457,35 @@ namespace IWXMVM::UI
     {
         // the Weather section's values: what is falling and the air it falls in, as the D3D11 pass has them (kept for the
         // next time the game runs, as the Light section's are; not part of a film's look)
-        D3D11::Weather weatherNow;
+        D3D11::Weather weatherNow = EnvironmentScope::DefaultWeather<D3D11::Weather>();
         bool weatherDirty = false;
 
         bool WeatherChanged()
         {
             return weatherNow.amount != 0.0f || weatherNow.mist != 0.0f || weatherNow.overcast != 0.0f ||
                    weatherNow.clouds != 0.0f || weatherNow.wetness != 0.0f || weatherNow.puddles != 0.0f ||
-                   weatherNow.cover != 0.0f || weatherNow.lensRain != 0.0f;
+                   weatherNow.cover != 0.0f || weatherNow.lensRain != 0.0f || !weatherNow.dryZone.map.empty();
         }
 
         using WeatherPreset = D3D11::Presets::Preset;
-        const std::array<WeatherPreset, 8>& WeatherPresets()
+        const std::vector<WeatherPreset>& WeatherPresets()
         {
-            return D3D11::Presets::All();
+            static const std::vector<WeatherPreset> presets = [] {
+                std::vector<WeatherPreset> all(D3D11::Presets::All().begin(), D3D11::Presets::All().end());
+                all.insert(all.begin(), {
+                    {"Light Drizzle", "Fine rain with a light wet sheen, without darkening the shot",
+                     {.amount = 0.55f, .speed = 380.0f, .wind = 20.0f, .size = 0.09f, .streak = 0.45f,
+                      .opacity = 0.35f, .mist = 0.15f, .overcast = 0.12f, .wetness = 0.26f, .splashes = 0.18f}},
+                    {"Snow Flurries", "Sparse flakes for a light snowfall without a whiteout",
+                     {.amount = 0.8f, .speed = 40.0f, .wind = 30.0f, .size = 0.24f, .streak = 0.0f,
+                      .sway = 5.0f, .opacity = 0.7f, .color = {0.95f, 0.97f, 1.0f}, .round = true,
+                      .lift = 0.5f, .mist = 0.08f, .cover = 0.12f}},
+                    {"Coastal Haze", "Cool distance haze with no rain, flakes or wet ground",
+                     {.mist = 0.75f, .mistColor = {0.64f, 0.75f, 0.83f}, .overcast = 0.08f}},
+                });
+                return all;
+            }();
+            return presets;
         }
 
         // every number kept by name, for the preferences
@@ -3437,41 +3498,950 @@ namespace IWXMVM::UI
                     {"colorG", &w.color.y},        {"colorB", &w.color.z},    {"glow", &w.glow},
                     {"dim", &w.dim},               {"lift", &w.lift},         {"mist", &w.mist},
                     {"mistR", &w.mistColor.x},     {"mistG", &w.mistColor.y}, {"mistB", &w.mistColor.z},
-                    {"overcast", &w.overcast},     {"shelter", &w.shelter},   {"lightning", &w.lightning},
+                    {"overcast", &w.overcast},     {"shelter", &w.shelter},   {"shelterHeight", &w.shelterHeight},
+                    {"lightning", &w.lightning},
                     {"lightningEvery", &w.lightningEvery}, {"boltYaw", &w.boltYaw}, {"boltSpread", &w.boltSpread},
                     {"wetness", &w.wetness},       {"puddles", &w.puddles},   {"splashes", &w.splashes},
                     {"cover", &w.cover},           {"coverR", &w.coverColor.x}, {"coverG", &w.coverColor.y},
                     {"coverB", &w.coverColor.z},   {"clouds", &w.clouds}, {"cloudDark", &w.cloudDark},
                     {"turbulence", &w.turbulence}, {"reflections", &w.reflections}, {"lensRain", &w.lensRain},
-                    {"lensSize", &w.lensSize},     {"lensSpeed", &w.lensSpeed}};
+                    {"lensSize", &w.lensSize},     {"lensSpeed", &w.lensSpeed},
+                    {"dryX", &w.dryZone.center.x}, {"dryY", &w.dryZone.center.y},
+                    {"dryZ", &w.dryZone.center.z}, {"dryWidth", &w.dryZone.size.x},
+                    {"dryLength", &w.dryZone.size.y}, {"dryHeight", &w.dryZone.size.z}};
         }
 
-        // kept once the mouse is let go (a drag changes a value every frame)
-        void KeepWeatherSettings()
+        nlohmann::json EnvironmentSnapshot(bool includeDryZone = false)
         {
-            if (!weatherDirty || ImGui::IsMouseDown(ImGuiMouseButton_Left))
-                return;
-            weatherDirty = false;
-            auto& kept = PreferencesConfiguration::Get().weather;
-            kept = nlohmann::json::object();
+            auto result = nlohmann::json::object();
             for (const auto& [name, value] : WeatherValues())
-                kept[name] = *value;
-            kept["round"] = weatherNow.round;
+                if (includeDryZone || !std::string_view(name).starts_with("dry"))
+                    result["weather"][name] = *value;
+            if (includeDryZone) result["weather"]["dryMap"] = weatherNow.dryZone.map;
+            result["weather"]["round"] = weatherNow.round;
+            for (const auto& [name, value] : LIGHTING_VALUES)
+                result["light"][name] = *value;
+            return result;
+        }
+
+        float EnvironmentValue(const nlohmann::json& group, const char* name, float fallback)
+        {
+            if (!group.is_object())
+                return fallback;
+            const auto item = group.find(name);
+            if (item == group.end() || !item->is_number())
+                return fallback;
+            const auto value = item->get<float>();
+            return std::isfinite(value) ? value : fallback;
+        }
+
+        void LoadEnvironmentSnapshot(const nlohmann::json& variant, bool includeDryZone = false)
+        {
+            if (!variant.is_object() || !variant.contains("weather") || !variant.contains("light"))
+                return;
+            for (const auto& [name, value] : WeatherValues())
+                if (includeDryZone || !std::string_view(name).starts_with("dry"))
+                    *value = EnvironmentValue(variant["weather"], name, *value);
+            if (variant["weather"].is_object())
+                if (const auto round = variant["weather"].find("round");
+                    round != variant["weather"].end() && round->is_boolean())
+                    weatherNow.round = round->get<bool>();
+            if (includeDryZone && variant["weather"].is_object())
+                if (const auto dryMap = variant["weather"].find("dryMap");
+                    dryMap != variant["weather"].end() && dryMap->is_string())
+                    weatherNow.dryZone.map = dryMap->get<std::string>();
+            for (const auto& [name, value] : LIGHTING_VALUES)
+                *value = EnvironmentValue(variant["light"], name, *value);
+        }
+
+        std::string environmentSceneKey;
+        std::string environmentReplayKey;
+        std::uint64_t environmentScopeEpoch{};
+        bool environmentNeedsApply = false;
+        bool compareStockLook = false;
+        std::optional<std::size_t> soloEnvLayer;
+
+        void ClearLookPreview()
+        {
+            compareStockLook = false;
+            soloEnvLayer.reset();
+        }
+
+        bool CanChangeLookPlayhead()
+        {
+            const auto game = Mod::GetGameInterface();
+            const auto& capture = Components::CaptureManager::Get();
+            return game && game->GetGameState() == Types::GameState::InDemo && !environmentReplayKey.empty() &&
+                   EnvironmentScope::CanJump(capture.IsCapturing(), capture.IsRestarting(),
+                                             Components::Rewinding::IsRewinding(), game->IsDemoSeeking());
+        }
+
+        bool IsEnvironmentPreviewSafe()
+        {
+            return Components::Playback::IsPaused() && CanChangeLookPlayhead();
+        }
+
+        void SaveEnvironmentIfDirty(bool force)
+        {
+            if ((!weatherDirty && !lightingDirty) ||
+                (!force && ImGui::GetCurrentContext() && ImGui::IsMouseDown(ImGuiMouseButton_Left)))
+                return;
+            weatherDirty = lightingDirty = false;
+            // A live match's look is temporary; only an identified replay is persisted.
+            if (environmentReplayKey.empty()) return;
+            auto& weather = PreferencesConfiguration::Get().weather;
+            if (!weather.is_object()) weather = nlohmann::json::object();
+            auto& edit = weather["environment"];
+            if (!edit.is_object()) edit = nlohmann::json::object();
+            auto& looks = edit["baseByReplay"];
+            if (!looks.is_object()) looks = nlohmann::json::object();
+            looks[environmentReplayKey] = EnvironmentSnapshot(true);
             Configuration::Get().Write(true);
+        }
+
+        std::string EnvironmentFilm()
+        {
+            const auto game = Mod::GetGameInterface();
+            return game && game->GetGame() == Types::Game::T6 && game->GetGameState() == Types::GameState::InDemo
+                       ? PathUtils::ToUtf8(std::filesystem::path(game->GetDemoInfo().path)) : std::string{};
+        }
+
+        void RefreshEnvironmentScope()
+        {
+            const auto game = Mod::GetGameInterface();
+            if (!game || game->GetGame() != Types::Game::T6) return;
+            const auto state = game->GetGameState();
+            const auto map = state == Types::GameState::MainMenu ? std::string{} :
+                                 game->GetDvarText("mapname").value_or("");
+            const auto film = EnvironmentFilm();
+            auto replayKey = EnvironmentScope::DemoKey(map, film);
+            auto sceneKey = state == Types::GameState::InDemo && !replayKey.empty() ? "demo:" + replayKey :
+                            state == Types::GameState::InGame && !map.empty() ? "live:" + map : std::string{};
+            const auto epoch = lookReplayEpoch.load();
+            if (environmentScopeEpoch != epoch)
+            {
+                environmentScopeEpoch = epoch;
+                ClearLookPreview();
+            }
+            if (sceneKey == environmentSceneKey) return;
+            SaveEnvironmentIfDirty(true);
+            environmentSceneKey = std::move(sceneKey);
+            compareStockLook = false;
+            soloEnvLayer.reset();
+            environmentReplayKey = std::move(replayKey);
+            weatherNow = EnvironmentScope::DefaultWeather<D3D11::Weather>();
+            occlusionStrength = volumetricSun = volumetricLights = volumetricGlow = fogDensity = fogLevel = sunShine = 0;
+            occlusionRadius = 40;
+            volumetricReach = 0.8f;
+            volumetricHaze = 1;
+            fogHeight = 500;
+            sunShineGloss = 0.5f;
+            if (const auto* saved = EnvironmentScope::SavedLook(PreferencesConfiguration::Get().weather,
+                                                               environmentReplayKey))
+                LoadEnvironmentSnapshot(*saved, true);
+            D3D11::SetWeather(weatherNow);
+            ApplyLightingSettings();
+            environmentNeedsApply = true;
+        }
+
+        LookEditHistory::Scope LiveLookEditScope()
+        {
+            const auto game = Mod::GetGameInterface();
+            const auto film = EnvironmentFilm();
+            const auto map = !film.empty() && game ? game->GetDvarText("mapname").value_or("") : "";
+            return {EnvironmentScope::DemoKey(map, film), film, lookReplayEpoch.load()};
+        }
+
+        using ApplyLookEdit = bool (*)(const LookEditHistory::Scope&, const nlohmann::json&);
+
+        void CommitLookEdit(std::string_view label, const LookEditHistory::Scope& scope,
+                            const LookEditHistory::Change& change, ApplyLookEdit apply)
+        {
+            if (change.before == change.after)
+                return;
+            if (!CanChangeLookPlayhead() || !LookEditHistory::SameReplay(scope, LiveLookEditScope()) ||
+                !apply(scope, change.after))
+            {
+                Toasts::Show("Look edit could not be applied. Check the active replay and save location.");
+                return;
+            }
+            const auto restore = [scope, apply](const nlohmann::json& values) {
+                if (!LookEditHistory::SameReplay(scope, LiveLookEditScope()) || !apply(scope, values))
+                    Toasts::Show("Could not restore that Look edit in this replay.");
+            };
+            try
+            {
+                Components::UndoHistory::Get().Push(std::string(label),
+                    [restore, before = change.before] { restore(before); },
+                    [restore, after = change.after] { restore(after); });
+            }
+            catch (const std::exception& error)
+            {
+                LOG_WARN("Could not register Look undo: {}", error.what());
+                restore(change.before);
+            }
+        }
+
+        bool ApplyScreenLookChanges(const LookEditHistory::Scope& scope, const nlohmann::json& changes)
+        {
+            RefreshEnvironmentScope();
+            const auto base = LookEditHistory::WithScreenChanges(EnvironmentSnapshot(true), changes);
+            return ApplyVariantLook(scope.replay, {{"replay", scope.replay}, {"state", base}});
+        }
+
+        void CommitScreenLook(std::string_view label, const LookEditHistory::Scope& scope,
+                              const nlohmann::json& desired, bool includeDryZone)
+        {
+            const auto game = Mod::GetGameInterface();
+            const auto map = game ? game->GetDvarText("mapname").value_or("") : "";
+            if (const auto change = LookEditHistory::ScreenChange(EnvironmentSnapshot(true), desired,
+                                                                 scope.replay, map, includeDryZone))
+                CommitLookEdit(label, scope, *change, ApplyScreenLookChanges);
+            else
+                Toasts::Show("Invalid weather or screen-lighting settings. No Look edit was applied.");
+        }
+
+        bool ApplyLookFogSettings(const LookEditHistory::Scope&, const nlohmann::json& settings)
+        {
+            const auto game = Mod::GetGameInterface();
+            if (!game || !game->HasFogControls() || !LookEditHistory::ValidFogSettings(settings) ||
+                !Components::DvarControls::ApplyGameFogFromLook(settings))
+                return false;
+            // This restores the authored override, not a captured engine fog state.
+            ClearLookPreview();
+            return true;
+        }
+
+        bool ApplyLookLayerList(const LookEditHistory::Scope& scope, const nlohmann::json& layers)
+        {
+            auto& weather = PreferencesConfiguration::Get().weather;
+            const auto edit = weather.find("environment");
+            if (edit == weather.end() || !edit->is_object())
+                return false;
+            const auto films = edit->find(LookEditHistory::TIMED_LOOKS);
+            if (films == edit->end())
+                return false;
+            const auto* old = LookEditHistory::ReadLayers(*films, scope.replay);
+            if (!old)
+                return false;
+            const auto before = *old;
+            if (!LookEditHistory::ReplaceLayers(*films, scope.replay, layers))
+                return false;
+            if (!Configuration::Get().TryWrite(true))
+            {
+                LookEditHistory::ReplaceLayers(*films, scope.replay, before);
+                return false;
+            }
+            ClearLookPreview();
+            environmentNeedsApply = true;
+            return true;
+        }
+
+        namespace RegionalShine = Components::RegionalShine;
+
+        struct RegionalShineDraft
+        {
+            LookEditHistory::Scope scope;
+            std::size_t index{};
+            nlohmann::json source;
+            RegionalShine::Clip clip;
+        };
+        std::optional<RegionalShineDraft> shineLayerDraft;
+
+        namespace TimedLookGraph = Components::TimedLookGraph;
+        struct EffectGraphDraft
+        {
+            LookEditHistory::Scope scope;
+            std::size_t index{};
+            nlohmann::json source;
+            TimedLookGraph::Graph graph;
+        };
+        std::optional<EffectGraphDraft> effectGraphDraft;
+
+        void DrawEffectGraph(TimedLookGraph::Graph& graph)
+        {
+            const auto title = [](const TimedLookGraph::Node& node) {
+                return std::format("{}  {}", node.id, TimedLookGraph::Name(node.kind));
+            };
+            const auto link = [&](const char* label, unsigned& linkId, const TimedLookGraph::Node* destination, bool driver) {
+                const auto* connected = TimedLookGraph::Find(graph, linkId);
+                const auto shown = connected ? title(*connected) : driver ? "1 (constant)" : "Base look";
+                if (!ImGui::BeginCombo(label, shown.c_str()))
+                    return;
+                if (destination && ImGui::Selectable(driver ? "1 (constant)" : "Base look", !linkId))
+                    linkId = 0;
+                for (std::size_t slot = 0; slot < graph.count; ++slot)
+                {
+                    const auto& source = graph.nodes[slot];
+                    const bool allowed = destination ? TimedLookGraph::Connectable(graph, *destination, source.id, driver) :
+                                                       TimedLookGraph::IsEffect(source.kind);
+                    if (allowed && ImGui::Selectable(title(source).c_str(), linkId == source.id))
+                        linkId = source.id;
+                }
+                ImGui::EndCombo();
+            };
+            ImGui::TextDisabled("Connect Look inputs and use an optional amount ramp.");
+            ImGui::SetItemTooltip("Connections compose Look values. The native render order stays the same.");
+            link("Output", graph.output, nullptr, false);
+            unsigned remove = 0;
+            for (std::size_t slot = 0; slot < graph.count; ++slot)
+            {
+                auto& node = graph.nodes[slot];
+                ImGui::PushID(static_cast<int>(node.id));
+                if (ImGui::TreeNode(title(node).c_str()))
+                {
+                    auto& v = node.controls;
+                    if (node.kind == TimedLookGraph::Kind::Ramp)
+                    {
+                        ImGui::SliderFloat("At start", &v[0], 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                        ImGui::SliderFloat("At end", &v[1], 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                    }
+                    else
+                    {
+                        link("Look input", node.input, &node, false);
+                        link("Amount driver", node.driver, &node, true);
+                        if (node.kind == TimedLookGraph::Kind::Shine)
+                        {
+                            ImGui::SliderFloat("Shine", &v[0], 0, 2, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                            ImGui::SliderFloat("Gloss", &v[1], 0, 1, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                        }
+                        else
+                        {
+                            ImGui::SliderFloat("Density", &v[0], 0, 5, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                            ImGui::SliderFloat("Height", &v[1], 50, 3000, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+                            ImGui::SliderFloat("Level", &v[2], -1500, 1500, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+                        }
+                    }
+                    if (ImGui::SmallButton("Remove node"))
+                        remove = node.id;
+                    ImGui::TreePop();
+                }
+                ImGui::PopID();
+            }
+            if (remove)
+                TimedLookGraph::Remove(graph, remove);
+            ImGui::BeginDisabled(graph.count >= TimedLookGraph::MAX_NODES);
+            if (ImGui::BeginCombo("##newLookNode", "Add node..."))
+            {
+                for (const auto kind : {TimedLookGraph::Kind::Ramp, TimedLookGraph::Kind::Shine,
+                                        TimedLookGraph::Kind::ScreenFog})
+                    if (ImGui::Selectable(TimedLookGraph::Name(kind)))
+                        TimedLookGraph::Add(graph, kind);
+                ImGui::EndCombo();
+            }
+            ImGui::EndDisabled();
+        }
+
+        void DrawRegionalShineMask(const char* label, RegionalShine::Mask& mask, RegionalShine::Shape shape)
+        {
+            ImGui::PushID(label);
+            ImGui::TextDisabled("%s", label);
+            if (shape == RegionalShine::Shape::Quadrilateral)
+            {
+                const char* corners[] = {"Corner A", "Corner B", "Corner C", "Corner D"};
+                for (std::size_t i = 0; i < mask.corners.size(); ++i)
+                    ImGui::DragFloat2(corners[i], mask.corners[i].data(), 0.005f, 0.0f, 1.0f, "%.3f",
+                                      ImGuiSliderFlags_AlwaysClamp);
+            }
+            else
+            {
+                ImGui::DragFloat2("Center X / Y", mask.center.data(), 0.005f, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                ImGui::DragFloat2("Width / height", mask.size.data(), 0.005f, 0.02f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            }
+            ImGui::SliderFloat("Feather", &mask.feather, 0.0f, 0.25f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::PopID();
+        }
+
+        void DrawEnvironmentControls()
+        {
+            const auto film = EnvironmentFilm();
+            auto& edit = PreferencesConfiguration::Get().weather["environment"];
+            if (!edit.is_object()) edit = nlohmann::json::object();
+            const auto tick = film.empty() ? 0u : Components::Playback::GetTimelineTick();
+            if (const auto* layers = LookEditHistory::FindTimedLayers(edit, environmentReplayKey); layers)
+                {
+                    std::size_t activeCount = 0;
+                    std::string names;
+                    for (const auto& layer : *layers)
+                        if (const auto span = EnvironmentScope::ReadLayerRange(layer);
+                            span && (RegionalShine::Read(layer).has_value() || TimedLookGraph::Read(layer).has_value() ||
+                                     (!layer.contains("effect") && layer.contains("variant") && layer["variant"].is_object())) &&
+                            EnvironmentScope::LayerWeight(tick, span->start, span->end, span->fadeSeconds) > 0)
+                        {
+                            if (++activeCount <= 3)
+                            {
+                                const auto name = layer.find("name");
+                                if (!names.empty()) names += ", ";
+                                names += name != layer.end() && name->is_string() ?
+                                    name->get_ref<const std::string&>().substr(0, 64) : "Environment";
+                            }
+                        }
+                    if (activeCount > 3) names += std::format(" +{}", activeCount - 3);
+                    ImGui::TextWrapped("At playhead: %s", names.empty() ? "No timed look layers" : names.c_str());
+                }
+            if (!ImGui::TreeNode("Saved looks and timeline layers"))
+                return;
+            const LookEditHistory::Scope scope{environmentReplayKey, film, lookReplayEpoch.load()};
+            const bool canEdit = CanChangeLookPlayhead();
+            if (!environmentReplayKey.empty())
+            {
+                const bool previewSafe = IsEnvironmentPreviewSafe();
+                ImGui::BeginDisabled(!previewSafe);
+                if (ImGui::Checkbox("Compare stock weather and lighting##envCompare", &compareStockLook))
+                    soloEnvLayer.reset();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip("%s", previewSafe ?
+                        "Preview only. Mutes authored weather, screen lighting and game fog overrides without touching saved edits." :
+                        "Pause playback and finish any seek or capture to compare.");
+                ImGui::EndDisabled();
+                auto& saved = edit["shotSnapshots"];
+                if (!saved.is_object()) saved = nlohmann::json::object();
+                if (ImGui::TreeNode("This replay's look snapshot"))
+                {
+                    auto currentLook = EnvironmentSnapshot(true);
+                    const auto game = Mod::GetGameInterface();
+                    const bool hasFog = game && game->HasFogControls();
+                    if (hasFog) currentLook["gameFog"] = Components::DvarControls::SaveGameFogForLook();
+                    ImGui::BeginDisabled(!canEdit);
+                    if (ImGui::Button("Save snapshot here"))
+                    {
+                        saved[environmentReplayKey] = currentLook;
+                        Configuration::Get().Write(true);
+                    }
+                    if (const auto snapshot = saved.find(environmentReplayKey); snapshot != saved.end())
+                    {
+                        ImGui::TextDisabled("%s", *snapshot == currentLook ?
+                            "Saved look settings match." : "One or more look settings differ from the snapshot.");
+                        if (ImGui::Button("Apply saved weather and lighting"))
+                            CommitScreenLook("apply saved weather and lighting", scope, *snapshot, true);
+                        if (hasFog && snapshot->contains("gameFog"))
+                        {
+                            if (ImGui::Button("Apply saved game fog settings"))
+                            {
+                                const auto& desired = snapshot->at("gameFog");
+                                if (LookEditHistory::ValidFogSettings(desired))
+                                    CommitLookEdit("apply saved game fog settings", scope,
+                                                   {currentLook.at("gameFog"), desired}, ApplyLookFogSettings);
+                                else
+                                    Toasts::Show("Invalid saved game fog settings. Current settings were kept.");
+                            }
+                            ImGui::SetItemTooltip("Separate from weather and lighting. Restores the replay's authored fog override.");
+                        }
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::TreePop();
+                }
+            }
+            auto& variants = edit["variants"];
+            if (!variants.is_object()) variants = nlohmann::json::object();
+            static std::array<char, 64> variantName{};
+            static std::string selected;
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            ImGui::InputTextWithHint("##environmentName", "Variant name", variantName.data(), variantName.size());
+            ImGui::BeginDisabled(!variantName.front());
+            if (ImGui::Button("Save current"))
+            {
+                selected = variantName.data();
+                variants[selected] = EnvironmentSnapshot();
+                Configuration::Get().Write(true);
+            }
+            ImGui::EndDisabled();
+            if (ImGui::BeginCombo("Variant", selected.empty() ? "Choose a variant" : selected.c_str()))
+            {
+                for (const auto& [name, _] : variants.items())
+                {
+                    ImGui::PushID(name.c_str());
+                    if (ImGui::Selectable(name.c_str(), name == selected)) selected = name;
+                    ImGui::PopID();
+                }
+                ImGui::EndCombo();
+            }
+            if (variants.contains(selected))
+            {
+                ImGui::TextWrapped("Applies precipitation, atmosphere, ground FX and screen lighting. Leaves the dry zone, engine fog and camera alone.");
+                ImGui::BeginDisabled(!canEdit);
+                if (ImGui::Button("Apply to this shot"))
+                    CommitScreenLook("apply a named look", scope, variants.at(selected), false);
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                if (ImGui::Button("Delete variant"))
+                {
+                    variants.erase(selected);
+                    selected.clear();
+                    Configuration::Get().Write(true);
+                }
+            }
+
+            if (!environmentReplayKey.empty())
+            {
+                static std::string rangeReplay;
+                static std::uint32_t start = 0, end = 0;
+                static float fade = 0.5f;
+                const auto last = Components::Playback::GetTimelineEnd();
+                if (rangeReplay != environmentReplayKey)
+                {
+                    rangeReplay = environmentReplayKey;
+                    start = tick;
+                    end = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                        static_cast<std::uint64_t>(tick) + 5000, last));
+                }
+                ImGui::BeginDisabled(!canEdit);
+                if (ImGui::Button("Start at playhead")) start = tick;
+                ImGui::SameLine();
+                if (ImGui::Button("End at playhead")) end = tick;
+                ImGui::EndDisabled();
+                ImGui::Text("%s to %s", Toasts::FormatTime(start).c_str(), Toasts::FormatTime(end).c_str());
+                ImGui::SliderFloat("Fade in and out", &fade, 0.0f, 5.0f, "%.2f s", ImGuiSliderFlags_AlwaysClamp);
+                auto& films = edit[LookEditHistory::TIMED_LOOKS];
+                if (films.is_null()) films = nlohmann::json::object();
+                const auto* layers = LookEditHistory::ReadLayers(films, scope.replay);
+                if (const auto* legacy = LookEditHistory::LegacyLayersForImport(edit, scope); legacy && layers)
+                {
+                    ImGui::BeginDisabled(!canEdit);
+                    if (ImGui::SmallButton("Import earlier layers"))
+                    {
+                        const auto game = Mod::GetGameInterface();
+                        const auto map = game ? game->GetDvarText("mapname").value_or("") : "";
+                        const bool valid = std::ranges::all_of(*legacy, [&](const auto& row) {
+                            return EnvironmentScope::ReadLayerRange(row).has_value() && row.contains("variant") &&
+                                VariantScreenLook::Validate({{"replay", scope.replay}, {"state", row.at("variant")}},
+                                                            scope.replay, map);
+                        });
+                        if (valid)
+                        {
+                            CommitLookEdit("import earlier timed layers", scope, {*layers, *legacy}, ApplyLookLayerList);
+                            layers = LookEditHistory::ReadLayers(films, scope.replay);
+                        }
+                        else Toasts::Show("These layers are invalid for this replay; nothing was changed.");
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::SetItemTooltip("An older edit used this file name without recording its map. Import only if it belongs here.");
+                }
+                if (!layers)
+                    ImGui::TextWrapped("Saved layer list is invalid or exceeds its limit; kept unchanged.");
+                ImGui::BeginDisabled(!canEdit || end <= start || end > last || !layers ||
+                                     layers->size() >= LookEditHistory::MAX_LAYERS);
+                if (ImGui::Button("Add timed layer"))
+                {
+                    const bool fromVariant = variants.contains(selected);
+                    const auto settings = fromVariant ? variants.at(selected) : EnvironmentSnapshot();
+                    const auto game = Mod::GetGameInterface();
+                    const auto map = game ? game->GetDvarText("mapname").value_or("") : "";
+                    if (VariantScreenLook::Validate({{"replay", scope.replay}, {"state", settings}}, scope.replay, map))
+                    {
+                        auto updated = *layers;
+                        updated.push_back({{"start", start}, {"end", end}, {"fade", fade},
+                                           {"name", fromVariant ? selected : "Current environment"},
+                                           {"variant", settings}});
+                        CommitLookEdit("add a timed Look layer", scope, {*layers, std::move(updated)}, ApplyLookLayerList);
+                        layers = LookEditHistory::ReadLayers(films, scope.replay);
+                    }
+                    else
+                        Toasts::Show("Invalid weather or screen-lighting settings; no layer was added.");
+                }
+                ImGui::EndDisabled();
+                ImGui::SetItemTooltip("Layers blend screen atmosphere, precipitation, ground effects and lighting. They don't change game fog or the dry zone.");
+                const auto regionCount = layers ? std::ranges::count_if(*layers, [](const auto& row) {
+                    return RegionalShine::IsLayer(row);
+                }) : 0;
+                const bool regionRoom = static_cast<std::size_t>(regionCount) < RegionalShine::MAX_REGIONS;
+                ImGui::BeginDisabled(!canEdit || end <= start || end > last || !layers ||
+                                     layers->size() >= LookEditHistory::MAX_LAYERS || !regionRoom);
+                if (ImGui::SmallButton("Add Regional Shine"))
+                {
+                    auto updated = *layers;
+                    updated.push_back({{"start", start}, {"end", end}, {"fade", fade}, {"name", RegionalShine::EFFECT},
+                                       {"effect", RegionalShine::EFFECT},
+                                       {"region", RegionalShine::Write<nlohmann::json>({})}});
+                    CommitLookEdit("add a Regional Shine layer", scope, {*layers, std::move(updated)}, ApplyLookLayerList);
+                    layers = LookEditHistory::ReadLayers(films, scope.replay);
+                }
+                ImGui::EndDisabled();
+                ImGui::SetItemTooltip("Animate a screen-space mask over Shine. Regional layers run over the environment look; later regions take precedence.");
+                const auto& style = ImGui::GetStyle();
+                const float roomRight = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+                if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + ImGui::CalcTextSize("Add Effect Graph").x +
+                    2.0f * style.FramePadding.x <= roomRight)
+                    ImGui::SameLine();
+                ImGui::BeginDisabled(!canEdit || end <= start || end > last || !layers ||
+                                     layers->size() >= LookEditHistory::MAX_LAYERS);
+                if (ImGui::SmallButton("Add Effect Graph"))
+                {
+                    auto updated = *layers;
+                    updated.push_back({{"start", start}, {"end", end}, {"fade", fade}, {"name", TimedLookGraph::EFFECT},
+                                       {"effect", TimedLookGraph::EFFECT},
+                                       {"graph", TimedLookGraph::Write<nlohmann::json>(TimedLookGraph::Starter())}});
+                    CommitLookEdit("add a timed Effect Graph", scope, {*layers, std::move(updated)}, ApplyLookLayerList);
+                    layers = LookEditHistory::ReadLayers(films, scope.replay);
+                }
+                ImGui::EndDisabled();
+                ImGui::SetItemTooltip("Connect two native Look passes: Shine and Screen Fog. Amount ramps animate their strengths.");
+                if (shineLayerDraft && !LookEditHistory::SameReplay(shineLayerDraft->scope, scope))
+                    shineLayerDraft.reset();
+                if (effectGraphDraft && !LookEditHistory::SameReplay(effectGraphDraft->scope, scope))
+                    effectGraphDraft.reset();
+                if (layers)
+                {
+                    if (soloEnvLayer && *soloEnvLayer >= layers->size())
+                        soloEnvLayer.reset();
+                    std::optional<std::uint32_t> seek;
+                    for (std::size_t index = 0; index < layers->size(); ++index)
+                    {
+                        const auto& layer = (*layers)[index];
+                        const auto range = EnvironmentScope::ReadLayerRange(layer);
+                        if (!range) continue;
+                        const auto from = Toasts::FormatTime(range->start);
+                        const auto to = Toasts::FormatTime(range->end);
+                        const auto name = layer.contains("name") && layer["name"].is_string() ?
+                                              layer["name"].get<std::string>() : "Environment";
+                        const auto weight = EnvironmentScope::LayerWeight(tick, range->start, range->end,
+                                                                           range->fadeSeconds);
+                        const char* state = tick < range->start ? "Before In" : tick >= range->end ? "After Out" :
+                                            weight <= 0.0f ? "Fade boundary" : "Active";
+                        ImGui::PushID(static_cast<int>(index));
+                        const auto label = std::format("{}  {} to {}  ({:.0f}%)###timedLookLayer", name, from, to,
+                                                       weight * 100.0f);
+                        bool remove = false;
+                        std::optional<nlohmann::json> duplicate;
+                        const auto regional = RegionalShine::Read(layer);
+                        const auto graph = TimedLookGraph::Read(layer);
+                        std::optional<RegionalShine::Clip> changeShine;
+                        std::optional<TimedLookGraph::Graph> changeGraph;
+                        if (ImGui::TreeNode(label.c_str()))
+                        {
+                            ImGui::TextDisabled("%s. Fade: %.2f s", state, range->fadeSeconds);
+                            if (regional)
+                            {
+                                if (shineLayerDraft && shineLayerDraft->index == index && shineLayerDraft->source != layer)
+                                    shineLayerDraft.reset();
+                                if (!shineLayerDraft || shineLayerDraft->index != index)
+                                {
+                                    ImGui::BeginDisabled(!canEdit);
+                                    if (ImGui::SmallButton("Edit mask and shine"))
+                                        shineLayerDraft = RegionalShineDraft{scope, index, layer, *regional};
+                                    ImGui::EndDisabled();
+                                }
+                                if (shineLayerDraft && shineLayerDraft->index == index)
+                                {
+                                    auto& draft = shineLayerDraft->clip;
+                                    ImGui::SliderFloat("Shine", &draft.strength, 0.0f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                                    ImGui::SliderFloat("Gloss", &draft.gloss, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                                    int shape = static_cast<int>(draft.shape);
+                                    if (ImGui::Combo("Shape", &shape, "Rectangle\0Ellipse\0Four corners\0"))
+                                    {
+                                        draft.shape = static_cast<RegionalShine::Shape>(shape);
+                                        if (draft.shape == RegionalShine::Shape::Quadrilateral)
+                                        {
+                                            draft.start.corners = RegionalShine::RectangleCorners(draft.start);
+                                            draft.end.corners = RegionalShine::RectangleCorners(draft.end);
+                                        }
+                                    }
+                                    DrawRegionalShineMask("Mask at start", draft.start, draft.shape);
+                                    DrawRegionalShineMask("Mask at end", draft.end, draft.shape);
+                                    ImGui::SetItemTooltip("Values are fractions of the game view, with Y measured from the top.");
+                                    const bool valid = RegionalShine::Valid(draft);
+                                    if (!valid)
+                                        ImGui::TextDisabled("Keep the corners clockwise and convex through the move.");
+                                    ImGui::BeginDisabled(!canEdit || !valid);
+                                    if (ImGui::SmallButton("Apply mask"))
+                                        changeShine = draft;
+                                    ImGui::EndDisabled();
+                                    ImGui::SameLine();
+                                    if (ImGui::SmallButton("Cancel") || changeShine)
+                                        shineLayerDraft.reset();
+                                }
+                            }
+                            else if (graph)
+                            {
+                                if (effectGraphDraft && effectGraphDraft->index == index && effectGraphDraft->source != layer)
+                                    effectGraphDraft.reset();
+                                if (!effectGraphDraft || effectGraphDraft->index != index)
+                                {
+                                    ImGui::BeginDisabled(!canEdit);
+                                    if (ImGui::SmallButton("Edit nodes"))
+                                        effectGraphDraft = EffectGraphDraft{scope, index, layer, *graph};
+                                    ImGui::EndDisabled();
+                                }
+                                if (effectGraphDraft && effectGraphDraft->index == index)
+                                {
+                                    auto& draft = effectGraphDraft->graph;
+                                    DrawEffectGraph(draft);
+                                    const bool valid = TimedLookGraph::Valid(draft);
+                                    if (!valid) ImGui::TextDisabled("Connect a Shine or Screen Fog node to Output.");
+                                    ImGui::BeginDisabled(!canEdit || !valid);
+                                    if (ImGui::SmallButton("Apply graph"))
+                                        changeGraph = draft;
+                                    ImGui::EndDisabled();
+                                    ImGui::SameLine();
+                                    if (ImGui::SmallButton("Cancel") || changeGraph)
+                                        effectGraphDraft.reset();
+                                }
+                            }
+                            else if (layer.contains("effect"))
+                                ImGui::TextDisabled("Unknown or invalid typed adjustment; not applied.");
+                            bool solo = soloEnvLayer == index;
+                            ImGui::BeginDisabled(!IsEnvironmentPreviewSafe());
+                            if (ImGui::Checkbox("Preview this layer only", &solo))
+                            {
+                                soloEnvLayer = solo ? std::make_optional(index) : std::nullopt;
+                                compareStockLook = false;
+                            }
+                            ImGui::EndDisabled();
+                            ImGui::BeginDisabled(!canEdit);
+                            if (ImGui::SmallButton("Jump In")) seek = range->start;
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Fade in end")) seek = EnvironmentScope::FadeInEnd(*range);
+                            if (ImGui::SmallButton("Fade out start"))
+                                seek = range->end - (EnvironmentScope::FadeInEnd(*range) - range->start);
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Jump Out")) seek = range->end;
+                            ImGui::EndDisabled();
+                            const auto copied = EnvironmentScope::DuplicateAt(*range, tick, last);
+                            ImGui::BeginDisabled(!canEdit || !copied || layers->size() >= LookEditHistory::MAX_LAYERS ||
+                                                 (layer.contains("effect") && !graph && (!regional || !regionRoom)));
+                            if (ImGui::SmallButton("Duplicate at playhead") && copied)
+                            {
+                                duplicate = layer;
+                                (*duplicate)["start"] = copied->start;
+                                (*duplicate)["end"] = copied->end;
+                            }
+                            ImGui::EndDisabled();
+                            ImGui::SameLine();
+                            ImGui::BeginDisabled(!canEdit);
+                            remove = ImGui::SmallButton("Remove");
+                            ImGui::EndDisabled();
+                            ImGui::TreePop();
+                        }
+                        ImGui::PopID();
+                        if (remove || duplicate || changeShine || changeGraph)
+                        {
+                            auto updated = *layers;
+                            if (remove) updated.erase(index);
+                            else if (duplicate) updated.push_back(std::move(*duplicate));
+                            else if (changeShine) updated[index]["region"] = RegionalShine::Write<nlohmann::json>(*changeShine);
+                            else updated[index]["graph"] = TimedLookGraph::Write<nlohmann::json>(*changeGraph);
+                            CommitLookEdit(remove ? "remove a timed Look layer" : duplicate ? "duplicate a timed Look layer" :
+                                           changeShine ? "edit a Regional Shine mask" : "edit a timed Effect Graph",
+                                           scope, {*layers, std::move(updated)}, ApplyLookLayerList);
+                            shineLayerDraft.reset();
+                            effectGraphDraft.reset();
+                            break;
+                        }
+                    }
+                    if (seek && *seek <= last && CanChangeLookPlayhead() &&
+                        LookEditHistory::SameReplay(scope, LiveLookEditScope()))
+                    {
+                        ClearLookPreview();
+                        Components::Playback::SeekTimeline(*seek);
+                    }
+                }
+            }
+            ImGui::TreePop();
         }
     }  // namespace
 
-    void LoadWeatherSettings()
+    std::optional<nlohmann::json> CaptureVariantLook(std::string_view replayKey)
     {
-        const auto& kept = PreferencesConfiguration::Get().weather;
-        if (!kept.is_object() || kept.empty())
-            return;
-        for (const auto& [name, value] : WeatherValues())
-            if (kept.contains(name) && kept[name].is_number())
-                *value = kept[name].get<float>();
-        if (kept.contains("round") && kept["round"].is_boolean())
-            weatherNow.round = kept["round"].get<bool>();
+        RefreshEnvironmentScope();
+        if (replayKey.empty() || replayKey != environmentReplayKey)
+            return std::nullopt;
+        const auto game = Mod::GetGameInterface();
+        const auto map = game ? game->GetDvarText("mapname").value_or("") : std::string{};
+        nlohmann::json snapshot = {{"replay", std::string(replayKey)}, {"state", EnvironmentSnapshot(true)}};
+        if (!ValidateVariantLook(snapshot, replayKey, map))
+            return std::nullopt;
+        return snapshot;
+    }
+
+    bool ValidateVariantLook(const nlohmann::json& snapshot, std::string_view replayKey, std::string_view map)
+    {
+        return VariantScreenLook::Validate(snapshot, replayKey, map);
+    }
+
+    bool ApplyVariantLook(std::string_view replayKey, const nlohmann::json& snapshot)
+    {
+        RefreshEnvironmentScope();
+        const auto game = Mod::GetGameInterface();
+        if (replayKey.empty() || replayKey != environmentReplayKey || !game ||
+            !ValidateVariantLook(snapshot, replayKey, game->GetDvarText("mapname").value_or("")))
+            return false;
+        LoadEnvironmentSnapshot(snapshot.at("state"), true);
+        ClearLookPreview();
         D3D11::SetWeather(weatherNow);
+        ApplyLightingSettings();
+        environmentNeedsApply = true;
+        weatherDirty = lightingDirty = true;
+        return true;
+    }
+
+    bool IsStockLookComparisonActive()
+    {
+        if (!compareStockLook || !IsEnvironmentPreviewSafe())
+            return false;
+        const auto game = Mod::GetGameInterface();
+        return game && EnvironmentScope::DemoKey(game->GetDvarText("mapname").value_or(""), EnvironmentFilm()) ==
+                           environmentReplayKey;
+    }
+
+    void ApplyEnvironmentAtPlayhead()
+    {
+        static bool activeLastFrame = false;
+        static bool previewWasActive = false;
+        RefreshEnvironmentScope();
+        SaveEnvironmentIfDirty();
+        const auto& preferences = PreferencesConfiguration::Get().weather;
+        const auto environment = preferences.find("environment");
+        const bool canPreview = IsEnvironmentPreviewSafe();
+        if (!canPreview)
+            ClearLookPreview();
+        const bool muted = canPreview && compareStockLook;
+        const auto solo = canPreview ? soloEnvLayer : std::nullopt;
+        const bool preview = muted || solo.has_value();
+        if (!activeLastFrame && !environmentNeedsApply && !preview && !previewWasActive &&
+            (environment == preferences.end() || !environment->is_object()))
+            return;
+        auto weather = preview ? EnvironmentScope::DefaultWeather<D3D11::Weather>() : weatherNow;
+        auto sun = volumetricSun;
+        auto lights = volumetricLights;
+        auto glow = volumetricGlow;
+        auto fog = fogDensity;
+        auto reach = volumetricReach;
+        auto haze = volumetricHaze;
+        auto height = fogHeight;
+        auto level = fogLevel;
+        auto occlusion = occlusionStrength;
+        auto radius = occlusionRadius;
+        auto shine = sunShine;
+        auto gloss = sunShineGloss;
+        if (preview)
+        {
+            // Timed looks carry weather values, not the replay's map-space exclusion box.
+            if (solo)
+                weather.dryZone = weatherNow.dryZone;
+            sun = lights = glow = fog = level = occlusion = shine = 0;
+            reach = 0.8f;
+            haze = 1;
+            height = 500;
+            radius = 40;
+            gloss = 0.5f;
+        }
+        bool active = false;
+        RegionalShine::Packet regionalShine;
+        if (!muted && !environmentReplayKey.empty() && environment != preferences.end() && environment->is_object())
+            if (const auto* layers = LookEditHistory::FindTimedLayers(*environment, environmentReplayKey); layers)
+                {
+                    const auto tick = Components::Playback::GetTimelineTick();
+                    for (std::size_t index = 0; index < layers->size(); ++index)
+                    {
+                        if (solo && *solo != index) continue;
+                        const auto& layer = (*layers)[index];
+                        const auto range = EnvironmentScope::ReadLayerRange(layer);
+                        if (!range) continue;
+                        const float weight = EnvironmentScope::LayerWeight(tick, range->start, range->end, range->fadeSeconds);
+                        if (layer.contains("effect"))
+                        {
+                            // Unknown typed adjustments never fall into the global environment path. Counting active
+                            // layers rather than authoring more also keeps hand-edited files inside the GPU budget.
+                            if (weight > 0.0f)
+                            {
+                                if (const auto region = RegionalShine::Read(layer))
+                                    active |= regionalShine.Append(RegionalShine::At(*region, tick, range->start, range->end, weight));
+                                else if (const auto graph = TimedLookGraph::Read(layer))
+                                    if (const auto look = TimedLookGraph::Evaluate(*graph, {shine, gloss, fog, height, level},
+                                                                                    tick, range->start, range->end, weight))
+                                    {
+                                        shine = look->shine;
+                                        gloss = look->gloss;
+                                        fog = look->fog;
+                                        height = look->height;
+                                        level = look->level;
+                                        active = true;
+                                    }
+                            }
+                            continue;
+                        }
+                        if (weight <= 0.0f || !layer.contains("variant")) continue;
+                        const auto& variant = layer["variant"];
+                        if (!variant.is_object() || !variant.contains("weather") || !variant.contains("light"))
+                            continue;
+                        const auto mix = [&](const nlohmann::json& source, const char* key, float& value,
+                                             float minimum, float maximum)
+                        {
+                            value = std::lerp(value, std::clamp(EnvironmentValue(source, key, value), minimum, maximum),
+                                              weight);
+                        };
+                        const auto& sky = variant["weather"];
+                        if (sky.is_object())
+                            if (const auto round = sky.find("round"); weight >= 0.5f && round != sky.end() &&
+                                round->is_boolean())
+                                weather.round = round->get<bool>();
+                        const auto colour = [&](const nlohmann::json& source, glm::vec3& value, const char* r,
+                                                const char* g, const char* b) {
+                            mix(source, r, value.x, 0, 1);
+                            mix(source, g, value.y, 0, 1);
+                            mix(source, b, value.z, 0, 1);
+                        };
+                        mix(sky, "amount", weather.amount, 0, 4);
+                        mix(sky, "speed", weather.speed, -300, 1200);
+                        mix(sky, "wind", weather.wind, 0, 1000);
+                        weather.windYaw = EnvironmentScope::MixAngle(
+                            weather.windYaw, EnvironmentValue(sky, "windYaw", weather.windYaw), weight);
+                        mix(sky, "size", weather.size, 0.05f, 2);
+                        mix(sky, "streak", weather.streak, 0, 3);
+                        mix(sky, "sway", weather.sway, 0, 30);
+                        mix(sky, "opacity", weather.opacity, 0, 1);
+                        colour(sky, weather.color, "colorR", "colorG", "colorB");
+                        mix(sky, "glow", weather.glow, 0, 1);
+                        mix(sky, "dim", weather.dim, 0, 1);
+                        mix(sky, "lift", weather.lift, 0, 1);
+                        mix(sky, "mist", weather.mist, 0, 5);
+                        colour(sky, weather.mistColor, "mistR", "mistG", "mistB");
+                        mix(sky, "overcast", weather.overcast, 0, 1);
+                        mix(sky, "shelter", weather.shelter, 0, 1);
+                        mix(sky, "shelterHeight", weather.shelterHeight, 25, 1200);
+                        mix(sky, "lightning", weather.lightning, 0, 1);
+                        // Interval and direction change discretely; changing them gradually changes the strike schedule.
+                        if (weight >= 0.5f)
+                        {
+                            weather.lightningEvery = std::clamp(
+                                EnvironmentValue(sky, "lightningEvery", weather.lightningEvery), 2.0f, 40.0f);
+                            weather.boltYaw = EnvironmentScope::MixAngle(
+                                weather.boltYaw, EnvironmentValue(sky, "boltYaw", weather.boltYaw), 1.0f);
+                            weather.boltSpread = std::clamp(
+                                EnvironmentValue(sky, "boltSpread", weather.boltSpread), 10.0f, 360.0f);
+                        }
+                        mix(sky, "wetness", weather.wetness, 0, 1);
+                        mix(sky, "puddles", weather.puddles, 0, 1);
+                        mix(sky, "splashes", weather.splashes, 0, 1);
+                        mix(sky, "cover", weather.cover, 0, 1);
+                        colour(sky, weather.coverColor, "coverR", "coverG", "coverB");
+                        const auto& light = variant["light"];
+                        mix(light, "volumetricSun", sun, 0, 3);
+                        mix(light, "volumetricLights", lights, 0, 3);
+                        mix(light, "volumetricGlow", glow, 0, 3);
+                        mix(light, "volumetricReach", reach, 0.1f, 2.0f);
+                        mix(light, "volumetricHaze", haze, 0, 5);
+                        mix(light, "fogDensity", fog, 0, 5);
+                        mix(light, "fogHeight", height, 50, 3000);
+                        mix(light, "fogLevel", level, -1500, 1500);
+                        mix(light, "occlusionStrength", occlusion, 0, 3);
+                        mix(light, "occlusionRadius", radius, 5, 200);
+                        mix(light, "sunShine", shine, 0, 2);
+                        mix(light, "sunShineGloss", gloss, 0, 1);
+                        active = true;
+                    }
+                }
+        if (active || activeLastFrame || environmentNeedsApply || preview || previewWasActive)
+        {
+            D3D11::SetWeather(weather);
+            D3D11::SetVolumetrics(sun, lights, glow, reach, haze);
+            D3D11::SetFog(fog, height, level);
+            D3D11::SetOcclusion(occlusion, radius);
+            D3D11::SetShine(shine, gloss, regionalShine);
+        }
+        activeLastFrame = active;
+        previewWasActive = preview;
+        environmentNeedsApply = false;
     }
 
     void VisualsMenu::RenderWeather()
@@ -3480,9 +4450,11 @@ namespace IWXMVM::UI
         // (the pass is Direct3D 11's: Black Ops II's)
         if (Mod::GetGameInterface()->GetGame() != Types::Game::T6)
             return;
-        KeepWeatherSettings();
+        RefreshEnvironmentScope();
+        SaveEnvironmentIfDirty();
         bool reset = false;
-        const bool open = DrawSection(Section::Weather, ICON_FA_CLOUD_RAIN "  Weather", "Weather off", &reset);
+        const bool open = DrawSection(Section::Weather, ICON_FA_CLOUD_RAIN "  Weather",
+                                      "Disable weather only; keep lighting, game fog and the dry zone", &reset);
         if (reset)
         {
             // (what falls and the air are off; how they look is left as it was set)
@@ -3507,7 +4479,6 @@ namespace IWXMVM::UI
         bool changed = false;
         // the kinds, side by side as far as they fit (the rest go on the next row: all of them can be reached)
         {
-            // where the row ends, on the screen: what the next button has to fit before
             const float rightEdge = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
             const auto& presets = WeatherPresets();
             for (std::size_t i = 0; i < presets.size(); ++i)
@@ -3519,7 +4490,13 @@ namespace IWXMVM::UI
                     ImGui::SameLine();
                 if (ImGui::Button(std::format("{}##weatherKind{}", presets[i].name, i).c_str()))
                 {
+                    const auto shelter = weatherNow.shelter;
+                    const auto shelterHeight = weatherNow.shelterHeight;
+                    auto dryZone = std::move(weatherNow.dryZone);
                     weatherNow = presets[i].values;
+                    weatherNow.shelter = shelter;
+                    weatherNow.shelterHeight = shelterHeight;
+                    weatherNow.dryZone = std::move(dryZone);
                     changed = true;
                     NameChange(std::format("set the weather to {}", presets[i].name), presets[i].name);
                 }
@@ -3545,73 +4522,129 @@ namespace IWXMVM::UI
             return ImGui::ColorEdit3(id, glm::value_ptr(value), ImGuiColorEditFlags_NoInputs);
         };
 
-        ImGui::TextDisabled("What falls");
-        changed = row("Amount", "##weatherAmount",
-                      "How much falls: a light fall at 1, a downpour or a blizzard at 4. 0 is none (the mist and "
-                      "the overcast below still show)",
-                      &weatherNow.amount, 0.0f, 4.0f, 0.0f, "%.2f") ||
-                  changed;
-        changed = row("Fall Speed", "##weatherSpeed",
-                      "How fast it falls, in the game's units a second: fast for rain, slow for snow. Below 0 it "
-                      "rises, as embers do",
-                      &weatherNow.speed, -300.0f, 1200.0f, 400.0f, "%.0f") ||
-                  changed;
-        changed = row("Wind", "##weatherWind",
-                      "How fast the wind takes it sideways: it slants the rain and drives the snow",
-                      &weatherNow.wind, 0.0f, 1000.0f, 0.0f, "%.0f") ||
-                  changed;
-        changed = row("Wind Direction", "##weatherWindYaw",
-                      "Which way the wind blows, in degrees round from the map's x axis", &weatherNow.windYaw, 0.0f,
-                      360.0f, 180.0f, "%.0f") ||
-                  changed;
-        changed = row("Size", "##weatherSize",
-                      "How big each drop or flake is where it is nearest (game units): small for fine rain, large "
-                      "for big flakes. Further ones are bigger and sparser so they keep their size on the picture",
-                      &weatherNow.size, 0.05f, 2.0f, 0.14f, "%.2f") ||
-                  changed;
-        changed = row("Streak", "##weatherStreak",
-                      "How long a streak a drop makes as it moves, as the camera's shutter would: 1 is what a 24th "
-                      "of a second makes. 0 for still flakes",
-                      &weatherNow.streak, 0.0f, 3.0f, 0.6f, "%.2f") ||
-                  changed;
-        changed = row("Sway", "##weatherSway",
-                      "How far each one wanders from its path (game units): a little for drifting snow, more for "
-                      "ash and embers",
-                      &weatherNow.sway, 0.0f, 30.0f, 0.0f, "%.1f") ||
-                  changed;
-        changed = row("Opacity", "##weatherOpacity", "How much of what is behind each one it hides", &weatherNow.opacity,
-                      0.0f, 1.0f, 0.5f, "%.2f") ||
-                  changed;
-        changed = colorRow("Colour", "##weatherColor", "The colour of what falls", weatherNow.color) || changed;
-        changed = row("Glow", "##weatherGlow",
-                      "0 lit by the scene's light, as rain and snow are; 1 shining on its own, as embers do",
-                      &weatherNow.glow, 0.0f, 1.0f, 0.0f, "%.2f") ||
-                  changed;
+        if (ImGui::TreeNode("Particles and wind"))
         {
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted("Round");
-            ImGui::SetItemTooltip("Flakes and grains (round) instead of streaks (drops)");
-            ImGui::SameLine(ImGui::GetContentRegionAvail().x * 0.35f);
-            changed = ImGui::Checkbox("##weatherRound", &weatherNow.round) || changed;
-        }
-        {
-            float variation = 1.0f - weatherNow.dim;
-            if (row("Variation", "##weatherVariation", "How much brighter some are than others", &variation, 0.0f, 1.0f,
-                    0.5f, "%.2f"))
+            changed = row("Amount", "##weatherAmount",
+                          "How much falls: a light fall at 1, a downpour or a blizzard at 4. 0 is none (the mist and "
+                          "the overcast below still show)",
+                          &weatherNow.amount, 0.0f, 4.0f, 0.0f, "%.2f") ||
+                      changed;
+            changed = row("Fall Speed", "##weatherSpeed",
+                          "How fast it falls, in the game's units a second: fast for rain, slow for snow. Below 0 it "
+                          "rises, as embers do",
+                          &weatherNow.speed, -300.0f, 1200.0f, 400.0f, "%.0f") ||
+                      changed;
+            changed = row("Wind", "##weatherWind",
+                          "How fast the wind takes it sideways: it slants the rain and drives the snow",
+                          &weatherNow.wind, 0.0f, 1000.0f, 0.0f, "%.0f") ||
+                      changed;
+            changed = row("Wind Direction", "##weatherWindYaw",
+                          "Which way the wind blows, in degrees round from the map's x axis", &weatherNow.windYaw, 0.0f,
+                          360.0f, 180.0f, "%.0f") ||
+                      changed;
+            changed = row("Size", "##weatherSize",
+                          "How big each drop or flake is where it is nearest (game units): small for fine rain, large "
+                          "for big flakes. Further ones are bigger and sparser so they keep their size on the picture",
+                          &weatherNow.size, 0.05f, 2.0f, 0.14f, "%.2f") ||
+                      changed;
+            changed = row("Streak", "##weatherStreak",
+                          "How long a streak a drop makes as it moves, as the camera's shutter would: 1 is what a 24th "
+                          "of a second makes. 0 for still flakes",
+                          &weatherNow.streak, 0.0f, 3.0f, 0.6f, "%.2f") ||
+                      changed;
+            changed = row("Sway", "##weatherSway",
+                          "How far each one wanders from its path (game units): a little for drifting snow, more for "
+                          "ash and embers",
+                          &weatherNow.sway, 0.0f, 30.0f, 0.0f, "%.1f") ||
+                      changed;
+            changed = row("Opacity", "##weatherOpacity", "How much of what is behind each one it hides", &weatherNow.opacity,
+                          0.0f, 1.0f, 0.5f, "%.2f") ||
+                      changed;
+            changed = colorRow("Colour", "##weatherColor", "The colour of what falls", weatherNow.color) || changed;
+            changed = row("Glow", "##weatherGlow",
+                          "0 lit by the scene's light, as rain and snow are; 1 shining on its own, as embers do",
+                          &weatherNow.glow, 0.0f, 1.0f, 0.0f, "%.2f") ||
+                      changed;
             {
-                weatherNow.dim = 1.0f - variation;
-                changed = true;
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted("Round");
+                ImGui::SetItemTooltip("Flakes and grains (round) instead of streaks (drops)");
+                ImGui::SameLine(ImGui::GetContentRegionAvail().x * 0.35f);
+                changed = ImGui::Checkbox("##weatherRound", &weatherNow.round) || changed;
             }
+            {
+                float variation = 1.0f - weatherNow.dim;
+                if (row("Variation", "##weatherVariation", "How much brighter some are than others", &variation, 0.0f, 1.0f,
+                        0.5f, "%.2f"))
+                {
+                    weatherNow.dim = 1.0f - variation;
+                    changed = true;
+                }
+            }
+            changed = row("Keep Bright", "##weatherLift",
+                          "1: never darker than what is behind it, so snow stays white against a bright sky",
+                          &weatherNow.lift, 0.0f, 1.0f, 0.0f, "%.2f") ||
+                      changed;
+            ImGui::TreePop();
         }
-        changed = row("Keep Bright", "##weatherLift",
-                      "1: never darker than what is behind it, so snow stays white against a bright sky",
-                      &weatherNow.lift, 0.0f, 1.0f, 0.0f, "%.2f") ||
-                  changed;
-        changed = row("Under Cover", "##weatherShelter",
-                      "1: nothing falls under a roof, an awning or indoors. It is judged from the picture, so it "
-                      "is best where the roof can be seen above",
-                      &weatherNow.shelter, 0.0f, 1.0f, 0.0f, "%.2f") ||
-                  changed;
+
+        auto& uiPrefs = PreferencesConfiguration::Get().weather;
+        const auto pinSetting = uiPrefs.find("pinDryZoneControls");
+        bool pin = pinSetting != uiPrefs.end() && pinSetting->is_boolean() && pinSetting->get<bool>();
+        if (ImGui::Checkbox("Keep dry zone controls open", &pin))
+        {
+            uiPrefs["pinDryZoneControls"] = pin;
+            Configuration::Get().Write(true);
+        }
+        if (pin)
+            ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+        if (ImGui::TreeNode("Shelter and dry zone"))
+        {
+            changed = row("Under Cover", "##weatherShelter",
+                          "Keeps precipitation and ground effects out of covered areas. 0 allows indoor weather.",
+                          &weatherNow.shelter, 0.0f, 1.0f, EnvironmentScope::DEFAULT_ROOF_PROTECTION, "%.2f") ||
+                      changed;
+            if (weatherNow.shelter > 0.0f)
+                changed = row("Roof search height", "##weatherShelterHeight",
+                              "Height in game units between the two roof samples. Increase it for tall indoor spaces.",
+                              &weatherNow.shelterHeight, 25.0f, 1200.0f, 150.0f, "%.0f") ||
+                          changed;
+
+            auto& zone = weatherNow.dryZone;
+            const auto map = Mod::GetGameInterface()->GetDvarText("mapname").value_or("");
+            ImGui::TextWrapped("Current map: %s  |  Dry zone: %s", map.empty() ? "Not identified" : map.c_str(),
+                               zone.map == map && !map.empty() ? "Active" : "Not set for this map");
+            ImGui::BeginDisabled(map.empty());
+            if (ImGui::Button("Center on camera##weatherDryZone"))
+            {
+                if (const auto view = Components::Tracking::GetView())
+                {
+                    zone.map = map;
+                    zone.center = view->position;
+                    changed = true;
+                }
+            }
+            ImGui::SetItemTooltip("Places a box that blocks precipitation and wet ground on this map.");
+            ImGui::EndDisabled();
+            if (!zone.map.empty())
+            {
+                ImGui::SameLine();
+                if (ImGui::Button("Clear##weatherDryZone"))
+                {
+                    zone = {};
+                    changed = true;
+                }
+            }
+            if (!zone.map.empty() && zone.map == map)
+            {
+                changed = ImGui::DragFloat3("Center (X/Y/Z)##weatherDryCenter", glm::value_ptr(zone.center), 4.0f) ||
+                          changed;
+                changed = ImGui::DragFloat3("Size (X/Y/Z)##weatherDrySize", glm::value_ptr(zone.size), 4.0f, 32.0f,
+                                            10000.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp) ||
+                          changed;
+            }
+            ImGui::TreePop();
+        }
 
         ImGui::Dummy(ImVec2(0.0f, 2.0f));
         ImGui::TextDisabled("The air");
@@ -3650,7 +4683,7 @@ namespace IWXMVM::UI
             // (it goes with rain: drops that fall as streaks, not flakes, grains or embers)
             const bool rain = weatherNow.amount > 0.0f && !weatherNow.round && weatherNow.speed > 0.0f;
             if (!rain)
-                ImGui::TextDisabled("Lightning goes with rain: pick Rain or Storm");
+                ImGui::TextDisabled("Lightning requires falling rain. Try Thunderstorm.");
             ImGui::BeginDisabled(!rain);
             changed = row("Flashes", "##weatherLightning",
                           "How bright the flashes are, and how bright the bolts in the sky. 0 is none. The whole "
@@ -3682,6 +4715,7 @@ namespace IWXMVM::UI
             }
             ImGui::SetItemTooltip("Points the bolts where the camera looks now");
             ImGui::EndDisabled();
+            ImGui::TreePop();
         }
 
         ImGui::Dummy(ImVec2(0.0f, 2.0f));
@@ -3736,6 +4770,7 @@ namespace IWXMVM::UI
             D3D11::SetWeather(weatherNow);
             weatherDirty = true;
         }
+        DrawEnvironmentControls();
         EndSection(Section::Weather);
     }
 
@@ -3942,6 +4977,880 @@ namespace IWXMVM::UI
         Components::SurfaceDepth::SetBumpStrength(visuals.bumpStrength);
     }
 
+    namespace
+    {
+        namespace Stock = Components::StockSurfaceTextures;
+        namespace ImageImport = Components::WorldImageImport;
+
+        struct WorldMaterialChange
+        {
+            LookEditHistory::Scope scope;
+            std::string map;
+            Stock::Edit before;
+            Stock::Edit after;
+        };
+        std::optional<WorldMaterialChange> pendingGlassEdit;
+
+        bool SameMaterialEdit(const Stock::Edit& a, const Stock::Edit& b)
+        {
+            return a.material == b.material && a.replacements == b.replacements && a.style == b.style;
+        }
+
+        void SaveWorldMaterialHistory(WorldMaterialChange edit)
+        {
+            if (!LookEditHistory::SameReplay(edit.scope, LiveLookEditScope()) ||
+                SameMaterialEdit(edit.before, edit.after))
+                return;
+            const auto apply = [scope = edit.scope, map = edit.map](const Stock::Edit& state) {
+                if (LookEditHistory::SameReplay(scope, LiveLookEditScope()))
+                {
+                    if (!Stock::SaveEdit(map, state))
+                        Toasts::Show("Restore a material before adding another (128 per map).");
+                }
+                else
+                    Toasts::Show("Could not restore that material edit in this replay.");
+            };
+            try
+            {
+                Components::UndoHistory::Get().Push("edit a world material",
+                    [apply, before = edit.before] { apply(before); },
+                    [apply, after = edit.after] { apply(after); });
+            }
+            catch (const std::exception& error)
+            {
+                LOG_WARN("Could not register material undo: {}", error.what());
+                apply(edit.before);
+            }
+        }
+
+        void FlushWorldMaterialHistory()
+        {
+            if (auto edit = std::exchange(pendingGlassEdit, std::nullopt))
+                SaveWorldMaterialHistory(std::move(*edit));
+        }
+
+        void EndWorldMaterialsEditWhenIdle()
+        {
+            if (pendingGlassEdit && (!ImGui::GetCurrentContext() ||
+                (!ImGui::IsAnyItemActive() && !ImGui::IsMouseDown(ImGuiMouseButton_Left))))
+                FlushWorldMaterialHistory();
+        }
+
+        void RecordWorldMaterialChange(WorldMaterialChange edit, bool continuous)
+        {
+            if (!continuous)
+            {
+                FlushWorldMaterialHistory();
+                SaveWorldMaterialHistory(std::move(edit));
+                return;
+            }
+            WorldMaterialsPanel::Accumulate(pendingGlassEdit, std::move(edit),
+                [](const WorldMaterialChange& active, const WorldMaterialChange& next) {
+                    return LookEditHistory::SameReplay(active.scope, next.scope) && active.map == next.map &&
+                           active.after.material == next.after.material;
+                }, SaveWorldMaterialHistory);
+        }
+
+        void RestoreAllWorldMaterials(const LookEditHistory::Scope& scope, const Stock::Document& before)
+        {
+            FlushWorldMaterialHistory();
+            const auto apply = [scope](const Stock::Document& document) {
+                if (!LookEditHistory::SameReplay(scope, LiveLookEditScope()))
+                {
+                    Toasts::Show("Could not restore those world materials in this replay.");
+                    return;
+                }
+                auto selected = Stock::Read().focused;
+                Stock::SetDocument(document);
+                Stock::Focus(std::move(selected));
+            };
+            apply({});
+            try
+            {
+                Components::UndoHistory::Get().Push("restore all world materials", [apply, before] { apply(before); },
+                                                    [apply] { apply({}); });
+            }
+            catch (const std::exception& error)
+            {
+                LOG_WARN("Could not register material restore undo: {}", error.what());
+                apply(before);
+            }
+        }
+
+        void SameLineIfFits(const char* label)
+        {
+            const auto right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+            const auto& style = ImGui::GetStyle();
+            const auto width = ImGui::CalcTextSize(label).x + style.FramePadding.x * 2.0f;
+            if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + width <= right)
+                ImGui::SameLine();
+        }
+
+        std::string WorldTextureName(std::string_view map, const std::string& texture)
+        {
+            if (texture.empty())
+                return "Original";
+            if (Stock::IsLocalTexture(texture))
+                return WorldMaterialsPanel::CachedImageLabel(
+                    PathUtils::ToUtf8(PathUtils::FromUtf8(texture.substr(Stock::FILE_PREFIX.size())).filename()));
+            return WorldMaterialsPanel::FriendlyStockLabel(texture, Stock::Label(map, texture));
+        }
+
+        bool CheckWorldDds(const Stock::Document& document, std::string_view map, std::string_view material,
+                           std::size_t targetSlot, std::string_view key, ID3D11ShaderResourceView* original)
+        {
+            if (!Stock::IsLocalTexture(key) || !original)
+                return false;
+            std::set<std::string_view> paths{key};
+            if (document.map == map)
+                for (const auto& existing : document.edits)
+                    for (std::size_t slot = 0; slot < existing.replacements.size(); ++slot)
+                        if (!(existing.material == material && slot == targetSlot) &&
+                            Stock::IsLocalTexture(existing.replacements[slot]))
+                            paths.insert(existing.replacements[slot]);
+            if (paths.size() > 8)
+            {
+                Toasts::Show("This replay already uses eight local DDS files. Kept the current texture.");
+                return false;
+            }
+            const auto path = PathUtils::FromUtf8(std::string(key.substr(Stock::FILE_PREFIX.size())));
+            std::error_code error;
+            const auto size = std::filesystem::file_size(path, error);
+            if (error || size < 128 || size > 16 * 1024 * 1024)
+            {
+                Toasts::Show("DDS is missing or exceeds the 16 MiB limit. Kept the current texture.");
+                return false;
+            }
+            std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+            std::ifstream file(path, std::ios::binary);
+            if (!file.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) ||
+                std::memcmp(bytes.data(), "DDS ", 4) != 0)
+            {
+                Toasts::Show("Couldn't read a valid DDS. Kept the current texture.");
+                return false;
+            }
+            ImTextureID texture{};
+            ImVec2 dimensions{};
+            Stock::View checked;
+            if (D3D11::CreateTextureFromMemory(bytes.data(), static_cast<std::uint32_t>(bytes.size()), texture, dimensions))
+                checked.Attach(reinterpret_cast<ID3D11ShaderResourceView*>(texture));
+            if (!checked || !Stock::Compatible(original, checked.Get()))
+            {
+                Toasts::Show("DDS doesn't match this channel's texture format. Kept the current texture.");
+                return false;
+            }
+            return true;
+        }
+
+        std::optional<std::filesystem::path> ConvertWorldImage(const std::filesystem::path& source,
+                                                               ID3D11ShaderResourceView* original,
+                                                               ImageImport::Channel channel)
+        {
+            std::error_code error;
+            const auto fail = [](const char* why) -> std::optional<std::filesystem::path> {
+                Toasts::Show(why);
+                return std::nullopt;
+            };
+            if (!original)
+                return fail("No loaded channel texture to match. Kept the current texture.");
+            D3D11_SHADER_RESOURCE_VIEW_DESC target{};
+            original->GetDesc(&target);
+            if (target.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || !ImageImport::CanConvert(target.Format, channel))
+                return fail("This channel needs a compatible DDS. Kept the current texture.");
+            const auto size = std::filesystem::file_size(source, error);
+            if (error || size == 0 || size > ImageImport::MAX_FILE)
+                return fail("Choose a valid local PNG or JPEG up to 16 MiB.");
+            std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+            std::ifstream file(source, std::ios::binary);
+            if (!file.read(reinterpret_cast<char*>(bytes.data()), bytes.size()))
+                return fail("Could not read the selected image. Kept the current texture.");
+            struct ComApartment
+            {
+                HRESULT status = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                ~ComApartment() { if (SUCCEEDED(status)) CoUninitialize(); }
+            } apartment;
+            if (FAILED(apartment.status) && apartment.status != RPC_E_CHANGED_MODE)
+                return fail("Could not initialize the Windows image reader.");
+            const auto image = ImageImport::Inspect(bytes);
+            if (!image)
+                return fail("The selected file is not a readable PNG or JPEG.");
+            const auto plan = ImageImport::MakePlan(image->width, image->height, target.Format, channel);
+            if (!plan)
+                return fail("PNG/JPEG must be at most 4096 px per side and 8 megapixels. Kept the current texture.");
+            const auto cacheName = ImageImport::CacheName(source.filename().native(), bytes, *plan);
+            if (!cacheName)
+                return fail("Could not prepare a local DDS cache entry.");
+            const auto cache = PathUtils::GetModPath() / "world-material-cache" / *cacheName;
+            if (std::filesystem::is_regular_file(cache, error))
+                return cache;
+            const auto pixels = std::uint64_t(image->width) * image->height * 4;
+            const auto memory = Faults::ReadMemory();
+            if (memory.largestFreeBlock < pixels + (8ull << 20) ||
+                memory.freeAddressSpace < pixels * 3 + (64ull << 20) ||
+                memory.commitLeft < pixels * 3 + (64ull << 20))
+                return fail("Not enough address space to convert this image. Use a smaller image or matching DDS.");
+            Microsoft::WRL::ComPtr<ID3D11Device> device;
+            original->GetDevice(&device);
+            const auto dds = ImageImport::Convert(device.Get(), bytes, *plan);
+            if (!dds)
+                return fail("Could not convert that image to the channel's DDS format.");
+            const auto output = std::span(static_cast<const std::uint8_t*>(dds->GetBufferPointer()), dds->GetBufferSize());
+            switch (ImageImport::SaveCache(cache, output))
+            {
+                case ImageImport::CacheResult::Saved:
+                case ImageImport::CacheResult::AlreadyExists: return cache;
+                case ImageImport::CacheResult::Limit:
+                    return fail("World Materials image cache is full. Import a compatible DDS directly.");
+                case ImageImport::CacheResult::Failed:
+                    return fail("Could not write the local World Materials image cache.");
+            }
+            return std::nullopt;
+        }
+
+        bool PickWorldTextureFile(std::string& replacement, ID3D11ShaderResourceView* original,
+                                  ImageImport::Channel channel, const std::function<bool(std::string_view)>& validate,
+                                  const std::function<bool()>& stillCurrent)
+        {
+            try
+            {
+                const auto selected = PathUtils::OpenFileDialogWide(false, OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+                    L"Textures (*.dds;*.png;*.jpg;*.jpeg)\0*.dds;*.png;*.jpg;*.jpeg\0"
+                    L"DDS texture (*.dds)\0*.dds\0PNG and JPEG (*.png;*.jpg;*.jpeg)\0*.png;*.jpg;*.jpeg\0", nullptr);
+                if (!selected) return false;
+                if (!stillCurrent())
+                {
+                    Toasts::Show("The selected surface or replay changed. No texture was imported.");
+                    return false;
+                }
+                auto path = *selected;
+                auto file = std::string(Stock::FILE_PREFIX) + PathUtils::ToUtf8(path);
+                if (!Stock::IsLocalTexture(file) || GetDriveTypeW(path.root_path().c_str()) == DRIVE_REMOTE)
+                {
+                    Toasts::Show("Choose a texture file on a local drive.");
+                    return false;
+                }
+                auto extension = path.extension().native();
+                std::ranges::transform(extension, extension.begin(), [](wchar_t ch) { return std::towlower(ch); });
+                if (extension != L".dds")
+                {
+                    if (extension != L".png" && extension != L".jpg" && extension != L".jpeg")
+                    {
+                        Toasts::Show("Choose a DDS, PNG or JPEG texture.");
+                        return false;
+                    }
+                    const auto cached = ConvertWorldImage(path, original, channel);
+                    if (!cached) return false;
+                    file = std::string(Stock::FILE_PREFIX) + PathUtils::ToUtf8(*cached);
+                }
+                if (!stillCurrent())
+                {
+                    Toasts::Show("The selected surface or replay changed. No texture was applied.");
+                    return false;
+                }
+                if (validate(file))
+                {
+                    replacement = std::move(file);
+                    return true;
+                }
+            }
+            catch (const std::exception& error)
+            {
+                LOG_WARN("Couldn't import the world texture: {}", error.what());
+                Toasts::Show("Couldn't import the texture. Kept the current texture.");
+            }
+            return false;
+        }
+
+        const char* TextureFormatName(DXGI_FORMAT format)
+        {
+            switch (format)
+            {
+                case DXGI_FORMAT_BC1_UNORM: return "BC1";
+                case DXGI_FORMAT_BC1_UNORM_SRGB: return "BC1 sRGB";
+                case DXGI_FORMAT_BC2_UNORM: return "BC2";
+                case DXGI_FORMAT_BC2_UNORM_SRGB: return "BC2 sRGB";
+                case DXGI_FORMAT_BC3_UNORM: return "BC3";
+                case DXGI_FORMAT_BC3_UNORM_SRGB: return "BC3 sRGB";
+                case DXGI_FORMAT_BC4_UNORM: return "BC4";
+                case DXGI_FORMAT_BC5_UNORM: return "BC5";
+                case DXGI_FORMAT_BC5_SNORM: return "BC5 signed";
+                case DXGI_FORMAT_BC7_UNORM: return "BC7";
+                case DXGI_FORMAT_BC7_UNORM_SRGB: return "BC7 sRGB";
+                case DXGI_FORMAT_R8G8B8A8_UNORM: return "RGBA8";
+                case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return "RGBA8 sRGB";
+                default: return nullptr;
+            }
+        }
+
+        void DrawTextureSource(ID3D11ShaderResourceView* view)
+        {
+            if (!view) return;
+            D3D11_SHADER_RESOURCE_VIEW_DESC descriptor{};
+            view->GetDesc(&descriptor);
+            Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+            view->GetResource(resource.GetAddressOf());
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+            if (!resource || FAILED(resource.As(&texture))) return;
+            D3D11_TEXTURE2D_DESC dimensions{};
+            texture->GetDesc(&dimensions);
+            const auto channel = TextureFormatName(descriptor.Format);
+            const auto format = channel ? std::string(channel) :
+                                       std::format("DXGI {}", static_cast<unsigned int>(descriptor.Format));
+            ImGui::TextDisabled("Source: %u x %u  |  %s", dimensions.Width, dimensions.Height, format.c_str());
+        }
+
+        void DrawOriginalComparison(ID3D11ShaderResourceView* original, ID3D11ShaderResourceView* replacement)
+        {
+            if (!original || !replacement || !ImGui::TreeNode("Original / Edited"))
+                return;
+            const auto size = std::max(1.0f, std::min(ImGui::GetFontSize() * 6.0f,
+                                                        ImGui::GetContentRegionAvail().x));
+            const auto image = [&](const char* label, ID3D11ShaderResourceView* view) {
+                const auto [width, height] = Stock::FitPreview(size, Stock::TextureAspect(view));
+                ImGui::TextDisabled("%s", label);
+                ImGui::Image((ImTextureID)view, ImVec2(width, height));
+            };
+            image("Original", original);
+            image("Edited", replacement);
+            ImGui::TreePop();
+        }
+
+        using RecentWorldDds = std::array<std::vector<std::string>, Stock::CHANNELS.size()>;
+        bool RecentDdsControl(std::vector<std::string>& seen, const std::string& applied,
+                              std::string& candidate, const std::function<bool(std::string_view)>& validate)
+        {
+            if (!applied.empty() && Stock::IsLocalTexture(applied) &&
+                (seen.empty() || seen.front() != applied))
+            {
+                std::erase(seen, applied);
+                seen.insert(seen.begin(), applied);
+                if (seen.size() > 8) seen.resize(8);
+            }
+            if (seen.empty() || !ImGui::BeginCombo("Recent imports", "Previously applied"))
+                return false;
+            bool changed = false;
+            for (const auto& file : seen)
+            {
+                const auto label = WorldTextureName({}, file);
+                const auto path = PathUtils::FromUtf8(file.substr(Stock::FILE_PREFIX.size()));
+                std::error_code error;
+                const bool present = std::filesystem::is_regular_file(path, error);
+                ImGui::PushID(file.c_str());
+                ImGui::BeginDisabled(!present || candidate == file);
+                if (ImGui::Selectable(label.c_str(), candidate == file) && validate(file))
+                {
+                    candidate = file;
+                    changed = true;
+                }
+                ImGui::EndDisabled();
+                if (!present)
+                    ImGui::SetItemTooltip("This file is no longer available.");
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+            return changed;
+        }
+
+        using WorldPickerFilters = WorldMaterialsPanel::PickerFilters<ImGuiTextFilter>;
+
+        void DrawWorldFilter(WorldPickerFilters& picker, const char* id, const char* hint)
+        {
+            ImGui::PushID(picker.InputId());
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            if (ImGui::InputTextWithHint(id, hint, picker.search.InputBuf, IM_ARRAYSIZE(picker.search.InputBuf)))
+                picker.search.Build();
+            ImGui::PopID();
+        }
+
+        bool DrawWorldTextureGrid(const Stock::Catalog& catalog, std::size_t slot, std::string& replacement,
+                                  const LookEditHistory::Scope& editScope)
+        {
+            static WorldPickerFilters picker;
+            picker.Bind(catalog.map, editScope.replay, editScope.epoch, catalog.focused, slot);
+            auto& favoritesOnly = picker.only;
+            auto& filter = picker.search;
+            ImGui::Checkbox("Favorites only##worldTextureGrid", &favoritesOnly);
+            ImGui::SetItemTooltip("Favorites are limited to compatible textures on this map and channel.");
+            auto& weatherPrefs = PreferencesConfiguration::Get().weather;
+            const auto sizeSetting = weatherPrefs.find("compactWorldTextureTiles");
+            bool compact = sizeSetting == weatherPrefs.end() || !sizeSetting->is_boolean() || sizeSetting->get<bool>();
+            SameLineIfFits("Compact tiles");
+            if (ImGui::Checkbox("Compact tiles", &compact))
+            {
+                weatherPrefs["compactWorldTextureTiles"] = compact;
+                Configuration::Get().Write(true);
+            }
+            DrawWorldFilter(picker, "##worldTextures", "Search replacement textures");
+            ImGui::SetItemTooltip("Similar finishes first, then alternatives for this surface. The map keeps its original texture mapping.");
+            auto& favorites = PreferencesConfiguration::Get().favoriteWorldTextures;
+            std::vector<const Stock::Material*> shown;
+            for (const auto& choice : catalog.choices[slot])
+            {
+                if (!choice.preview || (favoritesOnly && !WorldTextureFavorites::Contains(
+                        favorites, WorldTextureFavorites::Key(catalog.map, Stock::CHANNELS[slot], choice.name))))
+                    continue;
+                if (filter.IsActive() && !filter.PassFilter((WorldMaterialsPanel::FriendlyStockLabel(choice.name, choice.label) +
+                                                            " " + choice.name).c_str()))
+                    continue;
+                shown.push_back(&choice);
+            }
+            if (shown.empty())
+            {
+                ImGui::TextDisabled("%s", filter.IsActive() ? "No matching textures" :
+                                            favoritesOnly ? "No compatible favorites" : "No matching game textures. Import a texture above.");
+                return false;
+            }
+
+            bool changed = false;
+            const auto font = ImGui::GetFontSize();
+            const auto wanted = font * (compact ? 4.0f : 5.5f);
+            // Use the available width inside the scrollable panel, not a fixed popup/table size.
+            const auto height = wanted * 1.75f + ImGui::GetFrameHeightWithSpacing() * 2.0f;
+            if (ImGui::BeginChild("##worldTextureGrid", ImVec2(0, height), true))
+            {
+                const auto& style = ImGui::GetStyle();
+                const auto cell = wanted + 2.0f * (style.CellPadding.x + style.FramePadding.x);
+                const int count = static_cast<int>(shown.size());
+                const auto columns = std::clamp(static_cast<int>(ImGui::GetContentRegionAvail().x / cell),
+                                                1, std::min(8, count));
+                if (ImGui::BeginTable("##loadedWorldTextures", columns,
+                                      ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoSavedSettings))
+                {
+                    const float columnWidth = std::max(1.0f, std::min(wanted + 2.0f * style.FramePadding.x,
+                        ImGui::GetContentRegionAvail().x / columns - 2.0f * style.CellPadding.x));
+                    for (int column = 0; column < columns; ++column)
+                        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, columnWidth);
+                    ImGuiListClipper rows;
+                    rows.Begin((count + columns - 1) / columns);
+                    while (rows.Step())
+                        for (int row = rows.DisplayStart; row < rows.DisplayEnd; ++row)
+                        {
+                            ImGui::TableNextRow();
+                            for (int col = 0; col < columns && row * columns + col < count; ++col)
+                            {
+                                ImGui::TableSetColumnIndex(col);
+                                const auto index = row * columns + col;
+                                const auto* item = shown[static_cast<std::size_t>(index)];
+                                const auto friendly = WorldMaterialsPanel::FriendlyStockLabel(item->name, item->label);
+                                const auto caption = Components::SurfaceTextureSuggestions::ShortSwatchName(item->name, friendly);
+                                const char* label = friendly.c_str();
+                                ImGui::PushID(item->name.c_str());
+                                const auto size = std::clamp(ImGui::GetContentRegionAvail().x -
+                                                             2.0f * style.FramePadding.x, 1.0f, wanted);
+                                const bool selected = replacement == item->name;
+                                if (selected)
+                                    ImGui::PushStyleColor(ImGuiCol_Button,
+                                                          ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
+                                auto* texture = item->preview.Get();
+                                // Keep the native, full-cell target and selected/hover states while fitting the artwork.
+                                const bool clicked = ImGui::Button("##worldPreview", ImVec2(size + 2.0f * style.FramePadding.x,
+                                                                                         size + 2.0f * style.FramePadding.y));
+                                const auto [thumbW, thumbH] = Stock::FitPreview(size, item->previewAspect);
+                                const auto corner = ImGui::GetItemRectMin();
+                                const ImVec2 topLeft(corner.x + style.FramePadding.x + (size - thumbW) * 0.5f,
+                                                     corner.y + style.FramePadding.y + (size - thumbH) * 0.5f);
+                                ImGui::GetWindowDrawList()->AddImage((ImTextureID)texture, topLeft,
+                                    ImVec2(topLeft.x + thumbW, topLeft.y + thumbH));
+                                if (clicked && !selected)
+                                {
+                                    replacement = item->name;
+                                    changed = true;
+                                }
+                                if (selected)
+                                    ImGui::PopStyleColor();
+                                ImGui::SetItemTooltip("%s%s", label, selected ? " (selected)" : "");
+
+                                auto key = WorldTextureFavorites::Key(catalog.map, Stock::CHANNELS[slot], item->name);
+                                const auto favorite = WorldTextureFavorites::Contains(favorites, key);
+                                if (favorite)
+                                    ImGui::PushStyleColor(ImGuiCol_Text, Theme::Favorite());
+                                if (ImGui::SmallButton(ICON_FA_STAR "##favorite"))
+                                {
+                                    WorldTextureFavorites::Toggle(favorites, std::move(key));
+                                    Configuration::Get().Write(true);
+                                }
+                                if (favorite)
+                                    ImGui::PopStyleColor();
+                                ImGui::SetItemTooltip(favorite ? "Remove favorite" : "Add favorite");
+                                ImGui::SameLine();
+                                const auto width = ImGui::GetContentRegionAvail().x;
+                                if (ImGui::CalcTextSize(caption.data(), caption.data() + caption.size()).x <= width)
+                                    ImGui::TextUnformatted(caption.data(), caption.data() + caption.size());
+                                else
+                                {
+                                    // Keep fixed row heights for the clipper. UTF-8 labels truncate at a code-point boundary.
+                                    const auto ellipsis = ImGui::CalcTextSize("...").x;
+                                    auto shortLabel = caption;
+                                    while (!shortLabel.empty() && ImGui::CalcTextSize(shortLabel.data(),
+                                               shortLabel.data() + shortLabel.size()).x + ellipsis > width)
+                                    {
+                                        auto end = shortLabel.size() - 1;
+                                        while (end > 0 && (static_cast<unsigned char>(shortLabel[end]) & 0xc0) == 0x80)
+                                            --end;
+                                        shortLabel.remove_suffix(shortLabel.size() - end);
+                                    }
+                                    ImGui::Text("%.*s...", static_cast<int>(shortLabel.size()), shortLabel.data());
+                                }
+                                ImGui::SetItemTooltip("%s\n%s", label, item->name.c_str());
+                                ImGui::PopID();
+                            }
+                        }
+                    rows.End();
+                    ImGui::EndTable();
+                }
+            }
+            ImGui::EndChild();
+            return changed;
+        }
+
+        void DrawWorldMaterials()
+        {
+            const auto game = Mod::GetGameInterface();
+            if (!game || game->GetGame() != Types::Game::T6 || game->GetGameState() != Types::GameState::InDemo)
+                return;
+            const auto map = game->GetDvarText("mapname").value_or("");
+            if (map.empty())
+                return;
+
+            const auto settings = Stock::Read();
+            static std::string lastMap, lastFocus;
+            static RecentWorldDds recent;
+            static WorldMaterialsPanel::LcdColorIntent lcdColor;
+            if (lastMap != map) recent = {};
+            const bool changedFocus = !settings.focused.empty() && (lastMap != map || lastFocus != settings.focused);
+            const bool focusRequested = std::exchange(worldMaterialsFocusRequested, false) || changedFocus;
+            lastMap = map;
+            lastFocus = settings.focused;
+            ImGui::Dummy(ImVec2(0, 1));
+            if (focusRequested)
+                ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+            const bool open = ImGuiEx::CollapsingHeader(ICON_FA_IMAGE "  World Materials##lookWorldMaterials");
+            ImGuiEx::Keyframeable::Record("visuals.section.worldMaterials");
+            ImGui::SetItemTooltip("Edit the map's shared surfaces. Right-click a confirmed surface and choose Edit Material.");
+            if (!open)
+            {
+                lcdColor = {};
+                return;
+            }
+            if (focusRequested)
+                ImGui::SetScrollHereY(0.05f);
+
+            Stock::catalogRequested.store(true);
+            // ImGui submits these image views after the Look panel returns.
+            static std::shared_ptr<const Stock::Catalog> frameCatalog;
+            frameCatalog = settings.catalog;
+            const auto& catalog = frameCatalog;
+            const auto editScope = LiveLookEditScope();
+            lcdColor.Bind(map, editScope.replay, editScope.epoch, settings.focused);
+            const bool layeredLcd = WorldMaterialsPanel::HasAmbiguousLcdColor(map, settings.focused);
+            const auto stillCurrent = [&] {
+                const auto fresh = Stock::Read();
+                const auto activeMap = game->GetGameState() == Types::GameState::InDemo ?
+                    game->GetDvarText("mapname").value_or("") : "";
+                return LookEditHistory::SameReplay(editScope, LiveLookEditScope()) &&
+                       WorldMaterialsPanel::SameEditTarget(map, settings.focused, settings.revision,
+                                                          activeMap, fresh.focused, fresh.revision);
+            };
+            const bool ready = catalog && catalog->map == map && !catalog->materials.empty();
+            const bool scopeHasEdits = settings.document.map == map && !settings.document.edits.empty();
+            const auto surface = ready ? std::ranges::find(catalog->materials, settings.focused, &Stock::Material::name)
+                                       : std::vector<Stock::Material>::const_iterator{};
+            const bool surfaceLoaded = ready && surface != catalog->materials.end();
+            const auto stored = std::ranges::find(settings.document.edits, settings.focused, &Stock::Edit::material);
+            const bool hasEdit = scopeHasEdits && stored != settings.document.edits.end();
+            Stock::Edit edit = hasEdit ? *stored : Stock::Edit{settings.focused};
+            const Stock::Edit before = edit;
+            bool changed = false;
+            bool glassChanged = false;
+            bool confirmAll = false;
+            const auto drawRestore = [&](std::optional<std::size_t> channel)
+            {
+                const bool hasChannelEdit = channel && !edit.replacements[*channel].empty();
+                ImGui::PushID(map.c_str());
+                ImGui::PushID(settings.focused.c_str());
+                ImGui::BeginDisabled(!hasChannelEdit && !hasEdit && !scopeHasEdits);
+                if (ImGui::Button("Restore...##worldMaterialRestore"))
+                    ImGui::OpenPopup("##worldMaterialRestoreScopes");
+                ImGui::EndDisabled();
+                if (ImGui::BeginPopup("##worldMaterialRestoreScopes"))
+                {
+                    if (channel && ImGui::MenuItem(*channel == 0 ? "Color (Diffuse) only" : "Normal only",
+                                                   nullptr, false, hasChannelEdit))
+                    {
+                        edit.replacements[*channel].clear();
+                        changed = true;
+                    }
+                    if (Stock::IsGlass(settings.focused) && ImGui::MenuItem("Glass tint and opacity only", nullptr, false,
+                                                                          hasEdit && edit.style != Stock::GlassStyle{}))
+                        changed |= Stock::RestoreGlassStyle(edit);
+                    if (ImGui::MenuItem("This material (all channels and glass)", nullptr, false, hasEdit))
+                    {
+                        edit = Stock::Edit{settings.focused};
+                        changed = true;
+                    }
+                    if (ImGui::MenuItem("All edited world materials...", nullptr, false, scopeHasEdits))
+                        confirmAll = true;
+                    ImGui::EndPopup();
+                }
+                ImGui::PopID();
+                ImGui::PopID();
+            };
+
+            ImGui::TextWrapped("Map: %s", map.c_str());
+            const auto focusLabel = settings.focused.empty() ? std::string("Select a map surface") :
+                WorldMaterialsPanel::FriendlyStockLabel(settings.focused,
+                    surfaceLoaded ? surface->label : Stock::Label(map, settings.focused));
+            const float surfacePickerWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+            ImGui::SetNextItemWidth(surfacePickerWidth);
+            ImGui::SetNextWindowSizeConstraints(ImVec2(surfacePickerWidth, 0.0f),
+                                               ImVec2(surfacePickerWidth, ImGui::GetTextLineHeightWithSpacing() * 13.0f));
+            bool focusChanged = false;
+            if (ImGui::BeginCombo("##worldTarget", focusLabel.c_str()))
+            {
+                static WorldPickerFilters picker;
+                picker.Bind(map, editScope.replay, editScope.epoch);
+                auto& filter = picker.search;
+                auto& editedOnly = picker.only;
+                DrawWorldFilter(picker, "##worldTargets", "Search map surfaces");
+                ImGui::Checkbox("Edited only", &editedOnly);
+                bool found = false;
+                const auto drawSurface = [&](const std::string& name, const std::string& curated, bool modified)
+                {
+                    const auto label = WorldMaterialsPanel::FriendlyStockLabel(name, curated);
+                    if (!filter.PassFilter(label.c_str()) && !filter.PassFilter(name.c_str()))
+                        return;
+                    found = true;
+                    ImGui::PushID(name.c_str());
+                    const bool selected = settings.focused == name;
+                    const auto row = modified ? label + " (edited)" : label;
+                    if (ImGui::Selectable(row.c_str(), selected) && !selected)
+                    {
+                        Stock::Focus(name);
+                        lastFocus = name;  // Only an external pick needs to scroll back to this section.
+                        focusChanged = true;
+                    }
+                    if (selected)
+                        ImGui::SetItemDefaultFocus();
+                    ImGui::SetItemTooltip("%s", name.c_str());
+                    ImGui::PopID();
+                };
+                if (editedOnly)
+                {
+                    if (scopeHasEdits)
+                        for (const auto& item : settings.document.edits)
+                            drawSurface(item.material, Stock::Label(map, item.material), true);
+                }
+                else if (ready)
+                {
+                    std::set<std::string_view> edited;
+                    if (scopeHasEdits)
+                        for (const auto& item : settings.document.edits)
+                            edited.emplace(item.material);
+                    for (const auto& material : catalog->materials)
+                        drawSurface(material.name, material.label, edited.contains(material.name));
+                }
+                if (!found)
+                    ImGui::TextDisabled("%s", editedOnly && !scopeHasEdits ? "No edited surfaces" :
+                                              !editedOnly && !ready ? "Waiting for map materials" : "No matching surfaces");
+                ImGui::EndCombo();
+            }
+            if (focusChanged)
+                return;  // A new selection must wait for the catalog matching that surface.
+            if (settings.focused.empty())
+            {
+                ImGui::TextWrapped("Choose a surface here, or right-click it in the view and choose Edit Material.");
+                if (scopeHasEdits)
+                    drawRestore(std::nullopt);
+            }
+            else if (!surfaceLoaded || catalog->focused != settings.focused)
+            {
+                ImGui::TextWrapped("%s", ready && catalog->focused == settings.focused ?
+                    hasEdit ? "This surface isn't loaded. You can still restore its saved edits." :
+                              "This surface isn't in the loaded catalog." : "Loading this surface...");
+                if (scopeHasEdits)
+                    drawRestore(std::nullopt);
+            }
+            else
+            {
+                ImGui::TextWrapped("Shared surface: other surfaces using its textures may change too.");
+                ImGui::SetItemTooltip("%s", settings.focused.c_str());
+                if (ImGui::BeginPopupContextItem("##worldSurfaceDetails"))
+                {
+                    if (ImGui::MenuItem("Copy material ID"))
+                        ImGui::SetClipboardText(settings.focused.c_str());
+                    ImGui::EndPopup();
+                }
+                bool drewRestore = false;
+                if (ImGui::BeginTabBar("##worldTextureChannels"))
+                {
+                    for (std::size_t slot = 0; slot < Stock::CHANNELS.size(); ++slot)
+                    {
+                        const bool sharedLcdColor = slot == 0 && layeredLcd;
+                        if (!ImGui::BeginTabItem(sharedLcdColor ? "Color (layered)" : slot == 0 ? "Color (Diffuse)" : "Normal"))
+                            continue;
+                        auto& replacement = edit.replacements[slot];
+                        const auto label = WorldTextureName(map, replacement);
+                        auto* original = catalog->originals[slot].Get();
+                        const auto validate = [&](std::string_view key) {
+                            return CheckWorldDds(settings.document, map, settings.focused, slot, key, original);
+                        };
+                        const bool current = catalog->publishedRevision == settings.revision;
+                        const auto& status = catalog->status[slot];
+                        // Hold the renderer-owned SRV through the ImGui draw; do not show a stale binding as active.
+                        static std::shared_ptr<const Stock::Bindings> previews;
+                        previews = current ? Stock::ForDraw() : nullptr;
+                        ID3D11ShaderResourceView* rendered = nullptr;
+                        if (previews && original)
+                        {
+                            if (const auto binding = std::ranges::find_if(*previews, [&](const auto& item) {
+                                    return item.original.Get() == original && item.replacement;
+                                }); binding != previews->end())
+                                rendered = binding->replacement.Get();
+                        }
+                        using State = WorldMaterialsPanel::ChannelState;
+                        const auto state = WorldMaterialsPanel::ResolveChannel(!replacement.empty(), current,
+                                                                               !original || !status.empty(), rendered);
+                        ImGui::TextWrapped("Replacement: %s", replacement.empty() ? "None" : label.c_str());
+                        if (!replacement.empty() && !Stock::IsLocalTexture(replacement) &&
+                            ImGui::BeginPopupContextItem("##worldTextureDetails"))
+                        {
+                            if (ImGui::MenuItem("Copy texture asset ID"))
+                                ImGui::SetClipboardText(replacement.c_str());
+                            ImGui::EndPopup();
+                        }
+                        switch (state)
+                        {
+                            case State::Original: ImGui::TextDisabled("Uses game texture"); break;
+                            case State::Pending: ImGui::TextDisabled("Waiting for renderer update..."); break;
+                            case State::Bound: ImGui::TextDisabled("Replacement ready in renderer"); break;
+                            case State::Shared:
+                                ImGui::TextWrapped("No local override. Another edit shares this texture.");
+                                break;
+                            case State::Unavailable:
+                                ImGui::TextWrapped("%s", !status.empty() ? status.c_str() :
+                                    !original ? "No loaded source texture for this channel." :
+                                                "Saved replacement has no resolved renderer binding.");
+                                break;
+                        }
+                        DrawTextureSource(original);
+                        D3D11_SHADER_RESOURCE_VIEW_DESC target{};
+                        if (original) original->GetDesc(&target);
+                        const auto channel = slot == 0 ? ImageImport::Channel::Color : ImageImport::Channel::Normal;
+                        const bool imageSupported = target.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D &&
+                                                    ImageImport::CanConvert(target.Format, channel);
+                        if (sharedLcdColor)
+                        {
+                            ImGui::TextDisabled("Artwork is separate from the shared scan lines.");
+                            if (original && !editScope.replay.empty())
+                            {
+                                ImGui::Checkbox("Edit shared color", &lcdColor.editShared);
+                                ImGui::SetItemTooltip("Use the existing diffuse binding. It may change several screens, not just this picture.");
+                            }
+                        }
+                        const bool canReplace = !sharedLcdColor || lcdColor.editShared;
+                        ImGui::BeginDisabled(!original || editScope.replay.empty() || !canReplace);
+                        if (ImGui::Button("Import texture..."))
+                            changed |= PickWorldTextureFile(replacement, original, channel, validate, stillCurrent);
+                        ImGui::EndDisabled();
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                            ImGui::SetTooltip("%s", !canReplace ? "Enable Edit shared color to change this binding." :
+                                !original || editScope.replay.empty() ?
+                                "A loaded channel from an identified replay is needed." :
+                                !imageSupported ? "This format requires an already compatible DDS." :
+                                slot == 0 ? "DDS, PNG or JPEG. Standard sRGB color images convert to the channel's DDS format. "
+                                            "Use PNG if you need an alpha channel." :
+                                            "DDS or a tangent-space PNG/JPEG (linear red/green, no axis flip). PNG is best.");
+                        SameLineIfFits("Restore...");
+                        drawRestore(slot);
+                        drewRestore = true;
+                        if (original)
+                        {
+                            const bool bound = state == State::Bound && !changed;
+                            if (canReplace)
+                                changed |= RecentDdsControl(recent[slot], bound ? replacement : std::string{}, replacement,
+                                                            validate);
+                            if (bound && !changed)
+                                DrawOriginalComparison(original, rendered);
+                            if (canReplace)
+                                changed |= DrawWorldTextureGrid(*catalog, slot, replacement, editScope);
+                        }
+                        if (slot == 1)
+                        {
+                            ImGui::TextWrapped("Stock normal strength is unchanged.");
+                            ImGui::SetItemTooltip("Normal Strength is available for supported imported props in Scene. "
+                                                  "World Materials swaps textures without changing stock shaders.");
+                        }
+                        ImGui::EndTabItem();
+                    }
+                    ImGui::EndTabBar();
+                }
+                if (!drewRestore && scopeHasEdits)
+                    drawRestore(std::nullopt);
+                const bool canStyleGlass = Stock::CanAuthorGlassStyle(*catalog, editScope.replay);
+                if (Stock::IsGlass(settings.focused) && !canStyleGlass)
+                    ImGui::TextDisabled("%s", editScope.replay.empty() ? "Glass: no active replay" :
+                                                                         "Glass: no loaded color layer");
+                if (canStyleGlass && ImGui::TreeNode("Glass"))
+                {
+                    glassChanged = ImGui::ColorEdit3("Tint", edit.style.tint.data());
+                    glassChanged |= ImGui::SliderFloat("Opacity", &edit.style.opacity, 0.0f, 1.0f, "%.2f",
+                                                       ImGuiSliderFlags_AlwaysClamp);
+                    ImGui::SetItemTooltip("Only affects compatible glass passes.");
+                    ImGui::TreePop();
+                }
+                ImGui::TextWrapped("Shine Gloss: Lighting  |  Puddles: Weather");
+                ImGui::SetItemTooltip("These existing Look controls are screen effects. World Materials does not change "
+                                     "stock roughness, reflections or the shape of a puddle.");
+            }
+            if (changed || glassChanged)
+            {
+                // In particular, the blocking OS file picker may return after the target changed.
+                if (stillCurrent())
+                {
+                    if (Stock::SaveEdit(map, edit))
+                        RecordWorldMaterialChange({editScope, map, before, std::move(edit)}, glassChanged && !changed);
+                    else
+                        Toasts::Show("Restore a material before adding another (128 per map).");
+                }
+                else
+                    Toasts::Show("The selected surface or replay changed. No material edit was saved.");
+            }
+
+            static LookEditHistory::Scope restoreScope{};
+            static std::uint64_t restoreRevision = 0;
+            if (confirmAll)
+            {
+                restoreScope = editScope;
+                restoreRevision = settings.revision;
+                if (!restoreScope.replay.empty())
+                    ImGui::OpenPopup("Restore world materials?");
+                else
+                    Toasts::Show("Replay identity is not available. No material edits were restored.");
+            }
+            if (ImGui::BeginPopupModal("Restore world materials?", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+            {
+                const auto active = LiveLookEditScope();
+                const bool stillCurrent = scopeHasEdits && LookEditHistory::SameReplay(restoreScope, active) &&
+                    WorldMaterialsPanel::ConfirmRestoreAll(restoreScope.replay, restoreRevision,
+                                                           active.replay, Stock::revision.load());
+                ImGui::TextUnformatted(stillCurrent ? "Restore all world material edits for this replay?" :
+                                                     "The replay or material edits changed. Nothing was restored.");
+                ImGui::BeginDisabled(!stillCurrent);
+                if (ImGui::Button("Restore all"))
+                {
+                    RestoreAllWorldMaterials(restoreScope, settings.document);
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                if (ImGui::Button(stillCurrent ? "Cancel" : "Close"))
+                    ImGui::CloseCurrentPopup();
+                ImGui::EndPopup();
+            }
+            ImGui::Dummy(ImVec2(0, 4));
+        }
+    }
+
     void VisualsMenu::RenderQuality()
     {
         using namespace Components::QualityLogic;
@@ -3951,7 +5860,7 @@ namespace IWXMVM::UI
 
         using Components::VisualsLogic::Section;
         bool reset = false;
-        const bool open = DrawSection(Section::Quality, ICON_FA_SLIDERS "  Quality", "Back to the game's", &reset);
+        const bool open = DrawSection(Section::Quality, ICON_FA_SLIDERS "  Render Quality", "Back to the game's", &reset);
         if (reset)
         {
             visuals.shadowDistance = defaultVisuals.shadowDistance;
@@ -3965,6 +5874,7 @@ namespace IWXMVM::UI
         if (!open)
             return;
 
+        ImGui::TextDisabled("Graphics quality is a device preference. Weather and light effects are scoped to the replay.");
         // the rows' controls from x to the right
         const auto x = ImGui::GetWindowWidth() * LOOK_COLUMN;
         const auto width = ImGui::GetWindowWidth() * (1.0f - LOOK_COLUMN) - ImGui::GetStyle().WindowPadding.x;
@@ -4616,7 +6526,15 @@ namespace IWXMVM::UI
 
         auto defaults = defaultVisuals;
         SetMapValues(defaults, *map);
-        visuals = Components::VisualsLogic::FollowMap(
+        // BO2 starts each replay with its own map lighting/grade. ApplyKeyed runs after
+        // this callback so the new replay's saved visual animation still takes priority.
+        if (Mod::GetGameInterface()->GetGame() == Types::Game::T6)
+        {
+            SetMapValues(visuals, *map);
+            currentPreset = defaultPreset;
+        }
+        else
+            visuals = Components::VisualsLogic::FollowMap(
             visuals, defaultVisuals, defaults,
             [this](Types::KeyframeablePropertyType type) { return keyedSettings.contains(type); });
         defaultVisuals = defaults;
@@ -4762,7 +6680,10 @@ namespace IWXMVM::UI
     void VisualsMenu::ReadDepthOfField(const nlohmann::json& saved)
     {
         if (saved.is_object())
+        {
             pendingDepthOfField = saved;
+            pendingDepthOfFieldReplayEpoch = lookReplayEpoch.load();
+        }
     }
 
     void VisualsMenu::LoadPreset(Preset preset)
@@ -4778,6 +6699,8 @@ namespace IWXMVM::UI
             currentPreset = preset;
             NameChange(std::format("load preset {}", preset.name), std::format("Loaded preset {}", preset.name));
         }
+        else
+            Toasts::Show(std::format("Couldn't load {}. Your Look settings were kept.", preset.name));
     }
 
     void VisualsMenu::LoadDefaultPreset()

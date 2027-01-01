@@ -1,15 +1,18 @@
 #include "StdInclude.hpp"
 #include "Theater.hpp"
+#include "Nexifly/TheaterLobbyOwnership.hpp"
 #include "Components/DemoSceneLogic.hpp"
 #include "Components/FilmSummaryLogic.hpp"
 #include "Components/AddressSpaceLogic.hpp"
 
 #include <bitset>
+#include <new>
 #include <set>
 #include <sstream>
 #include <intrin.h>
 #include <tlhelp32.h>
 #include "Lights.hpp"
+#include "MapCharacters.hpp"
 #include "Props.hpp"
 #include "Components/CaptureManager.hpp"
 #include "UI/UIManager.hpp"
@@ -232,6 +235,7 @@ namespace IWXMVM::T6::Theater
         {
             std::filesystem::path path;
             const void* data;
+            std::string_view loadMap;  // static name of the validated map in this exact buffer
         };
         std::optional<SelectedFilm> selectedFilm;
         bool filmFileSearched = false;
@@ -407,21 +411,19 @@ namespace IWXMVM::T6::Theater
             return next == wanted.size();
         }
 
-        // Redacted doesn't give the theater the file's name (its name buffer holds the film's title, "Film"), so the
-        // file is the one in the film folder whose chunks start where the theater's snapshots do. With several that
-        // fit, the newest.
-        // The film's bytes are in the theater's film buffer from the start (0x3205678: the lobby's download, or the
-        // Demo tab), so the file is the one in the film folder with the same bytes: at once, and exact even when
-        // several films start alike (the snapshots told them apart only as the film played on)
-        std::filesystem::path FindFilmFileByBuffer()
+        // Redacted reports the film's title, so native Theater playback identifies a file by its contents.
+        // No result allows the snapshot fallback. An empty path means multiple files match the full buffer.
+        std::optional<std::filesystem::path> FindFilmFileByBuffer()
         {
             const auto film = GetGameAddresses().filmBuffer();
             const auto data = *reinterpret_cast<const char* const*>(film);
             const auto size = *reinterpret_cast<const std::uint32_t*>(film + 4);
             if (!data || size < 16)
-                return {};
+                return std::nullopt;
 
             std::error_code error;
+            std::optional<std::filesystem::path> match;
+            std::vector<char> bytes;
             for (const auto& entry : std::filesystem::directory_iterator(GetFilmFolder(), error))
             {
                 if (!entry.is_regular_file(error) || _stricmp(entry.path().extension().string().c_str(), ".demo") != 0)
@@ -429,11 +431,16 @@ namespace IWXMVM::T6::Theater
                 if (entry.file_size(error) != size)
                     continue;
                 std::ifstream file(entry.path(), std::ios::binary);
-                std::vector<char> bytes(size);
+                if (bytes.empty())
+                    bytes.resize(size);
                 if (file.read(bytes.data(), size) && std::memcmp(bytes.data(), data, size) == 0)
-                    return entry.path();
+                {
+                    if (match)
+                        return std::filesystem::path{};
+                    match = entry.path();
+                }
             }
-            return {};
+            return match;
         }
 
         std::filesystem::path FindFilmFile()
@@ -445,35 +452,26 @@ namespace IWXMVM::T6::Theater
                     reinterpret_cast<std::uintptr_t>(selectedFilm->data))
                 return selectedFilm->path;
 
-            if (auto byBuffer = FindFilmFileByBuffer(); !byBuffer.empty())
-                return byBuffer;
+            if (auto byBuffer = FindFilmFileByBuffer())
+                return std::move(*byBuffer);
 
             const auto offsets = GetSnapshotFileOffsets();
             if (offsets.empty())
                 return {};
 
             std::error_code error;
-            std::filesystem::path best;
-            std::filesystem::file_time_type bestTime{};
-            std::size_t matches = 0;
+            std::filesystem::path match;
             for (const auto& entry : std::filesystem::directory_iterator(GetFilmFolder(), error))
             {
                 if (!entry.is_regular_file(error) || _stricmp(entry.path().extension().string().c_str(), ".demo") != 0)
                     continue;
                 if (!FileHasChunksAt(entry.path(), offsets))
                     continue;
-                ++matches;
-                const auto time = entry.last_write_time(error);
-                if (best.empty() || time > bestTime)
-                {
-                    best = entry.path();
-                    bestTime = time;
-                }
+                if (!match.empty())
+                    return {};
+                match = entry.path();
             }
-            if (matches > 1)
-                LOG_WARN("T6: {} films fit the theater's snapshots; taking the newest, {}", matches,
-                         best.filename().string());
-            return best;
+            return match;
         }
     }  // namespace
 
@@ -504,7 +502,7 @@ namespace IWXMVM::T6::Theater
             else if (!filmFileMissLogged)
             {
                 filmFileMissLogged = true;
-                LOG_WARN("T6: no film in {} fits the theater's snapshots (yet)", GetFilmFolder().string());
+                LOG_WARN("T6: no unique film in {} matches Theater playback yet", GetFilmFolder().string());
             }
         }
         return filmFile;
@@ -1204,8 +1202,23 @@ namespace IWXMVM::T6::Theater
         }
     }
 
+    std::string_view GetAcceptedReplayMap(const std::filesystem::path& file)
+    {
+        std::lock_guard lock(fileMutex);
+        if (!selectedFilm || selectedFilm->path != file || selectedFilm->loadMap.empty() ||
+            ReadGlobal<std::uintptr_t>(GetGameAddresses().filmBuffer()) !=
+                reinterpret_cast<std::uintptr_t>(selectedFilm->data))
+            return {};
+        return selectedFilm->loadMap;
+    }
+
     std::string PlayFilmFromLobby(const std::filesystem::path& file)
     {
+        // Clear only the editor caption for the previous request, never the game's lobby map.
+        {
+            std::lock_guard lock(fileMutex);
+            if (selectedFilm) selectedFilm->loadMap = {};
+        }
         if (pendingFilm)
             return "A film is waiting for the Theater's lobby to open.";
         if (IsFilmPlaying())
@@ -1235,6 +1248,32 @@ namespace IWXMVM::T6::Theater
 
     namespace
     {
+    // ui_mapname also participates in stock lobby selection. Keep normal
+    // playback on the original path until the art change is isolated from
+    // replay-switching stability. Both comparison builds use this source.
+#if defined(T6IRIS_QA_NATIVE_REPLAY_ART) && T6IRIS_QA_NATIVE_REPLAY_ART == 1
+    constexpr bool NATIVE_REPLAY_ART = true;
+#else
+    constexpr bool NATIVE_REPLAY_ART = false;
+#endif
+
+    const MapCharacters::Map* ReadLoadingMap(std::span<const std::uint8_t> bytes)
+    {
+        const auto layout = DemoSceneLogic::ReadLayout(bytes);
+        if (!layout) return nullptr;
+        // The B1 loader validates this trailer; unrecognized files keep normal
+        // Theater behavior. Do not guess from filenames or decompress the film.
+        constexpr std::size_t header = 8;
+        std::uint32_t size = 0;
+        std::memcpy(&size, bytes.data() + layout->summaryStart + 4, sizeof(size));
+        const auto compressed = bytes.subspan(layout->summaryStart + header, layout->summaryEnd - layout->summaryStart - header);
+        constexpr std::size_t maxMetadata = 1024 * 1024;
+        if (size < 16 || size > maxMetadata || compressed.size() > maxMetadata) return nullptr;
+        const auto summary = Inflate::Raw(compressed, size);
+        const auto map = summary ? FilmSummaryLogic::ReadMap(*summary) : std::nullopt;
+        return map ? MapCharacters::FindMap(*map) : nullptr;
+    }
+
     std::string StartFromLobby(const std::filesystem::path& file)
     {
         const auto name = file.stem().string();
@@ -1283,6 +1322,22 @@ namespace IWXMVM::T6::Theater
             return std::format("Couldn't read {}.", file.filename().string());
         }
 
+        std::string_view loadMap;
+        try
+        {
+            // ReadLayout validates chunk headers, too. Avoid scanning very large films for a caption.
+            // Only the bounded trailer is inflated; the film is never reopened or decompressed here.
+            constexpr std::streamoff maxCaptionFilm = 16 * 1024 * 1024;
+            if (length <= maxCaptionFilm)
+                if (const auto map = ReadLoadingMap(std::span(static_cast<const std::uint8_t*>(buffer),
+                                                               static_cast<std::size_t>(length))))
+                    loadMap = map->name;
+        }
+        catch (const std::bad_alloc&)
+        {
+            // Optional presentation data must not make the film fail on a low-memory machine.
+        }
+
         const auto film = GetGameAddresses().filmBuffer();
         auto& data = *reinterpret_cast<void* volatile*>(film);
         auto& size = *reinterpret_cast<volatile std::uint32_t*>(film + 4);
@@ -1295,7 +1350,7 @@ namespace IWXMVM::T6::Theater
             VirtualFree(previous, 0, MEM_RELEASE);
         {
             std::lock_guard lock(fileMutex);
-            selectedFilm = SelectedFilm{file, buffer};
+            selectedFilm = SelectedFilm{file, buffer, loadMap};
             filmFileSearched = false;
         }
 
@@ -1307,6 +1362,23 @@ namespace IWXMVM::T6::Theater
                  length, film);
         LogLobbyFilm();
         WatchForCrash();
+        if constexpr (NATIVE_REPLAY_ART)
+        {
+            // Stock loading.lua registers its image from ui_mapname before the
+            // displayed title is filled from ls_mapname. Seed only that presentation
+            // dvar before Theater starts; the film remains in charge of mapname.
+            if (const auto map = ReadLoadingMap(std::span(static_cast<const std::uint8_t*>(buffer),
+                                                           static_cast<std::size_t>(length))))
+            {
+                if (const auto uiMap = Functions::FindDvar("ui_mapname");
+                    uiMap && uiMap->type == Structures::DVAR_TYPE_STRING)
+                {
+                    if (!uiMap->current.string || map->ref != uiMap->current.string)
+                        Functions::Cbuf_AddText(std::format("set ui_mapname {}", map->ref));
+                    LOG_DEBUG("T6: queued the native loading image for {}", map->ref);
+                }
+            }
+        }
         Functions::Cbuf_AddText(std::format("set ui_demoname {}", name));
         Functions::Cbuf_AddText("xpartyplaydemo");
         return {};
@@ -1884,20 +1956,27 @@ namespace IWXMVM::T6::Theater
             if (recording)
             {
                 const auto framerate = std::max(capture.GetCaptureSettings().framerate, 1);
-                const auto frameTime = std::clamp(1000 / framerate, 1, 1000);
-                if (!recordingTime)
-                    LOG_INFO("T6: recording, {} ms of the film a frame", frameTime);
-                // (a multi-pass capture draws each recorded frame's passes, with their settle frames, at one moment
-                // of the film: 1 ms each, fixedtime's least (0 is the game's own time), and the frame that moves the
-                // film on that much less, so a recorded frame is still a frame's time)
                 const auto setFrames = capture.GetPassSetFrames();
-                if (setFrames > 1)
+                const auto written = capture.GetCapturedFrameCount();
+                const auto frame = static_cast<std::uint32_t>(written) /
+                    (setFrames > 1 ? capture.GetCaptureSettings().passes.size() : 1);
+                const auto frameTime = Components::CaptureWatch::GetT6FrameStep(
+                    static_cast<std::uint32_t>(frame), framerate);
+                if (!recordingTime)
+                    LOG_INFO("T6: recording at {} fps with a fixed-step film clock", framerate);
+                const auto tick = Components::Playback::GetTimelineTick();
+                const auto start = capture.GetCaptureSettings().startTick;
+                const bool preroll = written == 0 && tick < start;
+                if (preroll)
+                    fixedtime->current.integer = static_cast<std::int32_t>(std::min(start - tick, 16u));
+                else if (setFrames > 1)
                     fixedtime->current.integer =
                         capture.PassTimeAdvances() ? std::max(frameTime - (setFrames - 1), 1) : 1;
                 else
                     fixedtime->current.integer = frameTime;
-                SetPause(false);
-                lastGamePause = false;
+                const bool holdingStart = capture.IsHoldingStart();
+                SetPause(holdingStart);
+                lastGamePause = holdingStart;
             }
             else if (recordingTime)
             {
@@ -1984,44 +2063,51 @@ namespace IWXMVM::T6::Theater
         UpdatePendingFilm();
 
         const bool playing = IsFilmPlaying();
-        // the lobby the editor opened doesn't count down to a match (see PartyAutoStart_Hook)
-        {
-            const bool hold = editorFilm || pendingFilm.has_value();
-            if (hold != (t6irisHoldAutoStart != 0))
-            {
-                t6irisHoldAutoStart = hold ? 1 : 0;
-                LOG_INFO("T6: the party's auto start {}", hold ? "held for the editor's lobby" : "let go");
-            }
-        }
-
-        // (the lobby's menus can set the party's minimum again; once a second while the Demo tab's film plays)
+        // An editor-owned Theater lobby may momentarily report not ready after
+        // End Film. That is not yet evidence that the user left the lobby.
         if (editorFilm)
         {
+            using Evidence = TheaterLobbyOwnership::Evidence;
+            static TheaterLobbyOwnership::Lease ownership;
+            static std::optional<Evidence> lastEvidence;
             static std::uint64_t lastKept = 0;
-            if (GetTickCount64() - lastKept >= 1000)
+            const auto now = GetTickCount64();
+            const bool activeOrReady = playing || pendingFilm.has_value() || IsTheaterLobbyUp();
+            auto evidence = activeOrReady ? Evidence::ActiveOrReady : Evidence::OutsideOrUnknown;
+            if (!activeOrReady)
+                if (const auto lobby = GetLobbyAddresses();
+                    lobby && (ReadGlobal<std::uint32_t>(lobby->modeMask) & (1u << SESSION_MODE_THEATER)) != 0)
+                    evidence = Evidence::TheaterNotReady;
+            if (lastEvidence != evidence)
             {
-                lastKept = GetTickCount64();
+                LOG_DEBUG("T6: editor Theater ownership: {}", evidence == Evidence::ActiveOrReady ? "active or ready" :
+                    evidence == Evidence::TheaterNotReady ? "Theater settling" : "outside Theater or mode unavailable");
+                lastEvidence = evidence;
+            }
+
+            if (!ownership.Keep(now, evidence))
+            {
+                editorFilm = false;
+                ownership = {};
+                lastEvidence.reset();
+                std::lock_guard lock(fileMutex);
+                selectedFilm.reset();
+            }
+            else if (activeOrReady && now - lastKept >= 1000)
+            {
+                // The extended guard only suppresses match start. Do not keep
+                // editing party/snapshot preferences in an unconfirmed lobby.
+                lastKept = now;
                 KeepPartyFromSearching();
                 AllowSnapshots();
             }
-            // (until the lobby is left: its party could start a match after the film too)
-            static std::uint64_t goneSince = 0;
-            if (!playing && !pendingFilm && !IsTheaterLobbyUp())
-            {
-                if (!goneSince)
-                    goneSince = GetTickCount64();
-                else if (GetTickCount64() - goneSince > 5000)
-                {
-                    editorFilm = false;
-                    std::lock_guard lock(fileMutex);
-                    selectedFilm.reset();
-                    goneSince = 0;
-                }
-            }
-            else
-            {
-                goneSince = 0;
-            }
+        }
+        // Keep the same native suppression; evaluate ownership before updating it.
+        const bool hold = editorFilm || pendingFilm.has_value();
+        if (hold != (t6irisHoldAutoStart != 0))
+        {
+            t6irisHoldAutoStart = hold ? 1 : 0;
+            LOG_INFO("T6: the party's auto start {}", hold ? "held for the editor's lobby" : "let go");
         }
         if (playing != wasPlaying)
         {

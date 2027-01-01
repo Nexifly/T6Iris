@@ -163,7 +163,6 @@ namespace IWXMVM::PoseLogic
         constexpr std::array<std::string_view, 3> SPINE = {"j_spine", "j_neck", "j_head"};
         constexpr std::array<std::string_view, 4> ARMS = {"j_clavicle", "j_shoulder", "j_elbow", "j_wrist"};
         const auto& DOG = DOG_BONES;
-        const auto& FACE = FACE_BONES;
 
         if (any(DOG))
             return {Kind::Other, Family::Dog};
@@ -172,8 +171,7 @@ namespace IWXMVM::PoseLogic
             return {body ? Kind::FullBody : Kind::Torso, Family::MpPlayer};
         if (body)
             return {Kind::FullBody, has("j_spinelower") ? Family::SpHuman : Family::Human};
-        if (!animatedBones.empty() &&
-            std::ranges::all_of(animatedBones, [&](std::string_view bone) { return starts(bone, FACE); }))
+        if (FaceChannelLogic::ExclusivelyFace(animatedBones))
             return {Kind::Face, Family::Human};
         // an upper body alone: with j_spinelower, MP's (keyed relative to the stabilizer)
         if (has("j_spinelower"))

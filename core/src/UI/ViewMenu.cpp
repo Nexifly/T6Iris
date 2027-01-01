@@ -1,13 +1,23 @@
 #include "StdInclude.hpp"
 #include "ViewMenu.hpp"
+#include "Nexifly/UI/MapPickRows.hpp"
+#include "imgui_internal.h"
 
 #include "Resources.hpp"
+#include "Graphics/Graphics.hpp"
 #include "Mod.hpp"
 #include "Components/Actors.hpp"
 #include "Components/CameraManager.hpp"
 #include "Components/KillstreakLogic.hpp"
 #include "Components/LightLogic.hpp"
+#include "Nexifly/Components/LightSurface.hpp"
 #include "Components/Playback.hpp"
+#include "Nexifly/Components/PropAssemblyScene.hpp"
+#include "Components/Props.hpp"
+#include "Nexifly/Components/StockSurfaceTextures.hpp"
+#include "Nexifly/UI/WorldMaterialsPanel.hpp"
+#include "Nexifly/UI/SceneEditorTools.hpp"
+#include "UI/Toasts.hpp"
 #include "Configuration/PreferencesConfiguration.hpp"
 #include "UI/ActorActions.hpp"
 #include "UI/AreaMap.hpp"
@@ -28,11 +38,110 @@ namespace IWXMVM::UI::ViewMenu
 
         // what was right-clicked
         std::optional<std::uint32_t> clickedActor;
+        std::uint32_t assemblyPickRevision = 0;
         std::optional<std::size_t> clickedPoint, clickedLine;
         ImVec2 clickedAt;
         glm::vec3 rayOrigin{}, rayDirection{};
         bool openRequested = false;
         bool open = false;
+
+        struct MapLayer
+        {
+            std::variant<GameInterface::MapPropHit, GameInterface::MapSurfaceHit> hit;
+            float distance;
+            bool displaced = false; // stock triangles can remain pickable after a scene edit
+        };
+        std::optional<std::vector<MapLayer>> mapLayers;
+        bool showDeeperMapHits = false;
+        std::optional<MapPickRows::Key> browsedLayer;
+        std::string mapPickReplay, mapPickMap;
+        std::optional<std::uint32_t> layerActorTick, layerRevision;
+
+        bool MapPickIsCurrent(GameInterface& game)
+        {
+            return game.GetGameState() == Types::GameState::InDemo && !game.IsDemoSeeking() &&
+                   !Components::Actors::IsSceneLoadPending() && !mapPickReplay.empty() && !mapPickMap.empty() &&
+                   mapPickReplay == game.GetDemoInfo().path &&
+                   mapPickMap == game.GetDvarText("mapname").value_or("");
+        }
+        bool lightMountChecked = false;
+        std::optional<Components::LightSurface::Mount> clickedLightMount;
+
+        template<typename Pick, typename Identity>
+        void CollectMapLayers(std::vector<MapLayer>& layers, glm::vec3 direction, bool deeper, Pick pick,
+                              Identity identity)
+        {
+            // Keep the original ray and discard previously seen identities instead of advancing through
+            // a mesh's faces. Folded meshes and coplanar layers do not spend the entire pick budget.
+            std::array<std::uint32_t, 4> seen{};
+            float reach = 8192.0f;
+            // One extra probe establishes whether the nearest ray contact is shared, not whether it is glass.
+            const std::size_t count = deeper ? seen.size() : 2;
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                const auto excluded = std::span<const std::uint32_t>{seen}.first(i);
+                auto hit = pick(rayOrigin, direction, excluded);
+                if (!hit || !std::isfinite(hit->distance) || hit->distance <= 0.0f || hit->distance > reach)
+                    break;
+                const auto id = identity(*hit);
+                if (std::ranges::find(excluded, id) != excluded.end())
+                    break;
+                if (i == 0)
+                    reach = MapPickRows::ReachAfterFirst(hit->distance, deeper);
+                seen[i] = id;
+                bool approximate = false;
+                if constexpr (requires { hit->triangleHit; })
+                    approximate = !hit->triangleHit;
+                const auto distance = hit->distance;
+                layers.push_back({std::move(*hit), distance});
+                if (approximate)
+                    break;
+            }
+        }
+
+        void RefreshDisplacedLayers(std::vector<MapLayer>& layers)
+        {
+            if (std::ranges::none_of(layers, [](const auto& layer) {
+                    return std::holds_alternative<GameInterface::MapPropHit>(layer.hit);
+                }))
+                return;
+            const auto tick = Components::Playback::GetTimelineTick();
+            const auto revision = Components::Actors::GetGeneration();
+            if (layerActorTick == tick && layerRevision == revision)
+                return;
+            layerActorTick = tick;
+            layerRevision = revision;
+            const auto sceneTick = Components::Playback::TimelineToActorTick(tick);
+            const auto scene = Components::Actors::GetActors();
+            for (auto& layer : layers)
+                if (const auto* model = std::get_if<GameInterface::MapPropHit>(&layer.hit))
+                    layer.displaced = std::ranges::any_of(scene, [&](const auto& actor) {
+                        const auto& prop = actor.placedProp;
+                        return prop && prop->replacesMapProp && model->source.Matches(*prop->replacesMapProp) &&
+                               sceneTick >= prop->start && sceneTick < prop->end &&
+                               Components::PropLogic::NeedsStockReplacement(
+                                   Components::Props::EvaluateStockPartNow(actor, scene, sceneTick, tick));
+                    });
+        }
+
+        void FindMapLayers(GameInterface& game)
+        {
+            auto& layers = mapLayers.emplace();
+            const auto length = glm::length(rayDirection);
+            if (!std::isfinite(length) || length < 0.001f)
+                return;
+            const auto direction = rayDirection / length;
+            CollectMapLayers(layers, direction, showDeeperMapHits,
+                             [&](auto o, auto d, auto excluded) { return game.PickVisibleMapProp(o, d, excluded); },
+                             [](const auto& hit) { return hit.source.index; });
+            CollectMapLayers(layers, direction, showDeeperMapHits,
+                             [&](auto o, auto d, auto excluded) { return game.InspectMapSurface(o, d, excluded); },
+                             [](const auto& hit) { return hit.index; });
+            std::ranges::stable_sort(layers, {}, &MapLayer::distance);
+            // The stock raycaster can see triangles left over after a scene edit.
+            layerActorTick.reset();
+            RefreshDisplacedLayers(layers);
+        }
 
         // the animation browser, for the actor to play what is chosen (Play > Browse...), or to die with it at the
         // playhead (Die > Browse..., on the Deaths)
@@ -66,6 +175,507 @@ namespace IWXMVM::UI::ViewMenu
         {
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort))
                 ImGui::SetTooltip("%s", unavailable ? unavailable->c_str() : text);
+        }
+
+        void OpenWorldMaterials(std::string material)
+        {
+            // An empty target opens the catalog, never a previous surface from another click.
+            Components::StockSurfaceTextures::Focus(std::move(material));
+            RequestWorldMaterialsFocus();
+            UIManager::Get().SelectTab(PanelLogic::Tab::Look);
+        }
+
+        void OpenMapMaterial(const GameInterface::MapSurfaceHit& surface)
+        {
+            OpenWorldMaterials(surface.material);
+        }
+
+        bool CanPickModelFace(const GameInterface::MapPropHit& model, const MapLayer& layer)
+        {
+            const float normal2 = glm::dot(model.faceNormal, model.faceNormal);
+            return !layer.displaced && std::isfinite(normal2) && normal2 > 0.f;
+        }
+
+        void MovePickedModel(const GameInterface::MapPropHit& model, float distance)
+        {
+            if (!ActorActions::EditMapProp(model))
+            {
+                Toasts::Show("This map model could not be opened for editing");
+                return;
+            }
+            ActorActions::pickedHinge = ActorActions::PickedHinge{
+                model.source, glm::vec2(rayOrigin + glm::normalize(rayDirection) * distance)};
+            auto& graphics = GFX::GraphicsManager::Get();
+            graphics.FocusActor(Components::Actors::GetSelected());
+            graphics.SetGizmoMode(GFX::GizmoMode::TranslateGlobal);
+        }
+
+        using LayerKey = MapPickRows::Key;
+        LayerKey KeyForLayer(const MapLayer& layer)
+        {
+            if (const auto* model = std::get_if<GameInterface::MapPropHit>(&layer.hit))
+                return {MapPickRows::Kind::Model, model->source.index};
+            return {MapPickRows::Kind::Material, std::get<GameInterface::MapSurfaceHit>(layer.hit).index};
+        }
+
+        // A visible triangle identifies a shared material, but it may not be loaded for editing.
+        // A cold or empty catalog is not a negative: allow the exact pick to request its first publication.
+        bool SurfaceMissingFromPicker(std::string_view material)
+        {
+            namespace Stock = Components::StockSurfaceTextures;
+            const auto catalog = Stock::CatalogForPick(mapPickMap);
+            return catalog && !catalog->materials.empty() &&
+                   std::ranges::find(catalog->materials, material, &Stock::Material::name) == catalog->materials.end();
+        }
+
+        bool CanEditLayer(const MapLayer& layer)
+        {
+            if (const auto* model = std::get_if<GameInterface::MapPropHit>(&layer.hit))
+                return !SceneEditorTools::viewportSelectionLock && CanPickModelFace(*model, layer);
+            const auto& surface = std::get<GameInterface::MapSurfaceHit>(layer.hit);
+            return surface.triangleHit && Components::StockSurfaceTextures::IsEditableWorldMaterial(surface.material) &&
+                   !SurfaceMissingFromPicker(surface.material);
+        }
+
+        bool ExactMapContact(const MapLayer& layer)
+        {
+            if (const auto* model = std::get_if<GameInterface::MapPropHit>(&layer.hit))
+                return CanPickModelFace(*model, layer);
+            return std::get<GameInterface::MapSurfaceHit>(layer.hit).triangleHit;
+        }
+
+        std::string DistinctLayerLabel(std::string label, MapPickRows::Kind kind,
+                                       std::map<std::pair<MapPickRows::Kind, std::string>, unsigned>& occurrences)
+        {
+            const auto ordinal = ++occurrences[{kind, label}];
+            return ordinal == 1 ? label : std::format("{} ({})", label, ordinal);
+        }
+
+        void DrawMapEditing(GameInterface& game, std::span<const LayerKey> directRows = {})
+        {
+            if (!MapPickIsCurrent(game))
+            {
+                browsedLayer.reset();
+                ImGui::TextDisabled("Pick again in the current replay.");
+                return;
+            }
+            if (!mapLayers)
+                FindMapLayers(game);
+            if (mapLayers->empty())
+            {
+                ImGui::TextDisabled("No map model or surface at this point");
+                return;
+            }
+            if (ImGui::Checkbox("Show deeper hits", &showDeeperMapHits))
+                FindMapLayers(game);
+            Tooltip("Look through nearby layers when the first model or material is not the one you want.");
+            RefreshDisplacedLayers(*mapLayers);
+            const auto direction = glm::normalize(rayDirection);
+            const auto layers = std::span{*mapLayers};
+            const auto front = MapPickRows::Front(layers);
+            const auto rows = showDeeperMapHits ? layers : front;
+            const auto skipped = [&](const MapLayer& layer) {
+                const auto key = KeyForLayer(layer);
+                return !showDeeperMapHits && std::ranges::find(directRows, key) != directRows.end();
+            };
+            std::vector<MapPickRows::Candidate> candidates;
+            candidates.reserve(rows.size());
+            for (const auto& layer : rows)
+                if (!skipped(layer))
+                    candidates.push_back({KeyForLayer(layer), layer.distance, CanEditLayer(layer)});
+            const auto visible = MapPickRows::Order(candidates, MapPickRows::Rows::Visible);
+            const auto order = MapPickRows::CycleOrder(candidates, visible);
+            browsedLayer = MapPickRows::Current(order, browsedLayer, false);
+            if (order.size() > 1)
+            {
+                const auto position = std::ranges::find(order, *browsedLayer) - order.begin() + 1;
+                if (ImGui::Selectable(std::format("Next Hit ({}/{})###mapCycle", position, order.size()).c_str(),
+                                      false, ImGuiSelectableFlags_DontClosePopups))
+                    browsedLayer = MapPickRows::Current(order, browsedLayer, true);
+                Record("edit.map.nextHit");
+                Tooltip("Highlight the next hit without changing the scene.");
+            }
+            const auto exactInFront = std::ranges::count_if(front, ExactMapContact);
+            std::string selectedModelLabel;
+            std::map<std::pair<MapPickRows::Kind, std::string>, unsigned> occurrences;
+            for (const auto& key : visible)
+            {
+                const auto hit = std::ranges::find_if(rows, [&](const MapLayer& layer) { return KeyForLayer(layer) == key; });
+                if (hit == rows.end())
+                    continue;
+                const auto selected = browsedLayer == key;
+                const auto actionable = CanEditLayer(*hit);
+                const auto role = MapPickRows::ClassifyDepth(hit->distance, front.front().distance,
+                                                           ExactMapContact(*hit), exactInFront);
+                std::string depth;
+                using enum MapPickRows::DepthRole;
+                switch (role)
+                {
+                case Estimate: depth = "Estimate"; break;
+                case ExactUnranked: depth = "Exact hit"; break;
+                case Nearest: depth = "Nearest"; break;
+                case SameDepth: depth = "Same depth"; break;
+                case Behind:
+                    const auto gap = hit->distance - front.front().distance;
+                    depth = gap < 0.01f ? "<0.01 u back" : std::format("{:.2f} u back", gap);
+                    break;
+                }
+                ImGui::PushID(static_cast<int>(key.kind));
+                ImGui::PushID(static_cast<int>(key.index));
+                if (const auto* model = std::get_if<GameInterface::MapPropHit>(&hit->hit))
+                {
+                    const auto label = DistinctLayerLabel(ActorLogic::GetPropBaseName(model->model), key.kind, occurrences);
+                    const bool exact = CanPickModelFace(*model, *hit);
+                    // Keep the native menu columns but don't close or create a scene row on inspection.
+                    ImGui::PushItemFlag(ImGuiItemFlags_SelectableDontClosePopup, true);
+                    if (ImGui::MenuItem(label.c_str(), depth.c_str(), selected, actionable) && actionable)
+                        browsedLayer = key;
+                    ImGui::PopItemFlag();
+                    Record("edit.map.inspectModel." + std::to_string(key.index));
+                    if (browsedLayer == key && actionable)
+                        selectedModelLabel = label;
+                    Tooltip(model->model.c_str(), SceneEditorTools::viewportSelectionLock ?
+                                std::optional<std::string>{"Unlock viewport selection in Scene to pick another model."} :
+                                !exact ? std::optional<std::string>{hit->displaced ? "Already hidden or moved in this shot." :
+                                                                                    "No confirmed model face here."} :
+                                         std::nullopt);
+                }
+                else
+                {
+                    const auto& surface = std::get<GameInterface::MapSurfaceHit>(hit->hit);
+                    const auto label = DistinctLayerLabel(
+                        std::format("{} (material)", ActorLogic::GetPropBaseName(surface.material)), key.kind, occurrences);
+                    if (ImGui::MenuItem(label.c_str(), depth.c_str(), selected, actionable))
+                        OpenMapMaterial(surface);
+                    Tooltip(!surface.triangleHit ? "Bounds estimate. The rendered triangle was unavailable." :
+                            !actionable && Components::StockSurfaceTextures::IsEditableWorldMaterial(surface.material) ?
+                                "This material is not in the current map catalog." : surface.material.c_str());
+                }
+                ImGui::PopID();
+                ImGui::PopID();
+            }
+
+            if (visible.empty())
+                ImGui::TextDisabled("No other hits");
+
+            // The same typed key may cease to be actionable after a map or selection-lock change.
+            // Only this explicit command hands a fresh eligible hit to the existing move path.
+            if (!selectedModelLabel.empty() && browsedLayer && browsedLayer->kind == MapPickRows::Kind::Model &&
+                MapPickIsCurrent(game))
+            {
+                const auto chosen = std::ranges::find_if(rows, [&](const MapLayer& layer) {
+                    return KeyForLayer(layer) == *browsedLayer && !skipped(layer) && CanEditLayer(layer);
+                });
+                if (chosen != rows.end())
+                {
+                    const auto& model = std::get<GameInterface::MapPropHit>(chosen->hit);
+                    const auto label = std::format("Move: {}###moveBrowsedMapModel", selectedModelLabel);
+                    if (ImGui::MenuItem(label.c_str()))
+                        MovePickedModel(model, chosen->distance);
+                    Record("edit.map.moveBrowsedModel");
+                    Tooltip("Open move handles for the highlighted model.");
+                }
+            }
+
+            const auto selected = SceneEditorTools::viewportSelectionLock ? SceneEditorTools::viewportSelectionLock :
+                                  (clickedActor ? clickedActor : Components::Actors::GetSelected());
+            auto actor = selected ? Components::Actors::GetActor(*selected) : std::nullopt;
+            // "Here" is the foreground point, even with deeper chooser rows visible.
+            const auto exact = std::ranges::find_if(front, [](const auto& layer) {
+                if (const auto* surface = std::get_if<GameInterface::MapSurfaceHit>(&layer.hit))
+                    return surface->triangleHit;
+                return CanPickModelFace(std::get<GameInterface::MapPropHit>(layer.hit), layer);
+            });
+            if (!actor || !actor->placedProp || exact == front.end())
+                return;
+            ImGui::Separator();
+            const auto point = rayOrigin + direction * exact->distance;
+            const auto snap = [&](float grid) { return grid > 0.0f ? glm::round(point / grid) * grid : point; };
+            constexpr std::array gridOptions{std::pair{"Exact hit", 0.0f}, std::pair{"1-unit grid", 1.0f},
+                                              std::pair{"8-unit grid", 8.0f}};
+            if (actor->placedProp->replacesMapProp && ImGui::BeginMenu("Set hinge point here"))
+            {
+                for (const auto& [label, grid] : gridOptions)
+                    if (ImGui::MenuItem(label))
+                    {
+                        ActorActions::pickedHinge = ActorActions::PickedHinge{*actor->placedProp->replacesMapProp,
+                                                                             glm::vec2(snap(grid))};
+                        Toasts::Show("Hinge point set. Choose Use clicked edge in Hinge Swing.");
+                    }
+                ImGui::EndMenu();
+            }
+            if (ImGui::BeginMenu("Move selected prop here"))
+            {
+                for (const auto& [label, grid] : gridOptions)
+                    if (ImGui::MenuItem(label))
+                    {
+                        const auto frame = Components::Playback::GetTimelineTick();
+                        auto placement = Components::Props::WithKeyedPlacementNow(*actor, frame);
+                        const auto pointOnGrid = snap(grid);
+                        if (const auto& source = placement.placedProp->replacesMapProp; source && source->parentIndex)
+                        {
+                            const auto authored = Components::PropAssemblyScene::PositionForWorldHit(
+                                placement, pointOnGrid, Components::Actors::GetActors(),
+                                Components::Playback::TimelineToActorTick(frame), frame, Components::Props::WithKeyedPlacementNow);
+                            if (!authored)
+                            {
+                                Toasts::Show("The linked part or its parent is unavailable at this frame.");
+                                continue;
+                            }
+                            placement.position = *authored;
+                        }
+                        else
+                            placement.position = pointOnGrid;
+                        ActorActions::MoveProp(*actor, placement, "move prop to picked point");
+                        Components::Actors::Update(*actor, false, "move prop to picked point");
+                    }
+                ImGui::EndMenu();
+            }
+        }
+
+        // The picker already calculated the winning triangle. Bounds-only or deeper hits do not mount a lamp.
+        std::optional<Components::LightSurface::Mount> ResolveLightFace(const Types::Actor* selected)
+        {
+            auto game = Mod::GetGameInterface();
+            if (game->GetGame() != Types::Game::T6 || game->GetGameState() != Types::GameState::InDemo)
+                return {};
+            if (!mapLayers)
+                FindMapLayers(*game);
+            if (mapLayers->empty())
+                return {};
+            const auto& layer = mapLayers->front();
+            if (const auto* model = std::get_if<GameInterface::MapPropHit>(&layer.hit))
+            {
+                if (selected && (!selected->placedProp || !selected->placedProp->replacesMapProp ||
+                                 !model->source.Matches(*selected->placedProp->replacesMapProp)))
+                    return {};
+                if (layer.displaced)
+                    return {};
+                return Components::LightSurface::AtHit(rayOrigin, rayDirection, layer.distance, model->faceNormal);
+            }
+            const auto& surface = std::get<GameInterface::MapSurfaceHit>(layer.hit);
+            if (selected || !surface.triangleHit)
+                return {};
+            return Components::LightSurface::AtHit(rayOrigin, rayDirection, layer.distance, surface.faceNormal);
+        }
+
+        std::optional<Components::LightSurface::Mount> ClickedLightFace(const Types::Actor* selected = nullptr)
+        {
+            if (!lightMountChecked)
+            {
+                clickedLightMount = ResolveLightFace(selected);
+                lightMountChecked = true;
+            }
+            return clickedLightMount;
+        }
+
+        void DrawAddLights(const std::optional<Components::LightSurface::Mount>& mount)
+        {
+            const auto add = [&](Types::LightKind kind) {
+                if (mount)
+                    ActorActions::AddFaceLight(kind, mount->position, mount->forward);
+                else
+                    ActorActions::AddLight(kind, rayOrigin, rayDirection);
+            };
+
+            if (ImGui::MenuItem(ICON_FA_LIGHTBULB " Add Point Light"))
+                add(Types::LightKind::Point);
+            Record("add.light.point");
+            Tooltip(mount ? "Adds a light at the clicked surface." : "Places the light with the game's placement trace.");
+            if (ImGui::MenuItem(ICON_FA_LIGHTBULB " Add Spotlight"))
+                add(Types::LightKind::Spot);
+            Record("add.light.spot");
+            Tooltip(mount ? "Points out of the clicked surface." : "Aims from the camera at the clicked surface.");
+        }
+
+        bool DrawNamedMaterialLayers(const GameInterface::MapSurfaceHit& surface)
+        {
+            namespace Stock = Components::StockSurfaceTextures;
+            if (!surface.triangleHit) return false;
+            const auto parts = WorldMaterialsPanel::NamedLayers(surface.material);
+            if (!parts.count) return false;
+            const auto catalog = Stock::CatalogForPick(mapPickMap);
+            if (!catalog) return false;
+            bool shown = false;
+            for (size_t i = 0; i < parts.count; ++i)
+            {
+                const auto name = parts.names[i];
+                if (!Stock::IsEditableWorldMaterial(name)) continue;
+                const auto material = std::ranges::find(catalog->materials, name, &Stock::Material::name);
+                if (material == catalog->materials.end()) continue;
+                // Focus a known shared source only by explicit choice; this isn't a per-face override.
+                const auto label = WorldMaterialsPanel::FriendlyStockLabel(material->name, material->label);
+                ImGui::PushID(material->name.c_str());
+                if (ImGui::MenuItem(std::format(ICON_FA_IMAGE " Edit Material: {}", label).c_str()))
+                    OpenWorldMaterials(material->name);
+                Record("edit.map.blendMaterial." + material->name);
+                Tooltip("Open this shared source material in Look. Changes can affect other surfaces that use it.");
+                ImGui::PopID();
+                shown = true;
+            }
+            return shown;
+        }
+
+        std::vector<LayerKey> DrawTiedMapActions(std::span<const MapLayer> front,
+                                               const std::optional<Types::BakedPropSource>& clickedSource)
+        {
+            std::vector<MapPickRows::DirectCandidate> candidates;
+            candidates.reserve(front.size());
+            for (const auto& layer : front)
+            {
+                const auto* model = std::get_if<GameInterface::MapPropHit>(&layer.hit);
+                const auto* surface = std::get_if<GameInterface::MapSurfaceHit>(&layer.hit);
+                const bool sourceAllowed = !clickedActor ||
+                    (model && clickedSource && model->source.Matches(*clickedSource));
+                candidates.push_back({{KeyForLayer(layer), layer.distance, sourceAllowed && CanEditLayer(layer)},
+                                      surface ? std::string_view(surface->material) : std::string_view{}});
+            }
+            const auto keys = MapPickRows::DirectKeys(candidates);
+            std::map<std::pair<MapPickRows::Kind, std::string>, unsigned> occurrences;
+            for (const auto& key : keys)
+            {
+                const auto hit = std::ranges::find_if(front, [&](const MapLayer& layer) { return KeyForLayer(layer) == key; });
+                if (hit == front.end())
+                    continue;
+                ImGui::PushID(static_cast<int>(key.kind));
+                ImGui::PushID(static_cast<int>(key.index));
+                if (const auto* model = std::get_if<GameInterface::MapPropHit>(&hit->hit))
+                {
+                    const auto name = ActorLogic::GetPropBaseName(model->model);
+                    const auto label = DistinctLayerLabel(std::format("Move: {}", name), key.kind, occurrences);
+                    if (ImGui::MenuItem(label.c_str()))
+                        MovePickedModel(*model, hit->distance);
+                    Record("edit.map.tiedModel." + std::to_string(key.index));
+                    Tooltip(model->model.c_str());
+                }
+                else
+                {
+                    const auto& surface = std::get<GameInterface::MapSurfaceHit>(hit->hit);
+                    const auto name = WorldMaterialsPanel::FriendlyStockLabel(surface.material,
+                        Components::StockSurfaceTextures::Label(mapPickMap, surface.material));
+                    const auto label = DistinctLayerLabel(std::format(ICON_FA_IMAGE " Edit Material: {}", name),
+                                                         key.kind, occurrences);
+                    if (ImGui::MenuItem(label.c_str()))
+                        OpenMapMaterial(surface);
+                    Record("edit.map.tiedMaterial." + std::to_string(key.index));
+                    const auto tip = std::format("{}; shared material in Look.", surface.material);
+                    Tooltip(tip.c_str());
+                }
+                ImGui::PopID();
+                ImGui::PopID();
+            }
+            return keys;
+        }
+
+        void DrawEditHere(const std::optional<Types::BakedPropSource>& clickedSource = std::nullopt)
+        {
+            auto game = Mod::GetGameInterface();
+            if (game->GetGame() != Types::Game::T6 || game->GetGameState() != Types::GameState::InDemo)
+                return;
+            // Offer one direct action for an unambiguous foreground model or material.
+            if (!MapPickIsCurrent(*game))
+                return;
+            if (!mapLayers)
+                FindMapLayers(*game);
+            RefreshDisplacedLayers(*mapLayers);
+            const auto front = MapPickRows::Front(std::span{*mapLayers});
+
+            const bool exactForeground = std::ranges::all_of(front, ExactMapContact);
+            if (front.size() > 1 && exactForeground)
+            {
+                // Exact co-depth faces are explicit alternatives. Do not infer opacity or choose a
+                // winner from draw index, material names, or a background surface.
+                const auto direct = DrawTiedMapActions(front, clickedSource);
+                if (!direct.empty())
+                {
+                    if (ImGui::BeginMenu("Other hits"))
+                    {
+                        DrawMapEditing(*game, direct);
+                        ImGui::EndMenu();
+                    }
+                    return;
+                }
+            }
+            const auto* singleSurface = front.size() == 1 ?
+                std::get_if<GameInterface::MapSurfaceHit>(&front.front().hit) : nullptr;
+            const char* browseReason = nullptr;
+            if (front.empty())
+                browseReason = "No confirmed surface here.";
+            else if (singleSurface && !singleSurface->triangleHit)
+                browseReason = "Only surface bounds were found.";
+            else if (singleSurface && !Components::StockSurfaceTextures::IsEditableWorldMaterial(singleSurface->material))
+                browseReason = WorldMaterialsPanel::NamedLayers(singleSurface->material).count
+                    ? "No loaded, editable layer was confirmed for this blended surface."
+                    : "This surface has no editable world material.";
+            else if (singleSurface && SurfaceMissingFromPicker(singleSurface->material))
+                browseReason = "This material is not in the current map catalog.";
+            if (!clickedActor && singleSurface && DrawNamedMaterialLayers(*singleSurface))
+            {
+                if (ImGui::BeginMenu("Other hits"))
+                {
+                    DrawMapEditing(*game);
+                    ImGui::EndMenu();
+                }
+                return;
+            }
+            if (!clickedActor && browseReason)
+            {
+                if (ImGui::MenuItem(ICON_FA_IMAGE " Browse World Materials..."))
+                {
+                    OpenWorldMaterials({});
+                    Toasts::Show(browseReason);
+                }
+                Record("edit.map.browseMaterials");
+                Tooltip(browseReason);
+                if (!front.empty() && ImGui::BeginMenu("Other hits"))
+                {
+                    DrawMapEditing(*game);
+                    ImGui::EndMenu();
+                }
+                return;
+            }
+
+            if (front.size() == 1)
+            {
+                const auto* surface = std::get_if<GameInterface::MapSurfaceHit>(&front.front().hit);
+                if (!clickedActor && surface && surface->triangleHit &&
+                    Components::StockSurfaceTextures::IsEditableWorldMaterial(surface->material))
+                {
+                    if (ImGui::MenuItem(ICON_FA_IMAGE " Edit Material"))
+                        OpenMapMaterial(*surface);
+                    Record("edit.map.here");
+                    Record("edit.map.primaryMaterial");
+                    const auto tip = std::format("Edit {} in Look.", WorldMaterialsPanel::FriendlyStockLabel(
+                        surface->material, Components::StockSurfaceTextures::Label(
+                            game->GetDvarText("mapname").value_or(""), surface->material)));
+                    Tooltip(tip.c_str());
+                    if (ImGui::BeginMenu("Other hits"))
+                    {
+                        const std::array direct{LayerKey{MapPickRows::Kind::Material, surface->index}};
+                        DrawMapEditing(*game, direct);
+                        ImGui::EndMenu();
+                    }
+                    return;
+                }
+                else if (const auto* model = std::get_if<GameInterface::MapPropHit>(&front.front().hit);
+                         model && CanPickModelFace(*model, front.front()) &&
+                         (!clickedActor || (clickedSource && model->source.Matches(*clickedSource))))
+                {
+                    const auto name = ActorLogic::GetPropBaseName(model->model);
+                    if (ImGui::MenuItem(std::format("Move: {}##mapPrimaryModel", name).c_str(), nullptr, false,
+                                        !SceneEditorTools::viewportSelectionLock))
+                        MovePickedModel(*model, front.front().distance);
+                    Record("edit.map.primaryModel");
+                }
+            }
+            const auto editOpen = ImGui::BeginMenu(ICON_FA_CUBE " Edit Here");
+            Record("edit.map.here");
+            Tooltip("Choose a model or material under this point. Nearer hits are listed first.");
+            if (editOpen)
+            {
+                DrawMapEditing(*game);
+                ImGui::EndMenu();
+            }
         }
 
         // The favourite animations and the recent ones the game has, for Play: those that fit the actor's models (F3,
@@ -153,7 +763,8 @@ namespace IWXMVM::UI::ViewMenu
                     auto changed = actor;
                     Components::Actors::ApplyCharacter(changed, character, {}, *catalog);
                     Components::Actors::Update(changed, false, "change the character of " + actor.name);
-                    Components::Actors::Select(actor.id);
+                    if (SceneEditorTools::AllowsViewportPick(actor.id))
+                        Components::Actors::Select(actor.id);
                 }
                 Record("character." + character.id);
             };
@@ -172,13 +783,48 @@ namespace IWXMVM::UI::ViewMenu
                     Components::CharacterLogic::GetActorKind(character.kind) == kind)
                     item(character);
             ImGui::Separator();
-            if (ImGui::MenuItem("More..."))
+            if (ImGui::MenuItem("More...", nullptr, false, SceneEditorTools::AllowsViewportPick(actor.id)))
             {
                 Components::Actors::Select(actor.id);
                 UIManager::Get().ShowPicked(PanelLogic::Kind::Actor);
             }
             Record("character.more");
             Tooltip("All characters, in the panel's Character");
+        }
+
+        void DrawMoveAssembly(const Types::Actor& actor)
+        {
+            if (!actor.placedProp || !actor.placedProp->replacesMapProp ||
+                !actor.placedProp->replacesMapProp->parentIndex || SceneEditorTools::viewportSelectionLock)
+                return;
+            auto* game = Mod::GetGameInterface();
+            if (!game || !MapPickIsCurrent(*game))
+                return;
+            const auto revision = Components::Actors::GetGeneration();
+            if (revision != assemblyPickRevision)
+                return;
+            const auto frame = Components::Playback::GetTimelineTick();
+            const auto scene = Components::Actors::GetActors();
+            const auto root = Components::PropAssemblyScene::MoveRoot(
+                actor, scene, Components::Playback::TimelineToActorTick(frame), frame,
+                Components::Props::WithKeyedPlacementNow);
+            if (!root) return;
+            if (ImGui::MenuItem(ICON_FA_ARROWS_UP_DOWN_LEFT_RIGHT " Move assembly"))
+            {
+                if (!MapPickIsCurrent(*game) || Components::Actors::GetGeneration() != revision ||
+                    Components::Playback::GetTimelineTick() != frame)
+                {
+                    Toasts::Show("The assembly changed. Nothing selected.");
+                    return;
+                }
+                Components::Actors::Select(*root);
+                auto& graphics = GFX::GraphicsManager::Get();
+                graphics.FocusActor(*root);
+                graphics.SetGizmoMode(GFX::GizmoMode::TranslateGlobal);
+                UIManager::Get().ShowPicked(PanelLogic::Kind::Actor);
+            }
+            Record("prop.moveAssembly");
+            Tooltip("Selects the whole linked assembly for the move handles. No parts are moved yet.");
         }
 
         void DrawActorMenu(const Types::Actor& actor)
@@ -200,6 +846,7 @@ namespace IWXMVM::UI::ViewMenu
             const auto vehicle = GetVehicleGoes(actor);
             ImGui::TextDisabled(ICON_FA_PERSON " %s", actor.name.c_str());
             ImGui::Separator();
+            DrawMoveAssembly(actor);
             const bool playing = ImGui::BeginMenu(ICON_FA_FILM " Play");
             if (!playing)
                 Record("play");
@@ -450,6 +1097,7 @@ namespace IWXMVM::UI::ViewMenu
             }
             else
                 Record("add.effect");
+            DrawEditHere();
             // a model of the map there: the recent ones, then the browser
             if (ImGui::BeginMenu(ICON_FA_CUBE " Add Prop here"))
             {
@@ -460,7 +1108,7 @@ namespace IWXMVM::UI::ViewMenu
                     if (listed == 5 || !catalog || !std::ranges::binary_search(catalog->props, model))
                         continue;
                     ++listed;
-                    if (ImGui::MenuItem(model.c_str()))
+                    if (ImGui::MenuItem(std::format("{}##{}", ActorLogic::GetPropBaseName(model), model).c_str()))
                         ActorActions::AddProp(model, rayOrigin, rayDirection);
                     Record("add.prop." + model);
                 }
@@ -488,15 +1136,8 @@ namespace IWXMVM::UI::ViewMenu
             }
             else
                 Record("add.prop");
-            // a light there
-            if (ImGui::MenuItem(ICON_FA_LIGHTBULB " Add Light here: Point"))
-                ActorActions::AddLight(Types::LightKind::Point, rayOrigin, rayDirection);
-            Record("add.light.point");
-            Tooltip("Lights all around it, just off what you clicked");
-            if (ImGui::MenuItem(ICON_FA_LIGHTBULB " Add Light here: Spot"))
-                ActorActions::AddLight(Types::LightKind::Spot, rayOrigin, rayDirection);
-            Record("add.light.spot");
-            Tooltip("A cone from the camera onto what you clicked");
+            // Exact visible fixture or map face; otherwise retain the native trace/camera lighting tools.
+            DrawAddLights(ClickedLightFace());
             // particles there: sparks, embers, smoke and the like, from a look to start with
             if (Mod::GetGameInterface()->GetGame() == Types::Game::T6)
             {
@@ -712,9 +1353,25 @@ namespace IWXMVM::UI::ViewMenu
         clickedPoint = point;
         clickedLine = point ? std::nullopt : line;
         clickedActor = point || line ? Components::Actors::GetSelected() : actor;
+        assemblyPickRevision = Components::Actors::GetGeneration();
         clickedAt = ImVec2(at.x, at.y);
         rayOrigin = origin;
         rayDirection = direction;
+        mapLayers.reset();
+        browsedLayer.reset();
+        mapPickReplay.clear();
+        mapPickMap.clear();
+        if (auto* game = Mod::GetGameInterface(); game && game->GetGame() == Types::Game::T6 &&
+            game->GetGameState() == Types::GameState::InDemo && !point && !line)
+        {
+            mapPickReplay = game->GetDemoInfo().path;
+            mapPickMap = game->GetDvarText("mapname").value_or("");
+        }
+        layerActorTick.reset();
+        layerRevision.reset();
+        lightMountChecked = false;
+        clickedLightMount.reset();
+        showDeeperMapHits = false;
         // (the actor is selected, and the panel shows it, once something is chosen: a tab window appearing meanwhile
         // takes the focus, which closes the menu)
         openRequested = true;
@@ -741,7 +1398,15 @@ namespace IWXMVM::UI::ViewMenu
                     ActorActions::InsertPathPoint(actor->id, *clickedLine, rayOrigin, rayDirection);
                 });
             else if (actor && !clickedPoint && !clickedLine)
+            {
                 DrawActorMenu(*actor);
+                if (actor->placedProp)
+                {
+                    DrawEditHere(actor->placedProp->replacesMapProp);
+                    if (const auto mount = ClickedLightFace(&*actor))
+                        DrawAddLights(mount);
+                }
+            }
             else
                 DrawGroundMenu();
             ImGui::EndPopup();
@@ -775,7 +1440,7 @@ namespace IWXMVM::UI::ViewMenu
             const auto catalog = Components::Actors::GetCatalog();
             if (catalog && PropBrowser(PROP_BROWSER_POPUP, *catalog, propChoice, propFilter, propGroup,
                                        ICON_FA_LOCATION_DOT " Place it here",
-                                       {propOrigin, propDirection, ActorActions::GetYawFacingCamera()}, propClickedAt))
+                                       {propOrigin, propDirection, ActorActions::GetYawFacingCamera(), true}, propClickedAt))
                 ActorActions::AddProp(propChoice, propOrigin, propDirection);
             if (!ImGui::IsPopupOpen(PROP_BROWSER_POPUP))
                 browsingProp = false;

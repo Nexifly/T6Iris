@@ -1,8 +1,11 @@
 #include "StdInclude.hpp"
 #include "KeyframeSerializer.hpp"
+#include "Nexifly/Components/BoneLensLink.hpp"
+#include "Nexifly/Components/KeyReadValidation.hpp"
 #include "LensFlare.hpp"
 #include "Tracking.hpp"
 #include "ProjectEffects.hpp"
+#include "Nexifly/Components/ReplayTimelineOwnership.hpp"
 
 #include "nlohmann/json.hpp"
 
@@ -15,6 +18,7 @@
 #include "RuntimeProperties.hpp"
 #include "DemoFile.hpp"
 #include "DemoSceneLogic.hpp"
+#include "Nexifly/Components/CurrentSessionDiagnostics.hpp"
 #include "UI/Commands.hpp"
 #include "UI/Toasts.hpp"
 
@@ -22,6 +26,7 @@ namespace IWXMVM::Components
 {
     constexpr std::string_view NODE_GAME_NAME = "game";
     constexpr std::string_view NODE_DEMO_NAME = "demo";
+    constexpr auto NODE_REPLAY_IDENTITY = ReplayTimelineOwnership::IdentityField;
     constexpr std::string_view NODE_FROZEN_TICK = "frozenTick";
     constexpr std::string_view NODE_PROPERTIES = "properties";
     constexpr std::string_view NODE_PROPERTY = "property";
@@ -31,6 +36,7 @@ namespace IWXMVM::Components
     constexpr std::string_view NODE_VALUE = "value";
     constexpr std::string_view NODE_KEYFRAMES = "keyframes";
     constexpr std::string_view NODE_MARKERS = "markers";
+    constexpr std::string_view NODE_MARKER_CATEGORY = "category";
     constexpr std::string_view NODE_NAME = "name";
     // added with interpolation per key (older builds skip them): a key's, when it isn't "Auto" (which is what keys
     // without one are), its eases when it has them, and the campath's constant speed when it is on
@@ -64,6 +70,36 @@ namespace IWXMVM::Components
     constexpr std::string_view NODE_EFFECTS = "effects";
     // the effects as last written or read, so a change of them is saved too (WriteRecentIfChanged)
     std::string lastEffects;
+    namespace
+    {
+        std::mutex readWarningsMutex;
+        KeyframeSerializer::ReadReport readWarnings;
+
+        void StartReadReport(std::string source)
+        {
+            std::lock_guard lock(readWarningsMutex);
+            readWarnings = {std::move(source), 0, {}};
+        }
+
+        void AddReadWarning(std::string warning)
+        {
+            std::lock_guard lock(readWarningsMutex);
+            ++readWarnings.total;
+            if (readWarnings.warnings.size() < 80)
+                readWarnings.warnings.push_back(std::move(warning));
+        }
+    }
+
+    KeyframeSerializer::ReadReport KeyframeSerializer::GetReadWarnings()
+    {
+        std::lock_guard lock(readWarningsMutex);
+        return readWarnings;
+    }
+
+    void KeyframeSerializer::ClearReadWarnings()
+    {
+        StartReadReport({});
+    }
     std::mutex effectsMutex;
     // the bullet time spans (older builds skip them, and play what is keyed after a span
     // that much early)
@@ -94,6 +130,7 @@ namespace IWXMVM::Components
             {"steady", settings.steady},
             {"turn", magic_enum::enum_name(settings.turn)},
             {"showBone", settings.showBone},
+            {"fovSource", settings.matchDollyFov ? BoneLensLink::DOLLY : BoneLensLink::BONE},
         };
     }
 
@@ -115,6 +152,8 @@ namespace IWXMVM::Components
         settings.turn = magic_enum::enum_cast<Types::BoneCameraTurn>(node.value("turn", std::string()))
                             .value_or(Types::BoneCameraTurn::Bone);
         settings.showBone = node.value("showBone", true);
+        if (const auto found = node.find("fovSource"); found != node.end() && found->is_string())
+            settings.matchDollyFov = found->get_ref<const std::string&>() == BoneLensLink::DOLLY;
         return settings;
     }
 
@@ -166,7 +205,7 @@ namespace IWXMVM::Components
     }
 
     // the keys as a file has them
-    static nlohmann::json ToJson()
+    static nlohmann::json ToJson(bool recordEffects = true)
     {
         using json = nlohmann::json;
 
@@ -249,7 +288,12 @@ namespace IWXMVM::Components
         // the timeline's markers (older builds read the file without them)
         json markers = json::array();
         for (const auto& marker : Markers::GetAll())
-            markers.push_back({{NODE_TICK, marker.tick}, {NODE_NAME, marker.name}});
+        {
+            auto saved = json{{NODE_TICK, marker.tick}, {NODE_NAME, marker.name}};
+            if (marker.category != Markers::Category::General)
+                saved[NODE_MARKER_CATEGORY] = Markers::CategoryName(marker.category);
+            markers.push_back(std::move(saved));
+        }
         rootNode[NODE_MARKERS] = markers;
 
         rootNode[NODE_BONE_CAMERA] = WriteBoneCamera(GetBoneCamera().GetSettings());
@@ -264,8 +308,11 @@ namespace IWXMVM::Components
         {
             const auto effects = ProjectEffects::Write();
             rootNode[NODE_EFFECTS] = effects;
-            std::lock_guard lock(effectsMutex);
-            lastEffects = effects.dump();
+            if (recordEffects)
+            {
+                std::lock_guard lock(effectsMutex);
+                lastEffects = effects.dump();
+            }
         }
 
         json spans = json::array();
@@ -276,7 +323,7 @@ namespace IWXMVM::Components
         return rootNode;
     }
 
-    static void WriteTo(const std::filesystem::path& path, const nlohmann::json& rootNode)
+    static bool WriteTo(const std::filesystem::path& path, const nlohmann::json& rootNode) try
     {
         if (!std::filesystem::exists(path.parent_path()))
         {
@@ -289,16 +336,23 @@ namespace IWXMVM::Components
         {
             std::ofstream keyframeFile(temporary);
             keyframeFile << rootNode.dump(4);
+            keyframeFile.close();
             if (!keyframeFile)
             {
                 LOG_ERROR("Failed to write keyframes to {}", temporary.string());
-                return;
+                return false;
             }
         }
         std::error_code error;
         std::filesystem::rename(temporary, path, error);
         if (error)
             LOG_ERROR("Failed to write keyframes to {}: {}", path.string(), error.message());
+        return !error;
+    }
+    catch (const std::exception& e)
+    {
+        LOG_ERROR("Failed to write keyframes: {}", e.what());
+        return false;
     }
 
     void KeyframeSerializer::Write(std::filesystem::path path)
@@ -346,22 +400,35 @@ namespace IWXMVM::Components
 
     // A property's keys read from a file's list of them, added to keyframes
     static void ReadKeys(const Types::KeyframeableProperty& property, const nlohmann::json& list,
-                         std::vector<Types::Keyframe>& keyframes)
+                         std::vector<Types::Keyframe>& keyframes, std::string_view location)
     {
+        if (!list.is_array())
+        {
+            AddReadWarning(std::format("{}: keyframes is not a list.", location));
+            return;
+        }
+        std::size_t index = 0;
         for (auto keyframe = list.begin(); keyframe != list.end(); ++keyframe)
         {
-            auto tick = keyframe->at(NODE_TICK).get<uint32_t>();
+            ++index;
+            const auto savedTick = KeyReadValidation::Tick(*keyframe);
+            try
+            {
+            if (!savedTick)
+                throw std::runtime_error("Expected a non-negative integer tick");
+            const auto tick = *savedTick;
             auto valueNode = keyframe->at(NODE_VALUE);
             auto valueTypeName = valueNode[NODE_TYPE].get<std::string>();
             auto valueType = magic_enum::enum_cast<Types::KeyframeValueType>(valueTypeName);
             if (!valueType.has_value())
             {
-                LOG_ERROR("Unknown value type \"{0}\"", valueTypeName);
-                throw std::runtime_error("Unknown value type encountered");
+                throw std::runtime_error("Unknown value type " + valueTypeName);
             }
             // (a ReShade value whose effect has another type of value now)
             if (valueType.value() != property.valueType)
-                continue;
+                throw std::runtime_error("Saved value type differs from the loaded property; check the preset/effect");
+            if (!KeyReadValidation::Numbers(valueNode.at(NODE_VALUES), property.GetValueCount()))
+                throw std::runtime_error("Value array is incomplete or contains a non-finite value");
             Types::KeyframeValue value = ReadValueOfType(valueType.value(), valueNode[NODE_VALUES]);
 
             Types::Keyframe read(property, tick, Types::KeyframeValue(value));
@@ -386,6 +453,12 @@ namespace IWXMVM::Components
             readHandle(NODE_HANDLE_IN, read.handleIn);
             readHandle(NODE_HANDLE_OUT, read.handleOut);
             keyframes.push_back(KeyframeLogic::Normalize(read, property.type));
+            }
+            catch (const std::exception& e)
+            {
+                AddReadWarning(std::format("{} key {} ({}): {}", location, index,
+                    savedTick ? std::format("tick {}", *savedTick) : std::string("unknown tick"), e.what()));
+            }
         }
     }
 
@@ -443,11 +516,19 @@ namespace IWXMVM::Components
             Components::Playback::HandleImportedFrozenTickLogic(
                 !optFrozenTick.is_null() ? std::optional{optFrozenTick.get<std::uint32_t>()} : std::nullopt);
 
-            auto properties = rootNode[NODE_PROPERTIES];
-            for (json::iterator propertyObject = properties.begin(); propertyObject != properties.end();
+            const auto properties = rootNode.value(NODE_PROPERTIES, json::array());
+            if (!properties.is_array())
+                AddReadWarning("The properties section is not a list.");
+            std::size_t propertyIndex = 0;
+            for (auto propertyObject = properties.begin(); propertyObject != properties.end();
                  ++propertyObject)
             {
-                auto propertyName = (*propertyObject)[NODE_PROPERTY].get<std::string>();
+                ++propertyIndex;
+                if (!properties.is_array()) break;
+                std::string propertyName = std::format("Property #{}", propertyIndex);
+                try
+                {
+                propertyName = propertyObject->at(NODE_PROPERTY).get<std::string>();
 
                 auto propertyType = propertyName == NODE_RUNTIME_PROPERTY
                                         ? ReadRuntimeProperty(*propertyObject)
@@ -455,11 +536,21 @@ namespace IWXMVM::Components
                 if (!propertyType.has_value())
                 {
                     // (one a later build animates: the others are read)
-                    LOG_WARN("Skipping the keys of an unknown property \"{0}\"", propertyName);
+                    const auto& keys = propertyObject->value(NODE_KEYFRAMES, json::array());
+                    const auto id = propertyObject->value("id", std::string());
+                    AddReadWarning(std::format("{}{}: skipped {} keys; property is not recognized in this build.",
+                        propertyName, id.empty() ? std::string{} : " (" + id + ")", keys.is_array() ? keys.size() : 0));
                     continue;
                 }
                 // (the manager's own: each key read keeps a reference to it, KeyframeLogic::IsPath reads it)
+                if (!KeyframeManager::Get().HasProperty(*propertyType))
+                {
+                    AddReadWarning(std::format("{}: skipped because the property is not available for this game.", propertyName));
+                    continue;
+                }
                 const auto& property = Components::KeyframeManager::Get().GetProperty(propertyType.value());
+                if (const auto* runtime = RuntimeProperties::Find(*propertyType); runtime && !runtime->id.empty())
+                    propertyName = runtime->id;
                 if (property.type == Types::KeyframeablePropertyType::CampathCamera)
                     Components::KeyframeManager::Get().LoadCameraConstantSpeed(
                         0, propertyObject->value(NODE_CONSTANT_SPEED, false));
@@ -468,7 +559,7 @@ namespace IWXMVM::Components
                 auto& keyframes = property.type == Types::KeyframeablePropertyType::CampathCamera
                                       ? Components::KeyframeManager::Get().GetCameraNodes(0)
                                       : Components::KeyframeManager::Get().GetKeyframes(property);
-                ReadKeys(property, propertyObject->at(NODE_KEYFRAMES), keyframes);
+                ReadKeys(property, propertyObject->at(NODE_KEYFRAMES), keyframes, propertyName);
                 if (property.type == Types::KeyframeablePropertyType::DollyAimTarget)
                     KeyframeManager::Get().LoadDollyAimMuted(propertyObject->value(NODE_AIM_MUTED, false));
                 if (property.valueType == Types::KeyframeValueType::CameraData &&
@@ -476,6 +567,11 @@ namespace IWXMVM::Components
                 {
                     std::ranges::stable_sort(keyframes, {}, &Types::Keyframe::tick);
                     KeyframeLogic::KeepShortTurns(keyframes);
+                }
+                }
+                catch (const std::exception& e)
+                {
+                    AddReadWarning(std::format("{}: {}", propertyName, e.what()));
                 }
             }
 
@@ -498,7 +594,7 @@ namespace IWXMVM::Components
                     if (camera.contains(NODE_KEYFRAMES) && camera[NODE_KEYFRAMES].is_array())
                     {
                         auto& nodes = manager.GetCameraNodes(index);
-                        ReadKeys(campath, camera[NODE_KEYFRAMES], nodes);
+                        ReadKeys(campath, camera[NODE_KEYFRAMES], nodes, std::format("Camera {}", index + 1));
                         std::ranges::stable_sort(nodes, {}, &Types::Keyframe::tick);
                     }
                 }
@@ -521,8 +617,17 @@ namespace IWXMVM::Components
             {
                 std::vector<Markers::Marker> markers;
                 for (const auto& marker : rootNode[NODE_MARKERS])
-                    markers.push_back({.tick = marker.at(NODE_TICK).get<std::uint32_t>(),
-                                       .name = marker.value(NODE_NAME, std::string())});
+                {
+                    if (const auto tick = KeyReadValidation::Tick(marker))
+                        markers.push_back({.tick = *tick,
+                            .name = marker.contains(NODE_NAME) && marker[NODE_NAME].is_string() ?
+                                        marker[NODE_NAME].get<std::string>() : std::string(),
+                            .category = marker.contains(NODE_MARKER_CATEGORY) && marker[NODE_MARKER_CATEGORY].is_string() ?
+                                Markers::CategoryFromName(marker[NODE_MARKER_CATEGORY].get<std::string>()) :
+                                Markers::Category::General});
+                    else
+                        AddReadWarning("Skipped a marker with a missing or invalid tick.");
+                }
                 Markers::Append(std::move(markers));
             }
 
@@ -555,6 +660,7 @@ namespace IWXMVM::Components
         catch (const std::exception& e)
         {
             LOG_ERROR("Failed to parse keyframe file ({})", e.what());
+            AddReadWarning(std::format("Loading stopped: {}", e.what()));
         }
     }
 
@@ -570,23 +676,31 @@ namespace IWXMVM::Components
             if (rootNode.is_object())
                 return rootNode;
             LOG_ERROR("Failed to parse keyframe file ({} isn't one)", path.string());
+            AddReadWarning("The keyframe document must be an object.");
         }
         catch (const std::exception& e)
         {
             LOG_ERROR("Failed to parse keyframe file ({})", e.what());
+            AddReadWarning(std::format("Could not read keyframe JSON: {}", e.what()));
         }
         return std::nullopt;
     }
 
     void KeyframeSerializer::Read(std::filesystem::path path, bool requireDemoMatch)
     {
+        StartReadReport(PathUtils::ToUtf8(path.filename()));
         if (!std::filesystem::exists(path))
         {
             LOG_ERROR("Failed to read keyframe file at {}", path.string());
+            AddReadWarning("The selected file was not found.");
             return;
         }
         if (auto rootNode = ParseFile(path))
+        {
             ReadRoot(std::move(*rootNode), requireDemoMatch);
+            if (!requireDemoMatch && Mod::GetGameInterface()->GetGame() == Types::Game::T6)
+                WriteRecentSoon();
+        }
     }
 
     std::filesystem::path GetRecentKeyframesPath()
@@ -611,10 +725,54 @@ namespace IWXMVM::Components
         // PC's put in it only then (so that what it carries is never replaced before it's read). With this PC's own,
         // the hash of the last keys of another PC's it read for the demo (see DemoSceneLogic::ReadsCarried)
         std::filesystem::path filmLookedAt;
+        std::filesystem::path recentOwnerFile;
+        std::string recentOwnerName;
+        std::string recentOwnerIdentity;
+        bool recentOwnerWritable = true;
         std::string carriedRead;
         // the demo's keys were read before its file was known (in BO2, found after the film started): it's looked at
         // once it is (LookAtFilm), while the demo plays
         bool readWithoutFilm = false;
+
+        bool UsesFilmIdentity()
+        {
+            return Mod::GetGameInterface()->GetGame() == Types::Game::T6;
+        }
+
+        std::string FilmIdentity(const std::filesystem::path& film)
+        {
+            return PathUtils::ToUtf8(ReplayTimelineOwnership::CanonicalFilm(film));
+        }
+
+        bool ClaimRecentFilm(const std::filesystem::path& film)
+        {
+            recentOwnerIdentity = FilmIdentity(film);
+            if (recentOwnerIdentity.empty())
+                return false;
+            recentOwnerFile =
+                GetRecentKeyframesPath() / std::format("t6-{}.json", DemoSceneLogic::Hash(recentOwnerIdentity));
+            return true;
+        }
+
+        bool ExistsOrInaccessible(const std::filesystem::path& path)
+        {
+            std::error_code error;
+            return std::filesystem::exists(path, error) || bool(error);
+        }
+
+        bool SaveTimelineRecovery()
+        {
+            const auto label = recentOwnerFile.empty() ? "t6-unresolved" : recentOwnerFile.stem().string();
+            const auto path = GetRecentKeyframesPath() /
+                              std::format("{}-recovery-{}.json", label,
+                                          std::chrono::system_clock::now().time_since_epoch().count());
+            auto document = ToJson(false);
+            document[NODE_DEMO_NAME] = recentOwnerName;
+            if (!WriteTo(path, document))
+                return false;
+            UI::Toasts::Show(std::format("Timeline recovery saved for import: {}", PathUtils::ToUtf8(path.filename())));
+            return true;
+        }
 
         // whether keys as a file has them are any: a key, a marker or a span of bullet time (without, they don't go in
         // a demo's file, and don't keep out those it carries)
@@ -651,6 +809,8 @@ namespace IWXMVM::Components
 
         void PutInFilm(const std::filesystem::path& film, nlohmann::json rootNode)
         {
+            // The local path identifies autosave ownership on this PC only.
+            rootNode.erase(std::string(NODE_REPLAY_IDENTITY));
             rootNode[NODE_BY] = DemoFile::GetSelf();
             DemoFile::Write(film, DemoSceneLogic::KEYFRAMES,
                             HasKeys(rootNode)
@@ -667,6 +827,40 @@ namespace IWXMVM::Components
         {
             filmLookedAt = film;
             auto local = ParseFile(path);
+            bool legacyOwned = false;
+            if (UsesFilmIdentity())
+            {
+                if (ExistsOrInaccessible(path))
+                {
+                    recentOwnerWritable = local && ReplayTimelineOwnership::Matches(*local, recentOwnerIdentity);
+                    if (!recentOwnerWritable)
+                    {
+                        local.reset();
+                        AddReadWarning("The replay autosave could not be verified and was left untouched.");
+                        UI::Toasts::Show("Timeline autosave could not be verified. Export keys to save changes.");
+                    }
+                }
+                else
+                {
+                    const auto legacyPath = GetRecentKeyframesFile();
+                    if (ExistsOrInaccessible(legacyPath))
+                    {
+                        const auto legacy = ParseFile(legacyPath);
+                        if (legacy && ReplayTimelineOwnership::Matches(*legacy, recentOwnerIdentity))
+                        {
+                            local = legacy;
+                            legacyOwned = true;
+                        }
+                        else
+                        {
+                            AddReadWarning(std::format("Earlier name-only autosave ownership is unknown. Use File > "
+                                                       "Import keys to recover it: {}", PathUtils::ToUtf8(legacyPath)));
+                            UI::Toasts::Show(std::format("Older timeline found. Use Import keys if it belongs to this replay: {}",
+                                                        PathUtils::ToUtf8(legacyPath.filename())));
+                        }
+                    }
+                }
+            }
             std::optional<nlohmann::json> carried;
             DemoSceneLogic::Carried whose;
             if (const auto json = DemoFile::Read(film, DemoSceneLogic::KEYFRAMES))
@@ -686,10 +880,13 @@ namespace IWXMVM::Components
                     carried.reset();
                 }
             }
+            const auto savedCarried = local ? local->find(NODE_CARRIED_READ) : nlohmann::json::iterator{};
             const DemoSceneLogic::Own own{
                 .exists = local.has_value(),
                 .content = local && HasKeys(*local),
-                .carriedRead = local ? local->value(NODE_CARRIED_READ, std::string()) : std::string()};
+                .carriedRead = local && savedCarried != local->end() && savedCarried->is_string()
+                                   ? savedCarried->get<std::string>()
+                                   : std::string()};
 
             if (carried && DemoSceneLogic::ReadsCarried(own, whose, DemoFile::GetSelf()))
             {
@@ -709,6 +906,8 @@ namespace IWXMVM::Components
                              film.filename().string());
                 ReadRoot(std::move(*carried), false);
                 carriedRead = whose.hash;
+                if (legacyOwned)
+                    KeyframeSerializer::WriteRecentSoon();
 
                 // (said, with what plays its campath)
                 auto& manager = KeyframeManager::Get();
@@ -729,22 +928,48 @@ namespace IWXMVM::Components
                 // (this PC's as its file has them; and with none, any it put in the demo's file before taken out)
                 if (DemoFile::IsKeeping() && (own.content || (whose.content && whose.by == DemoFile::GetSelf())))
                     PutInFilm(film, *local);
-                ReadRoot(std::move(*local), true);
+                ReadRoot(std::move(*local), !UsesFilmIdentity());
+                if (legacyOwned)
+                    KeyframeSerializer::WriteRecentSoon();
             }
         }
     }  // namespace
 
-    void KeyframeSerializer::WriteRecent()
+    bool KeyframeSerializer::WriteRecent() try
     {
+        if (recentOwnerFile.empty() || !recentOwnerWritable)
+            return false;
+        const auto key = SessionDiagnostics::CurrentKey(*Mod::GetGameInterface());
         auto rootNode = ToJson();
+        rootNode[NODE_DEMO_NAME] = recentOwnerName;
+        if (!recentOwnerIdentity.empty())
+        {
+            if (ExistsOrInaccessible(recentOwnerFile))
+            {
+                const auto existing = ParseFile(recentOwnerFile);
+                if (!existing || !ReplayTimelineOwnership::Matches(*existing, recentOwnerIdentity))
+                    return false;
+            }
+            rootNode[NODE_REPLAY_IDENTITY] = recentOwnerIdentity;
+        }
         // whose they are, and the last keys of another PC's read for the demo
         rootNode[NODE_BY] = DemoFile::GetSelf();
         if (!carriedRead.empty())
             rootNode[NODE_CARRIED_READ] = carriedRead;
-        WriteTo(GetRecentKeyframesFile(), rootNode);
+        if (!WriteTo(recentOwnerFile, rootNode))
+            return false;
+        if (recentOwnerIdentity.empty() ? recentOwnerFile == GetRecentKeyframesFile()
+                                        : recentOwnerIdentity == FilmIdentity(DemoFile::GetFilm()))
+            SessionDiagnostics::ledger.Record(key, SessionDiagnostics::Part::Timeline, std::chrono::system_clock::now());
         // and inside the demo's file, once what it carries was looked at (without keys, none there)
         if (const auto film = DemoFile::GetFilm(); !film.empty() && film == filmLookedAt && DemoFile::IsKeeping())
             PutInFilm(film, std::move(rootNode));
+        return true;
+    }
+    catch (const std::exception& e)
+    {
+        LOG_ERROR("Failed to save the current replay timeline: {}", e.what());
+        return false;
     }
 
     // when the keyframes last changed without being saved since
@@ -757,7 +982,7 @@ namespace IWXMVM::Components
         recentChangedAt = std::chrono::steady_clock::now();
     }
 
-    void KeyframeSerializer::WriteRecentIfChanged(bool now)
+    SessionDiagnostics::Attempt KeyframeSerializer::WriteRecentIfChanged(bool now)
     {
         // the effects changed since they were last written or read (looked at each second): saved as keys are
         if (Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo)
@@ -783,31 +1008,59 @@ namespace IWXMVM::Components
             std::lock_guard lock(recentMutex);
             if (!recentChangedAt ||
                 (!now && std::chrono::steady_clock::now() - *recentChangedAt < std::chrono::milliseconds(500)))
-                return;
+                return SessionDiagnostics::Attempt::Unchanged;
+            if ((recentOwnerFile.empty() || !recentOwnerWritable) && (!now || !UsesFilmIdentity()))
+                return SessionDiagnostics::Attempt::Waiting;
             recentChangedAt.reset();
         }
         // (the demo's name says where they go)
-        if (Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo)
-            WriteRecent();
+        if (Mod::GetGameInterface()->GetGameState() != Types::GameState::InDemo)
+            return SessionDiagnostics::Attempt::Waiting;
+        if (recentOwnerFile.empty() || !recentOwnerWritable ? SaveTimelineRecovery() : WriteRecent())
+            return SessionDiagnostics::Attempt::Saved;
+        {
+            std::lock_guard lock(recentMutex);
+            if (!recentChangedAt)
+                recentChangedAt = std::chrono::steady_clock::now();
+        }
+        return SessionDiagnostics::Attempt::Failed;
     }
 
     void KeyframeSerializer::ReadRecent()
     {
+        ProjectEffects::ResetForReplay();
+        Tracking::SetFocusTrack({});
+        Tracking::SetFocusTrack2({});
+        recentOwnerName = Mod::GetGameInterface()->GetDemoInfo().name;
+        recentOwnerFile.clear();
+        recentOwnerIdentity.clear();
+        recentOwnerWritable = true;
+        const bool usesFilmIdentity = UsesFilmIdentity();
+        if (usesFilmIdentity)
+        {
+            std::lock_guard lock(recentMutex);
+            recentChangedAt.reset();
+        }
+        if (!usesFilmIdentity)
+            recentOwnerFile = GetRecentKeyframesFile();
         {
             std::lock_guard lock(effectsMutex);
-            lastEffects.clear();
+            lastEffects = usesFilmIdentity ? ProjectEffects::Write().dump() : std::string();
         }
         filmLookedAt.clear();
         carriedRead.clear();
-        const auto path = GetRecentKeyframesFile();
+        const auto& path = recentOwnerFile;
+        StartReadReport("Saved keys for this replay");
         // (with those the demo's file carries, once it's known: see LookAtFilm)
-        if (const auto film = DemoFile::GetFilm(); !film.empty())
+        if (const auto film = DemoFile::GetFilm(); !film.empty() && (!usesFilmIdentity || ClaimRecentFilm(film)))
         {
             readWithoutFilm = false;
             ReadWithFilm(path, film);
             return;
         }
         readWithoutFilm = true;
+        if (usesFilmIdentity)
+            return;
         if (auto rootNode = ParseFile(path))
         {
             LOG_INFO("Reading last sessions keyframes for this demo...");
@@ -826,7 +1079,61 @@ namespace IWXMVM::Components
         const auto film = DemoFile::GetFilm();
         if (film.empty())
             return false;
+        const bool usesFilmIdentity = UsesFilmIdentity();
+        if (usesFilmIdentity && !ClaimRecentFilm(film))
+            return false;
         readWithoutFilm = false;
+        // This is the same replay, now with its final file-backed name.
+        recentOwnerName = Mod::GetGameInterface()->GetDemoInfo().name;
+        if (!usesFilmIdentity)
+            recentOwnerFile = GetRecentKeyframesFile();
+        if (usesFilmIdentity)
+        {
+            bool changed = false;
+            {
+                std::lock_guard lock(recentMutex);
+                changed = recentChangedAt.has_value();
+            }
+            {
+                std::lock_guard lock(effectsMutex);
+                changed = changed || ProjectEffects::Write().dump() != lastEffects;
+            }
+            if (HasKeys() || changed)
+            {
+                // The resolved replay can already have local or embedded edits. Preserve the early work
+                // independently before loading them.
+                if (!ExistsOrInaccessible(recentOwnerFile) &&
+                    !ExistsOrInaccessible(GetRecentKeyframesFile()) &&
+                    !DemoFile::Read(film, DemoSceneLogic::KEYFRAMES))
+                {
+                    filmLookedAt = film;
+                    WriteRecentSoon();
+                    return false;
+                }
+                if (!SaveTimelineRecovery())
+                {
+                    recentOwnerFile.clear();
+                    readWithoutFilm = true;
+                    return false;
+                }
+                {
+                    std::lock_guard lock(recentMutex);
+                    recentChangedAt.reset();
+                }
+                KeyframeManager::Get().ClearKeyframes();
+                Markers::Clear();
+                Components::Playback::SetFrozenSpans({});
+                ProjectEffects::ResetForReplay();
+                Tracking::SetFocusTrack({});
+                Tracking::SetFocusTrack2({});
+                {
+                    std::lock_guard lock(effectsMutex);
+                    lastEffects = ProjectEffects::Write().dump();
+                }
+            }
+            ReadWithFilm(recentOwnerFile, film);
+            return true;
+        }
         // keys made meanwhile go in it
         if (HasKeys())
         {
@@ -835,7 +1142,7 @@ namespace IWXMVM::Components
             return false;
         }
         // (else its own file too, as the demo's name is its file's now)
-        ReadWithFilm(GetRecentKeyframesFile(), film);
+        ReadWithFilm(recentOwnerFile, film);
         return true;
     }
 }

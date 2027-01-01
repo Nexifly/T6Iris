@@ -67,6 +67,7 @@ namespace IWXMVM::UI
         };
         std::vector<Preset> recentPresets;
         std::optional<nlohmann::json> pendingDepthOfField;
+        std::uint64_t pendingDepthOfFieldReplayEpoch = 0;
 
         void Initialize() final;
         // A section's band: folds, as config.json's lookSectionsOpen has it; says whether

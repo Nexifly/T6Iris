@@ -45,11 +45,13 @@ namespace IWXMVM::UI
         }
         // the mods of the game's mods folders, as the last scan found them
         std::vector<Components::DemoModLogic::GameMod> GetMods();
-        // the demo loading (its file name), and the last that didn't load with why
-        std::optional<std::string> GetLoadingDemo() const
+        // The current loading card. No accepted map caption while queued for Theater or after the load is cleared.
+        struct LoadingNotice
         {
-            return loading && loading->lobbyHint.empty() ? std::optional(loading->load.name) : std::nullopt;
-        }
+            std::string name;
+            std::string_view map;
+        };
+        std::optional<LoadingNotice> GetLoadingDemo() const;
         std::optional<std::pair<std::string, std::string>> GetFailedDemo() const
         {
             return failed ? std::optional(std::pair(failed->first.filename().string(), failed->second)) : std::nullopt;

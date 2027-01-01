@@ -445,6 +445,11 @@ namespace IWXMVM::ActorLogic
         bool loop = true;
         float weight = 0.0f;  // the face's add up to 1, or less while a face clip blends in or out over no face
     };
+    // Rates in x playback speed. The middle point is at the halfway mark of the current clip.
+    bool SetFaceSpeedRamp(Types::ActorClip& clip, double startRate, double middleRate, double endRate);
+    // Timeline length needed to reach the source end from the current offset, using the Face row's clock.
+    // No result when the clip can't reach it (for example a frozen speed ramp).
+    std::optional<std::uint32_t> GetFaceOnceLength(const Types::ActorClip& clip, float sourceDuration);
     std::vector<FaceSample> GetFace(const Types::Actor& actor, std::uint32_t tick, const AnimationLookup& animations);
     // The animations an actor's face may play, which the game's tree of its animations has as entries of their own,
     // so it isn't made again as they change: with Face Auto those of the game's faces it has, then its face clips',
@@ -515,7 +520,8 @@ namespace IWXMVM::ActorLogic
     };
     // what an animation does with an MP body's torso_stabilizer
     using SpineLookup = std::function<PoseLogic::SpineKind(const std::string& animation)>;
-    TreeWeights WeighLayers(const Layers& layers, const SpineLookup& spines);
+    // A backend that supplies a stock body idle can play a Face clip without an authored body row.
+    TreeWeights WeighLayers(const Layers& layers, const SpineLookup& spines, bool hasFallbackIdle = false);
 
     // Dual wield guns. The left gun hangs from tag_weapon_left, which only the players' dual
     // wield animations (pb_ and pt_ ones named with _dw_) hold in the left hand, all within about 1.5 units of one
@@ -1217,6 +1223,8 @@ namespace IWXMVM::ActorLogic
     void ApplyLook(Types::Actor& actor, const nlohmann::json& look);
     nlohmann::json ClipsToJson(const Types::Actor& actor);
     void ApplyClips(Types::Actor& actor, const nlohmann::json& clips, std::uint32_t tick);
+    // Only animation, source offset, looping and the dormant take archive change.
+    bool SwitchClipTake(Types::ActorClip& clip, std::string_view animation, bool defaultLoop);
 
     // Copies of an actor in a formation of count actors, the actor itself first: rows of columns to its right, each
     // row behind the one before, facing as it does (it faces yaw now); each copy's clips, events and keys are the
@@ -1238,9 +1246,12 @@ namespace IWXMVM::ActorLogic
         std::string pack;
         // what is chosen for the demo's players (PlayerLookLogic::ChoicesToJson), which this logic only keeps
         nlohmann::json players;
+        nlohmann::json worldMaterials;
     };
-    nlohmann::json SceneToJson(const Scene& scene, const std::string& demoName);
+    // Optional clip-take scope is for the current PC's full local replay scene only, not scene exports, film carry
+    // data, presets or capture recipes. A missing/mismatched token never changes active authored clip properties.
+    nlohmann::json SceneToJson(const Scene& scene, const std::string& demoName, std::string_view clipTakeScope = {});
     // Throws on a file that isn't a scene. Scenes from before clips had one animation that looped from a tick on, to
     // the demo's end.
-    Scene SceneFromJson(const nlohmann::json& root, std::uint32_t demoEndTick);
+    Scene SceneFromJson(const nlohmann::json& root, std::uint32_t demoEndTick, std::string_view clipTakeScope = {});
 }  // namespace IWXMVM::ActorLogic

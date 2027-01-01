@@ -123,16 +123,20 @@ namespace IWXMVM::Components::Lights
         for (const auto& [channel, channelKeys] : keys)
         {
             const auto& property = GetProperty(light, channel);
+            std::vector<Types::Keyframe> copies;
+            copies.reserve(channelKeys.size());
             for (const auto& key : channelKeys)
             {
-                auto copy = Types::Keyframe(property, static_cast<std::uint32_t>(std::max<std::int64_t>(key.tick + ticks, 0)),
-                                            key.value);
-                copy.interpolation = key.interpolation;
-                copy.easeIn = key.easeIn;
-                copy.easeOut = key.easeOut;
-                keyframeManager.AddKeyframe(property, copy);
+                const auto tick = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
+                    key.tick + ticks, 0, std::numeric_limits<std::uint32_t>::max()));
+                copies.push_back(Types::AuthoredKeyframe(key).At(property, tick));
             }
-            keyframeManager.SortAndSaveKeyframes(keyframeManager.GetKeyframes(property));
+            if (!copies.empty())
+            {
+                // AddKeyframe is for a freshly created key and replaces its interpolation.
+                keyframeManager.AddKeyframes(property, copies);
+                keyframeManager.SortAndSaveKeyframes(keyframeManager.GetKeyframes(property));
+            }
         }
     }
 

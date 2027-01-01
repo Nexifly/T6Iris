@@ -1,10 +1,17 @@
 #include "StdInclude.hpp"
 #include "Timeline.hpp"
+#include "Nexifly/UI/Components/TimelineSlip.hpp"
+#include "Nexifly/UI/Components/FaceSpeedPlot.hpp"
+#include "Nexifly/UI/ClipEdits.hpp"
+#include "Nexifly/UI/RippleAcrossTracks.hpp"
+#include "Nexifly/Components/ActorClipTimingBatch.hpp"
 
 #include "UI/Theme.hpp"
 
 #include <IconsFontAwesome6.h>
+#include <map>
 #include <set>
+#include <tuple>
 #include <imgui_internal.h>
 
 #include "Mod.hpp"
@@ -15,6 +22,7 @@
 #include "Components/BoneCameraLogic.hpp"
 #include "Components/CameraManager.hpp"
 #include "Components/CaptureManager.hpp"
+#include "Nexifly/Components/ImportedPropSolo.hpp"
 #include "Components/KeyframeManager.hpp"
 #include "Components/KeyframeSerializer.hpp"
 #include "Components/KillFinder.hpp"
@@ -34,11 +42,16 @@
 #include "Components/VisualsLogic.hpp"
 #include "Graphics/Graphics.hpp"
 #include "UI/ActorActions.hpp"
+#include "Nexifly/UI/ActorAnimationSlots.hpp"
 #include "UI/GaitColors.hpp"
 #include "UI/Commands.hpp"
 #include "UI/ImGuiEx/ImGuiExtensions.hpp"
 #include "UI/ImGuiEx/KeyframeableControls.hpp"
 #include "UI/MarkerSearch.hpp"
+#include "Nexifly/UI/TimelineClipGestures.hpp"
+#include "Nexifly/UI/TimelineEditorial.hpp"
+#include "Nexifly/UI/TimelineFolderStyle.hpp"
+#include "Nexifly/Types/TrackFolderMembership.hpp"
 #include "UI/TimelineGroups.hpp"
 #include "UI/TimelineSelection.hpp"
 #include "UI/Toasts.hpp"
@@ -48,6 +61,7 @@
 #include "UI/LookWidgets.hpp"
 #include "UI/Components/ActorsMenu.hpp"
 #include "UI/Components/TimelineGraph.hpp"
+#include "Utilities/AtomicJsonFile.hpp"
 #include "Utilities/PathUtils.hpp"
 
 namespace IWXMVM::UI
@@ -81,6 +95,18 @@ namespace IWXMVM::UI
         // bullet time's spans, as the view's FROZEN strip
         constexpr ImU32 SPAN_COLOR = IM_COL32(60, 170, 200, 255);
         constexpr ImU32 MARKER_COLOR = IM_COL32(110, 205, 140, 255);
+        ImU32 MarkerAccent(Components::Markers::Category category)
+        {
+            using Components::Markers::Category;
+            switch (category)
+            {
+                case Category::Shot: return IM_COL32(90, 170, 249, 255);
+                case Category::Action: return IM_COL32(247, 132, 91, 255);
+                case Category::Audio: return IM_COL32(203, 136, 247, 255);
+                case Category::Review: return IM_COL32(246, 204, 90, 255);
+                default: return MARKER_COLOR;
+            }
+        }
         constexpr ImU32 EVENT_COLOR = IM_COL32(255, 170, 60, 255);
         constexpr ImU32 BOMB_COLOR = IM_COL32(255, 140, 25, 255);
         constexpr ImU32 KEY_COLOR = IM_COL32(185, 185, 185, 255);
@@ -156,6 +182,53 @@ namespace IWXMVM::UI
 
         std::optional<Types::Dvar> timescale;
 
+        TimelineClipGestures::Modifier ClipModifier(ImGuiKeyChord mods)
+        {
+            using Modifier = TimelineClipGestures::Modifier;
+            switch (mods)
+            {
+                case ImGuiMod_None: return Modifier::None;
+                case ImGuiMod_Alt: return Modifier::Alt;
+                case ImGuiMod_Ctrl: return Modifier::Ctrl;
+                case ImGuiMod_Shift: return Modifier::Shift;
+                case ImGuiMod_Ctrl | ImGuiMod_Shift: return Modifier::CtrlShift;
+                default: return Modifier::Other;
+            }
+        }
+
+        void DrawClipEditGuide()
+        {
+            if (!ImGui::BeginMenu("Clip edit gestures"))
+                return;
+
+            auto& preferences = PreferencesConfiguration::Get();
+            const auto& capture = Components::CaptureManager::Get();
+            const bool canChange = !capture.IsCapturing() && !capture.IsRestarting() &&
+                                   !Components::Rewinding::IsRewinding();
+            if (ImGui::MenuItem("Vegas timeline controls", nullptr, preferences.vegasTimeline, canChange))
+            {
+                preferences.vegasTimeline = !preferences.vegasTimeline;
+                Configuration::Get().Write(true);
+            }
+            ImGui::SetItemTooltip("Enables modifier drags on animation clips and also changes timeline row layout and "
+                                  "wheel behavior.");
+
+            ImGui::Separator();
+            ImGui::TextUnformatted("Move: drag the clip body");
+            ImGui::TextUnformatted("Trim: drag an available edge");
+            ImGui::TextUnformatted("Add/remove selection: Ctrl + click away from clip edges");
+            ImGui::Separator();
+            ImGui::TextDisabled("%s", preferences.vegasTimeline ? "Vegas gestures for Actor and Face clips"
+                                                                : "Turn on Vegas timeline controls for these gestures:");
+            for (const auto& binding : TimelineClipGestures::BINDINGS)
+                ImGui::Text("%s: %s", binding.name, binding.gesture);
+            ImGui::Spacing();
+            ImGui::TextUnformatted("Hold the modifier before grabbing the clip.");
+            ImGui::TextUnformatted("For multi-row ripple, select clips on those Actor/Face rows first.");
+            ImGui::TextDisabled("Locked or linked clips may reject the edit.");
+            ImGui::EndMenu();
+        }
+
         // The tracks' rows drawn this frame, in screen coordinates
         enum class RowKind
         {
@@ -176,6 +249,15 @@ namespace IWXMVM::UI
             std::uint32_t owner = 0;  // the property's type, the actor's id
             ImRect rect;
         };
+        struct JumpRow
+        {
+            Kind kind;
+            std::uint32_t owner;
+            int editedCamera = -1;
+            std::optional<std::int32_t> cameraWitness;
+            std::optional<std::uint32_t> runtimeOwner;
+        };
+
         std::vector<Lane> lanes;
         // (the markers row isn't a lane)
         constexpr std::size_t MARKERS_ROW = std::numeric_limits<std::size_t>::max();
@@ -264,6 +346,11 @@ namespace IWXMVM::UI
             Types::ActorClip clip;
             bool face = false;
             bool trimStart = false;
+            float slipSourceDuration = 0.f;
+            ClipEdits::Mode editMode = ClipEdits::Mode::Trim;
+            std::set<std::pair<std::uint32_t, bool>> rippleRows;
+            std::uint32_t rippleGeneration = 0;
+            bool rippleMoved = false;
             // the capture range: -1 its start, 1 its end, 0 both; as it was
             int rangeEnd = 0;
             std::pair<std::uint32_t, std::uint32_t> range;
@@ -314,6 +401,7 @@ namespace IWXMVM::UI
         TimelineMath::PathPiece menuPathPiece;
         constexpr auto PATH_MENU = "##timelinePathMenu";
         Lane menuLane;
+        std::optional<JumpRow> menuJump;
         std::uint32_t menuTick = 0;
         std::size_t menuSpan = 0;
         constexpr auto SPAN_MENU = "##timelineSpanMenu";
@@ -354,21 +442,248 @@ namespace IWXMVM::UI
         // their top, and the group whose + opened its menu
         using TimelineGroups::Group;
         constexpr auto GROUP_COUNT = TimelineGroups::ALL.size();
-        // (all open, however many groups: a list of four left the fifth, Lights, folded once Props came)
-        std::array<bool, GROUP_COUNT> groupOpen = [] {
-            std::array<bool, GROUP_COUNT> open{};
-            open.fill(true);
-            return open;
-        }();
+        TimelineFolderStyle::Collection folderStyles;
+        std::array<bool, GROUP_COUNT> groupOpen;
+        struct FolderStyleDraft
+        {
+            std::array<char, TimelineFolderStyle::MAX_NAME + 1> name{};
+            std::array<float, 3> color{};
+            bool customColor = false;
+        };
+        FolderStyleDraft folderStyleDraft;
+
+        nlohmann::json ReadFolderStyleFile()
+        {
+            const auto path = PathUtils::GetModPath() / "timeline-folders.json";
+            if (!std::filesystem::exists(path)) return TimelineFolderStyle::Empty();
+            if (std::filesystem::file_size(path) > 64u * 1024u)
+                throw std::runtime_error("timeline-folders.json exceeds the 64 KiB settings limit");
+            std::ifstream stream(path, std::ios::binary);
+            if (!stream) throw std::runtime_error("could not read timeline-folders.json");
+            auto document = nlohmann::json::parse(stream);
+            if (!TimelineFolderStyle::Read(document))
+                throw std::runtime_error("unrecognized timeline-folders.json version");
+            return document;
+        }
+
+        void LoadFolderStyles()
+        {
+            try { folderStyles = TimelineFolderStyle::Read(ReadFolderStyleFile()).value_or(TimelineFolderStyle::Collection{}); }
+            catch (const std::exception& e)
+            {
+                folderStyles.clear();
+                LOG_WARN("Timeline folder styles were not loaded: {}", e.what());
+            }
+            for (std::size_t i = 0; i < GROUP_COUNT; ++i)
+            {
+                const auto style = folderStyles.find(TimelineGroups::GetKey(TimelineGroups::ALL[i]));
+                groupOpen[i] = style == folderStyles.end() || !style->second.collapsed;
+            }
+        }
+
+        bool SaveFolderStyle(Group group, const auto& edit)
+        {
+            try
+            {
+                // Refresh unrelated fields just before this one edit; don't overwrite a saved label with a fold.
+                const auto key = TimelineGroups::GetKey(group);
+                auto document = ReadFolderStyleFile();
+                const auto before = TimelineFolderStyle::Read(document);
+                if (!before) return false;
+                const auto found = before->find(key);
+                auto value = found == before->end() ? TimelineFolderStyle::Style{} : found->second;
+                edit(value);
+                document = TimelineFolderStyle::Set(std::move(document), key, value);
+                auto styles = TimelineFolderStyle::Read(document);
+                if (!styles) return false;
+                AtomicJsonFile::Write(PathUtils::GetModPath() / "timeline-folders.json", document);
+                folderStyles = std::move(*styles);
+                return true;
+            }
+            catch (const std::exception& e)
+            {
+                LOG_WARN("Timeline folder style was not saved: {}", e.what());
+                Toasts::Show("Folder settings couldn't be saved.");
+                return false;
+            }
+        }
+
+        const TimelineFolderStyle::Style& GetFolderStyle(Group group)
+        {
+            static const TimelineFolderStyle::Style defaultStyle;
+            const auto found = folderStyles.find(TimelineGroups::GetKey(group));
+            return found == folderStyles.end() ? defaultStyle : found->second;
+        }
+
+        ImU32 DefaultFolderColor(Group group)
+        {
+            return group == Group::Effects       ? IM_COL32(208, 138, 60, 255)
+                   : group == Group::Lights      ? IM_COL32(190, 165, 90, 255)
+                   : group == Group::Props       ? IM_COL32(120, 165, 135, 255)
+                   : group == Group::Killstreaks ? IM_COL32(154, 154, 154, 255)
+                                                 : IM_COL32(180, 180, 180, 255);
+        }
+
+        ImU32 FolderColor(Group group)
+        {
+            const auto& color = GetFolderStyle(group).color;
+            return color ? IM_COL32((*color)[0], (*color)[1], (*color)[2], 255) : DefaultFolderColor(group);
+        }
+
+        void DrawFolderStylePopup(Group group)
+        {
+            constexpr auto POPUP = "##timelineFolderStyle";
+            if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+            {
+                const auto& current = GetFolderStyle(group);
+                const auto rgb = ImGui::ColorConvertU32ToFloat4(FolderColor(group));
+                folderStyleDraft = {};
+                std::ranges::copy(current.name, folderStyleDraft.name.begin());
+                folderStyleDraft.customColor = current.color.has_value();
+                folderStyleDraft.color = {rgb.x, rgb.y, rgb.z};
+                ImGui::OpenPopup(POPUP);
+            }
+            if (!ImGui::BeginPopup(POPUP)) return;
+            ImGui::TextUnformatted("Track folder style");
+            ImGui::TextDisabled("Changes the label and accent, not its tracks.");
+            const auto defaultName = std::string(TimelineGroups::GetName(group));
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12);
+            ImGui::InputTextWithHint("Name", defaultName.c_str(), folderStyleDraft.name.data(), folderStyleDraft.name.size());
+            ImGui::Checkbox("Custom accent", &folderStyleDraft.customColor);
+            ImGui::BeginDisabled(!folderStyleDraft.customColor);
+            ImGui::ColorEdit3("Accent", folderStyleDraft.color.data(),
+                              ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_DisplayRGB);
+            ImGui::EndDisabled();
+            const std::string name(folderStyleDraft.name.data());
+            const bool valid = TimelineFolderStyle::ValidName(name);
+            if (!valid) ImGui::TextDisabled("Remove outer spaces, control characters or double #.");
+            ImGui::BeginDisabled(!valid);
+            if (ImGui::Button("Save"))
+            {
+                TimelineFolderStyle::Style value{name, {}};
+                if (folderStyleDraft.customColor)
+                {
+                    auto& color = value.color.emplace();
+                    std::ranges::transform(folderStyleDraft.color, color.begin(), [](float channel) {
+                        return static_cast<int>(std::lround(std::clamp(channel, 0.0f, 1.0f) * 255.0f));
+                    });
+                }
+                if (SaveFolderStyle(group, [&](auto& style) { style.name = value.name; style.color = value.color; }))
+                    ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (ImGui::Button("Reset to default"))
+                if (SaveFolderStyle(group, [](auto& style) { style.name.clear(); style.color.reset(); }))
+                    ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+
+        // Auto-reveal can open a folder temporarily. Only a direct click saves a fold preference.
+        void ToggleFolder(Group group)
+        {
+            auto& open = groupOpen[static_cast<std::size_t>(group)];
+            open = !open;
+            SaveFolderStyle(group, [collapsed = !open](auto& style) { style.collapsed = collapsed; });
+        }
         std::array<std::optional<TimelineGroups::Span>, GROUP_COUNT> groupSpans;
         Group groupAdding = Group::Actors;
         bool openGroupMenu = false;
         constexpr auto GROUP_MENU = "##timelineGroupAdd";
+        using FolderKey = std::pair<Group, std::string>;
+        namespace Membership = Types::TrackFolderMembership;
+        // Fold state is view-only for the current replay. Membership itself lives in its scene.
+        std::set<FolderKey> foldedTrackFolders;
+        std::optional<std::uint32_t> trackFolderActor;
+        std::array<char, Membership::MaxName + 1> trackFolderName{};
+        bool openTrackFolder = false;
+        constexpr auto TRACK_FOLDER_POPUP = "Assign Timeline Folder##assignTrackFolder";
+
+        void RequestTrackFolder(const Types::Actor& actor)
+        {
+            if (Components::Actors::IsSceneLoadPending() || Components::CaptureManager::Get().IsCapturing() ||
+                Components::CaptureManager::Get().IsRestarting()) return;
+            trackFolderActor = actor.id;
+            trackFolderName = {};
+            if (const auto folder = Membership::Name(actor.timelineFolder))
+                std::ranges::copy(*folder, trackFolderName.begin());
+            openTrackFolder = true;
+        }
+
+        void DrawTrackFolderEntry(const Types::Actor& actor)
+        {
+            const auto& capture = Components::CaptureManager::Get();
+            if (ImGui::MenuItem("Assign folder...", nullptr, false,
+                    !Components::Actors::IsSceneLoadPending() && !capture.IsCapturing() && !capture.IsRestarting()))
+                RequestTrackFolder(actor);
+        }
+
+        void DrawTrackFolderDialog()
+        {
+            if (std::exchange(openTrackFolder, false)) ImGui::OpenPopup(TRACK_FOLDER_POPUP);
+            if (!ImGui::BeginPopup(TRACK_FOLDER_POPUP)) return;
+            const auto actor = trackFolderActor ? Components::Actors::GetActor(*trackFolderActor) : std::nullopt;
+            const auto& capture = Components::CaptureManager::Get();
+            if (!actor || Components::Actors::IsSceneLoadPending() || capture.IsCapturing() || capture.IsRestarting())
+            {
+                ImGui::CloseCurrentPopup();
+                ImGui::EndPopup();
+                return;
+            }
+            const auto group = TimelineGroups::GetGroup(*actor);
+            const auto assign = [&](std::string_view name) {
+                if (Components::Actors::SetTimelineFolder(actor->id, name))
+                {
+                    foldedTrackFolders.erase({group, std::string(name)});
+                    ImGui::CloseCurrentPopup();
+                }
+                else
+                    Toasts::Show("Couldn't change this track's folder.");
+            };
+            ImGui::TextDisabled("%s", actor->name.c_str());
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 15.f);
+            const bool enter = ImGui::InputTextWithHint("##trackFolderName", "Folder name", trackFolderName.data(),
+                                                        trackFolderName.size(), ImGuiInputTextFlags_EnterReturnsTrue);
+            const auto name = Membership::Name(trackFolderName.data());
+            ImGui::SameLine();
+            const bool valid = name && !name->empty() && *name != actor->timelineFolder;
+            ImGui::BeginDisabled(!valid);
+            const bool clicked = ImGui::Button("Move");
+            ImGui::EndDisabled();
+            if (valid && (clicked || enter))
+                assign(*name);
+            if (!name) ImGui::TextDisabled("Use a short folder name without control characters or double #.");
+            ImGui::Separator();
+            if (ImGui::Selectable("No folder", actor->timelineFolder.empty()) && !actor->timelineFolder.empty())
+                assign({});
+
+            std::set<std::string> options;
+            for (const auto& row : Components::Actors::GetActors())
+                if (!row.timelineFolder.empty() && TimelineGroups::GetGroup(row) == group)
+                    options.insert(row.timelineFolder);
+            if (!options.empty())
+            {
+                const float line = ImGui::GetTextLineHeightWithSpacing();
+                const float count = static_cast<float>(std::min<std::size_t>(options.size(), 6));
+                ImGui::BeginChild("##existingTrackFolders", ImVec2(ImGui::GetFontSize() * 18.f, line * (count + .25f)));
+                for (const auto& folder : options)
+                {
+                    ImGui::PushID(folder.c_str());
+                    if (ImGui::Selectable(folder.c_str(), actor->timelineFolder == folder) &&
+                        actor->timelineFolder != folder)
+                        assign(folder);
+                    ImGui::PopID();
+                }
+                ImGui::EndChild();
+            }
+            ImGui::EndPopup();
+        }
         // the rows' names as drawn, which drag them within their group, and the one being dragged
         struct RowName
         {
             std::uint32_t actor = 0;
             Group group = Group::Actors;
+            std::string folder;
             ImRect rect;
         };
         std::vector<RowName> rowNames;
@@ -386,6 +701,13 @@ namespace IWXMVM::UI
         constexpr auto TIME_POPUP = "##timelineTime";
         constexpr auto FIND_MARKERS_POPUP = "Find markers##timelineFindMarkers";
         bool openMarkerSearch = false;
+        bool showTrackSearch = false;
+        ImGuiTextFilter trackSearch;
+        std::optional<std::uint32_t> revealActor;
+        bool displayFrames = false;
+        bool timeEntryFrames = false;
+        bool openKeyReadWarnings = false;
+        constexpr auto KEY_READ_WARNINGS_POPUP = "Keyframe import warnings##timelineKeyWarnings";
         constexpr auto KEYS_MENU = "##timelineKeys";
         constexpr auto GUIDES_MENU = "##timelineGuides";
         constexpr auto CLEAR_POPUP = "Clear all keys?##timelineClear";
@@ -451,11 +773,145 @@ namespace IWXMVM::UI
                          true);
         }
 
-        // a frame of the capture, the step of a frame back or forward
-        std::uint32_t GetFrameTicks()
+        unsigned DisplayFrameRate()
         {
-            const auto fps = std::max(Components::CaptureManager::Get().GetCaptureSettings().framerate, 1);
-            return static_cast<std::uint32_t>(std::max(1l, std::lround(1000.0 / fps)));
+            return static_cast<unsigned>(std::max(Components::CaptureManager::Get().GetCaptureSettings().framerate, 1));
+        }
+
+        std::string DisplayTick(std::uint32_t tick, std::uint32_t rulerStep = 0)
+        {
+            if (displayFrames) return std::format("#{}", TimelineEditorial::FrameAt(tick, DisplayFrameRate()));
+            return rulerStep ? TimelineMath::FormatRulerTime(tick, rulerStep) : TimelineMath::FormatTime(tick);
+        }
+
+        bool TrackSearchActive() { return showTrackSearch && trackSearch.IsActive(); }
+
+        bool MatchesTrack(std::string_view label, std::string_view native = {})
+        {
+            if (!TrackSearchActive()) return true;
+            auto searchable = std::string(label);
+            if (!native.empty()) { searchable += ' '; searchable += native; }
+            return trackSearch.PassFilter(searchable.c_str());
+        }
+
+        bool MatchesTrack(const Types::KeyframeableProperty& property, std::string_view label = {})
+        {
+            const auto* runtime = Components::RuntimeProperties::Find(property.type);
+            const auto native = runtime ? runtime->id : KeyframeManager::GetTypeName(property.type);
+            return MatchesTrack(label.empty() ? property.name : label, native);
+        }
+
+        const std::vector<Types::Keyframe>* JumpKeys(Types::KeyframeablePropertyType type)
+        {
+            const auto& manager = KeyframeManager::Get();
+            if (!manager.HasProperty(type)) return nullptr;
+            const auto& tracks = manager.GetKeyframes();
+            const auto row = tracks.find(manager.GetProperty(type));
+            return row == tracks.end() || row->first.type != type ? nullptr : &row->second;
+        }
+
+        std::optional<std::uint32_t> RuntimeJumpOwner(Types::KeyframeablePropertyType type)
+        {
+            if (Components::RuntimeProperties::IsProp(type)) return Components::Props::FindActor(type);
+            if (Components::RuntimeProperties::IsLight(type)) return Components::Lights::FindActor(type);
+            return {};
+        }
+
+        std::optional<JumpRow> MakeJumpRow(Kind kind, std::uint32_t owner)
+        {
+            if (kind != Kind::Key && kind != Kind::ActorKey) return {};
+            JumpRow row{kind, owner};
+            if (kind == Kind::Key && owner == static_cast<std::uint32_t>(Types::KeyframeablePropertyType::CampathCamera))
+            {
+                // The Campath property is reused across edited cameras. A node's unique ID
+                // guards against a different camera being moved into the same numbered slot.
+                const auto* nodes = JumpKeys(Types::KeyframeablePropertyType::CampathCamera);
+                if (!nodes || nodes->empty()) return {};
+                row.editedCamera = KeyframeManager::Get().GetEditedCamera();
+                row.cameraWitness = nodes->front().id;
+            }
+            if (kind == Kind::Key)
+            {
+                const auto type = static_cast<Types::KeyframeablePropertyType>(owner);
+                if (Components::RuntimeProperties::IsProp(type) || Components::RuntimeProperties::IsLight(type))
+                {
+                    row.runtimeOwner = RuntimeJumpOwner(type);
+                    if (!row.runtimeOwner) return {};
+                }
+            }
+            return row;
+        }
+
+        std::optional<JumpRow> JumpForLane(const Lane& lane)
+        {
+            switch (lane.kind)
+            {
+                case RowKind::Campath:
+                case RowKind::Property:
+                    return MakeJumpRow(Kind::Key, lane.owner);
+                case RowKind::ActorKeys:
+                    return MakeJumpRow(Kind::ActorKey, lane.owner);
+                default:
+                    return {};
+            }
+        }
+
+        template<typename Items>
+        std::optional<JumpRow> JumpForItems(const Items& items)
+        {
+            if (items.empty()) return {};
+            const auto& first = *items.begin();
+            if (std::ranges::all_of(items, [&](const Item& item) {
+                    return item.kind == first.kind && item.owner == first.owner;
+                }))
+                return MakeJumpRow(first.kind, first.owner);
+            return {};
+        }
+
+        std::optional<JumpRow> JumpForClick(const Lane* actualLane, std::span<const Item> clicked)
+        {
+            if (actualLane && (actualLane->kind == RowKind::Campath || actualLane->kind == RowKind::Property ||
+                               actualLane->kind == RowKind::ActorKeys))
+                return JumpForLane(*actualLane);
+            // A folded summary can resolve a single underlying property, but never a mixture.
+            return JumpForItems(clicked);
+        }
+
+        std::optional<std::uint32_t> NextChange(const JumpRow& track, std::uint32_t playhead)
+        {
+            std::optional<std::uint32_t> next;
+            const auto end = GetEndTick();
+            const auto include = [&](std::uint32_t at) {
+                if (at > playhead && at <= end && (!next || at < *next)) next = at;
+            };
+            if (track.kind == Kind::Key)
+            {
+                const auto type = static_cast<Types::KeyframeablePropertyType>(track.owner);
+                const auto* keys = JumpKeys(type);
+                if (!keys) return {};
+                if (track.cameraWitness &&
+                    (KeyframeManager::Get().GetEditedCamera() != track.editedCamera ||
+                     std::ranges::none_of(*keys, [&](const auto& key) { return key.id == *track.cameraWitness; })))
+                    return {};
+                if (track.runtimeOwner && RuntimeJumpOwner(type) != track.runtimeOwner) return {};
+                for (const auto& key : *keys) include(key.tick);
+            }
+            else if (track.kind == Kind::ActorKey)
+            {
+                if (const auto actor = Components::Actors::GetActor(track.owner);
+                    actor && actor->movement == Types::ActorMovement::Keyframes)
+                    for (const auto& key : actor->keys)
+                        include(ActorToTimeline(key.tick));
+            }
+            return next;
+        }
+
+        void DrawNextChange(std::uint32_t playhead)
+        {
+            if (!menuJump) return;
+            const auto next = NextChange(*menuJump, playhead);
+            if (ImGui::MenuItem("Jump to next change on this track", nullptr, false, next.has_value()) && next)
+                Seek(*next, false);
         }
 
         // a text with each digit the font's widest: as wide as the widest text with digits in the same places
@@ -486,6 +942,14 @@ namespace IWXMVM::UI
         }
         const auto current = static_cast<std::int64_t>(Components::Playback::GetTimelineTick());
         Components::Playback::SetTickDelta(static_cast<std::int32_t>(tick - current), !scrubbing);
+    }
+
+    void RevealActorOnTimeline(std::uint32_t actorId)
+    {
+        revealActor = actorId;
+        TimelineGraph::SetFull(false);
+        showTrackSearch = false;
+        trackSearch.Clear();
     }
 
     namespace
@@ -625,6 +1089,7 @@ namespace IWXMVM::UI
         // A key of a property at a tick, with the value there (the camera's when the campath has no nodes yet)
         void AddKeyAt(const Types::KeyframeableProperty& property, std::uint32_t tick)
         {
+            if (Components::Props::IsInactivePositionProperty(property.type)) return;
             auto& keyframeManager = KeyframeManager::Get();
             auto& keys = keyframeManager.GetKeyframes(property);
             const bool campath = property.type == Types::KeyframeablePropertyType::CampathCamera;
@@ -662,6 +1127,78 @@ namespace IWXMVM::UI
             const Item item{Kind::Marker, 0, Components::Markers::Add(tick)};
             TimelineSelection::Set(std::span(&item, 1));
             Toasts::Show(std::format("Marker added at {}", Toasts::FormatTime(tick)), true);
+        }
+
+        // Use loaded actor animations. The timeline clip's start, length, speed and blends stay in place.
+        struct AnimationTakePick
+        {
+            std::string animation;
+            bool defaultLoop = false;
+        };
+
+        std::optional<AnimationTakePick> PickAnimationTake(const Types::Actor& actor, bool face,
+                                                           std::string_view current,
+                                                           std::span<const Types::ClipTakeChoice> prior)
+        {
+            if (!ImGui::BeginMenu("Animation takes"))
+                return std::nullopt;
+
+            const auto catalog = Components::Actors::GetCatalog();
+            std::optional<AnimationTakePick> chosen;
+            if (catalog)
+            {
+                // Match the add-to-Face action: check the live head once for the whole list.
+                std::optional<std::vector<std::string>> faceRig;
+                if (face)
+                    if (const auto game = Mod::GetGameInterface(); game && game->GetGame() == Types::Game::T6)
+                        faceRig = game->GetTargetBones({Types::BoneCameraTargetKind::Actor,
+                                                        static_cast<std::int32_t>(actor.id)});
+                if (faceRig && !FaceChannelLogic::HasDeformChannel(*faceRig))
+                {
+                    ImGui::TextDisabled("No facial bones on this actor yet");
+                    ImGui::EndMenu();
+                    return std::nullopt;
+                }
+                const auto show = [&](const Types::ActorCatalog::Animation& animation) {
+                    if ((animation.kind == Types::AnimationKind::Face) != face ||
+                        animation.family == Types::AnimationFamily::Viewmodel ||
+                        (faceRig && catalog->faceRigIndex.Match(animation.name, *faceRig) != FaceChannelLogic::RigMatch::Allowed) ||
+                        (!face && Components::Actors::Fits(actor.models, animation.name) == false))
+                        return false;
+                    if (ImGui::MenuItem(animation.name.c_str(), nullptr, animation.name == current))
+                        chosen = AnimationTakePick{animation.name, animation.loop};
+                    return true;
+                };
+                if (!prior.empty())
+                {
+                    ImGui::TextDisabled("Saved alternatives");
+                    for (const auto& take : prior)
+                    {
+                        const auto animation = catalog->FindAnimation(take.animation);
+                        if (!animation || !show(*animation))
+                            ImGui::TextDisabled("%s (unavailable here)", take.animation.c_str());
+                    }
+                    ImGui::Separator();
+                }
+                static ImGuiTextFilter filter;
+                filter.Draw("Search animations");
+                unsigned count = 0;
+                for (const auto& animation : catalog->animations)
+                {
+                    if (std::ranges::find(prior, animation.name, &Types::ClipTakeChoice::animation) != prior.end() ||
+                        !filter.PassFilter(animation.name.c_str()))
+                        continue;
+                    if (show(animation) && ++count >= 24)
+                    {
+                        ImGui::TextDisabled("Search to narrow the list");
+                        break;
+                    }
+                }
+            }
+            else
+                ImGui::TextDisabled("Animation catalog is loading");
+            ImGui::EndMenu();
+            return chosen;
         }
 
         // a new clip of an actor at a tick: the animation of the clip before (or the actor's first, else its body's
@@ -1191,6 +1728,8 @@ namespace IWXMVM::UI
         void DrawGroupHeader(Group group, std::span<const Types::Actor* const> rows, const GroupParts& parts);
         void DrawGroupSummary(Group group, std::span<const Types::Actor* const> rows, const ImRect& row, std::size_t lane);
         float DrawGroup(Group group, std::span<const Types::Actor* const> rows, float y, bool pinned);
+        float DrawTrackFolder(Group group, const std::string& name, std::span<const Types::Actor* const> rows,
+                              float y);
         void DrawGroupMenu();
         // the name of a row, drawn last: it drags the row within its group
         void AddRowName(const Types::Actor& actor);
@@ -1226,7 +1765,8 @@ namespace IWXMVM::UI
                 return std::nullopt;
             for (const auto& handle : pieceHandles)
             {
-                if (!handle.piece.joined || point.y < (handle.rect.Min.y + handle.rect.Max.y) / 2 ||
+                if (TimelineSelection::IsActorLocked(handle.actor) || !handle.piece.joined ||
+                    point.y < (handle.rect.Min.y + handle.rect.Max.y) / 2 ||
                     point.y > handle.rect.Max.y)
                     continue;
                 if (std::abs(point.x - handle.ramp.Min.x) <= EDGE_PIXELS)
@@ -1245,6 +1785,8 @@ namespace IWXMVM::UI
             for (auto handle = pieceHandles.rbegin(); handle != pieceHandles.rend(); ++handle)
             {
                 // (each actor's last: the one drawn last of its pieces)
+                if (TimelineSelection::IsActorLocked(handle->actor))
+                    continue;
                 if (std::any_of(pieceHandles.rbegin(), handle,
                                 [&](const PieceHandle& later) { return later.actor == handle->actor; }))
                     continue;
@@ -1287,7 +1829,7 @@ namespace IWXMVM::UI
         FollowSelections();
         endTick = GetEndTick();
         currentTick = Components::Playback::GetTimelineTick();
-        rowHeight = ImGui::GetFrameHeight();
+        rowHeight = std::floor(ImGui::GetFrameHeight() * (PreferencesConfiguration::Get().vegasTimeline ? 1.35f : 1.f));
         smallRow = ImGui::GetFontSize() * 0.75f + 4.0f;
         timeline.rows.clear();
         timeline.pathBars.clear();
@@ -1298,10 +1840,27 @@ namespace IWXMVM::UI
         const bool capturing = Components::CaptureManager::Get().IsCapturing();
         ImGui::BeginDisabled(capturing);
         DrawTransport();
+        if (showTrackSearch)
+        {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Track filter");
+            ImGui::SameLine();
+            trackSearch.Draw("##trackRowSearch", std::min(ImGui::GetContentRegionAvail().x * 0.55f,
+                                                        ImGui::GetFontSize() * 25.0f));
+            ImGui::SetItemTooltip("Search track labels or native property IDs. The filter does not change editable data.");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Close##trackRowSearch"))
+            {
+                showTrackSearch = false;
+                trackSearch.Clear();
+            }
+        }
 
         auto window = ImGui::GetCurrentWindow();
         const auto& style = ImGui::GetStyle();
-        const auto headerWidth = std::max(ImGui::GetFontSize() * 13.0f, window->WorkRect.GetWidth() * 0.14f);
+        const auto headerWidth = PreferencesConfiguration::Get().vegasTimeline
+            ? std::min(window->WorkRect.GetWidth() * .32f, std::max(ImGui::GetFontSize() * 16.f, window->WorkRect.GetWidth() * .18f))
+            : std::max(ImGui::GetFontSize() * 13.0f, window->WorkRect.GetWidth() * 0.14f);
         headerX = window->WorkRect.Min.x;
         axis.view = timeline.view;
         axis.x0 = std::floor(headerX + headerWidth);
@@ -1392,6 +1951,7 @@ namespace IWXMVM::UI
         frame.setView = [this](TimelineMath::View view) { timeline.SetView(view); };
         frame.openItemMenu = [](std::uint32_t tick) {
             menuTick = tick;
+            menuJump = JumpForItems(TimelineSelection::Get());
             menuKind = MenuKind::Items;
             ImGui::OpenPopup(ITEM_MENU);
         };
@@ -1467,8 +2027,8 @@ namespace IWXMVM::UI
         // the time, which a click types; as wide as the widest time of the demo (its digits differ in width), right
         // aligned, so neither the end's time nor what is right of it moves as it plays
         ImGui::SameLine(0, style.ItemSpacing.x * 2);
-        const auto endTime = TimelineMath::FormatTime(endTick);
-        const auto time = std::format("{} / {}##time", TimelineMath::FormatTime(currentTick), endTime);
+        const auto endTime = DisplayTick(endTick);
+        const auto time = std::format("{} / {}###time", DisplayTick(currentTick), endTime);
         ImGui::PushFont(UIManager::Get().GetBoldFont());
         const auto timeWidth =
             std::max(ImGui::CalcTextSize(std::format("{} / {}", WithWidestDigits(endTime), endTime).c_str()).x,
@@ -1477,13 +2037,22 @@ namespace IWXMVM::UI
         ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(1.0f, 0.5f));
         if (ImGui::Button(time.c_str(), ImVec2(timeWidth, 0)))
         {
-            std::snprintf(timeText, sizeof(timeText), "%s", TimelineMath::FormatTime(currentTick).c_str());
+            timeEntryFrames = displayFrames;
+            std::snprintf(timeText, sizeof(timeText), "%s", DisplayTick(currentTick).c_str());
             ImGui::OpenPopup(TIME_POPUP);
         }
         ImGui::PopStyleVar();
         row("time");
         ImGui::PopFont();
-        ImGui::SetItemTooltip("Tick %u of %u; click to type a time to go to", currentTick, endTick);
+        ImGui::SetItemTooltip("Tick %u of %u. Click to type a time; right-click for display units.", currentTick, endTick);
+        if (ImGui::BeginPopupContextItem("##timeUnits"))
+        {
+            if (ImGui::MenuItem("Seconds", nullptr, !displayFrames)) displayFrames = false;
+            if (ImGui::MenuItem(std::format("Frames ({} fps)", DisplayFrameRate()).c_str(), nullptr, displayFrames))
+                displayFrames = true;
+            ImGui::TextDisabled("Display only; does not change source time or FPS.");
+            ImGui::EndPopup();
+        }
 
         // the speed: a slider through Playback's steps, as IWXMVM had it
         ImGui::SameLine();
@@ -1582,8 +2151,8 @@ namespace IWXMVM::UI
             }
         }
         row("graph");
-        ImGui::SetItemTooltip("The Graph Editor: every keyed value's curve in place of the tracks, its keys and handles "
-                              "to shape (a track's own graph button adds one under the tracks)");
+        ImGui::SetItemTooltip("Graph Editor: Value edits keyed values and handles. Speed shows each channel's signed "
+                              "rate over time (read-only). A track's graph button opens it below the tracks.");
         ImGui::SameLine();
         if (ImGui::Button(fitLabel))
             Commands::Run("timeline.fit");
@@ -1596,22 +2165,27 @@ namespace IWXMVM::UI
         if (ImGui::Button(ICON_FA_ELLIPSIS "##keysMenu"))
             ImGui::OpenPopup(KEYS_MENU);
         row("keys");
-        ImGui::SetItemTooltip("Find markers, or import, export and clear keys");
+        ImGui::SetItemTooltip("Timeline options: clip edit gestures, markers and key files");
     }
 
     void TimelineFrame::DrawTransportPopups()
     {
         if (ImGui::BeginPopup(TIME_POPUP))
         {
-            ImGui::TextDisabled("Go to (0:41.20, 41.2 or 41200t)");
+            if (timeEntryFrames)
+                ImGui::TextDisabled("Go to a frame (0-based, current %u fps)", DisplayFrameRate());
+            else
+                ImGui::TextDisabled("Go to (0:41.20, 41.2 or 41200t)");
             if (ImGui::IsWindowAppearing())
                 ImGui::SetKeyboardFocusHere();
             ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8);
             if (ImGui::InputText("##time", timeText, sizeof(timeText), ImGuiInputTextFlags_EnterReturnsTrue))
             {
-                if (const auto tick = TimelineMath::ParseTime(timeText))
+                const auto sourceTime = timeEntryFrames ? TimelineEditorial::ParseFrame(timeText, DisplayFrameRate())
+                                                        : TimelineMath::ParseTime(timeText);
+                if (sourceTime)
                 {
-                    Seek(*tick, false);
+                    Seek(*sourceTime, false);
                     ImGui::CloseCurrentPopup();
                 }
                 else
@@ -1628,6 +2202,18 @@ namespace IWXMVM::UI
             const bool hasKeys = std::ranges::any_of(all, [](const auto& pair) { return !pair.second.empty(); });
             if (ImGui::MenuItem(ICON_FA_FLAG " Find markers..."))
                 openMarkerSearch = true;
+            if (ImGui::MenuItem("Search track rows", nullptr, showTrackSearch))
+            {
+                showTrackSearch = !showTrackSearch;
+                if (showTrackSearch) TimelineGraph::SetFull(false);
+                else trackSearch.Clear();
+            }
+            DrawClipEditGuide();
+            if (ImGui::MenuItem("Display frames instead of seconds", nullptr, displayFrames))
+                displayFrames = !displayFrames;
+            const auto readReport = Components::KeyframeSerializer::GetReadWarnings();
+            if (readReport.total && ImGui::MenuItem(std::format("Keyframe import warnings ({})", readReport.total).c_str()))
+                openKeyReadWarnings = true;
             ImGui::Separator();
             if (ImGui::MenuItem(ICON_FA_FILE_IMPORT " Import keys..."))
                 Commands::Run("file.importKeys");
@@ -1643,6 +2229,33 @@ namespace IWXMVM::UI
         }
 
         DrawMarkerSearch();
+        if (std::exchange(openKeyReadWarnings, false))
+            ImGui::OpenPopup(KEY_READ_WARNINGS_POPUP);
+        ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 42, ImGui::GetFontSize() * 23), ImGuiCond_Appearing);
+        if (ImGui::BeginPopupModal(KEY_READ_WARNINGS_POPUP))
+        {
+            const auto report = Components::KeyframeSerializer::GetReadWarnings();
+            ImGui::TextUnformatted(report.source.c_str());
+            ImGui::TextDisabled("%zu issue(s). Correct the listed key or load the matching effect/track and retry.",
+                                report.total);
+            if (ImGui::Button("Close")) ImGui::CloseCurrentPopup();
+            ImGui::SameLine();
+            if (ImGui::Button("Clear report"))
+            {
+                Components::KeyframeSerializer::ClearReadWarnings();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::Separator();
+            if (ImGui::BeginChild("##keyWarningsList"))
+            {
+                for (const auto& warning : report.warnings)
+                    ImGui::TextWrapped("%s", warning.c_str());
+                if (report.total > report.warnings.size())
+                    ImGui::TextDisabled("+%zu more issues", report.total - report.warnings.size());
+            }
+            ImGui::EndChild();
+            ImGui::EndPopup();
+        }
 
         if (ImGui::BeginPopupModal(CLEAR_POPUP, nullptr, ImGuiWindowFlags_AlwaysAutoResize))
         {
@@ -1780,7 +2393,7 @@ namespace IWXMVM::UI
             drawList->AddLine(ImVec2(x, ruler.Min.y + 3), ImVec2(x, ruler.Max.y), lineColor);
             drawList->AddText(ImGui::GetFont(), labelSize, ImVec2(x + 3, ruler.Min.y + 2),
                               ImGui::GetColorU32(ImGuiCol_Text),
-                              TimelineMath::FormatRulerTime(tick, spacing.major).c_str());
+                              DisplayTick(tick, spacing.major).c_str());
         });
 
         // the playhead's handle
@@ -1921,13 +2534,14 @@ namespace IWXMVM::UI
             const bool selected = TimelineSelection::IsSelected(item);
             const ImRect rect(ImVec2(x - 5, row.Min.y), ImVec2(x + 5, row.Max.y));
             const bool hovered = markersHovered && drag.gesture == Gesture::None && rect.Contains(mouse);
-            const auto color = selected  ? ImGui::GetColorU32(ImGuiCol_CheckMark)
-                               : hovered ? IM_COL32_WHITE
-                                         : MARKER_COLOR;
+            const auto color = MarkerAccent(marker.category);
             const auto flagSize = row.GetHeight() * 0.45f;
             drawList->AddLine(ImVec2(x, row.Min.y + 1), ImVec2(x, row.Max.y), color, 2.0f);
             drawList->AddTriangleFilled(ImVec2(x, row.Min.y + 1), ImVec2(x + flagSize, row.Min.y + 1 + flagSize / 2),
                                         ImVec2(x, row.Min.y + 1 + flagSize), color);
+            if (selected || hovered)
+                drawList->AddTriangle(ImVec2(x, row.Min.y + 1), ImVec2(x + flagSize, row.Min.y + 1 + flagSize / 2),
+                                      ImVec2(x, row.Min.y + 1 + flagSize), IM_COL32_WHITE);
             const auto next = i + 1 < markers.size() ? axis.ToX(markers[i + 1].tick) : row.Max.x;
             const auto nameSize = ImGui::CalcTextSize(marker.name.c_str()).x * 0.8f;
             if (next - x > nameSize + flagSize + 8)
@@ -2013,6 +2627,30 @@ namespace IWXMVM::UI
                                   });
     }
 
+    namespace
+    {
+        void DrawKeyRangeEdges(const ImRect& rect, std::uint32_t first, std::uint32_t last)
+        {
+            const auto [in, out] = GetCaptureRange();
+            using TimelineEditorial::RangeSide;
+            const auto before = TimelineEditorial::Side(first, in, out) == RangeSide::Before;
+            const auto after = TimelineEditorial::Side(last, in, out) == RangeSide::After;
+            if ((!before && !after) || rect.GetWidth() < 24) return;
+            auto* list = ImGui::GetWindowDrawList();
+            const float y = rect.Min.y + std::min(6.0f, rect.GetHeight() / 2);
+            const auto edge = [&](bool left) {
+                const float x = left ? rect.Min.x + 2 : rect.Max.x - 2;
+                const float inner = x + (left ? 7.0f : -7.0f);
+                list->AddTriangleFilled(ImVec2(x, y), ImVec2(inner, y - 4), ImVec2(inner, y + 4), CAPTURE_COLOR);
+                if (ImGui::IsWindowHovered() && !ImGui::IsAnyMouseDown() && ImGui::IsMouseHoveringRect(
+                        ImVec2(std::min(x, inner) - 1, y - 5), ImVec2(std::max(x, inner) + 1, y + 5)))
+                    ImGui::SetTooltip("This track has keys %s the shot range.", left ? "before" : "after");
+            };
+            if (before) edge(true);
+            if (after) edge(false);
+        }
+    }
+
     void TimelineFrame::DrawKeys(const Types::KeyframeableProperty& property, const std::vector<Types::Keyframe>& keys,
                                  const ImRect& rect, std::size_t lane)
     {
@@ -2071,6 +2709,8 @@ namespace IWXMVM::UI
                         selected ? std::optional(IM_COL32_WHITE) : std::nullopt);
             drawn.push_back({{item}, hit, key.tick, key.tick, lane});
         }
+        if (!keys.empty())
+            DrawKeyRangeEdges(rect, keys.front().tick, keys.back().tick);
         drawList->PopClipRect();
     }
 
@@ -2099,6 +2739,7 @@ namespace IWXMVM::UI
     float TimelineFrame::DrawKeyTrack(const Types::KeyframeableProperty& property, float y, float indent,
                                       std::optional<std::string_view> label)
     {
+        if (!MatchesTrack(property, label.value_or(""))) return y;
         auto& keyframeManager = KeyframeManager::Get();
         auto& keys = keyframeManager.GetKeyframes(property);
         const bool campath = property.type == Types::KeyframeablePropertyType::CampathCamera;
@@ -2166,7 +2807,8 @@ namespace IWXMVM::UI
             // (a light's are on its own track)
             if (property.type != Types::KeyframeablePropertyType::CampathCamera &&
                 !Components::RuntimeProperties::IsActorProperty(property.type) &&
-                Components::BoneCameraLogic::IsKeyedProperty(property.type) == boneCamera && IsShown(property, keys))
+                Components::BoneCameraLogic::IsKeyedProperty(property.type) == boneCamera && IsShown(property, keys) &&
+                MatchesTrack(property))
                 shown.push_back(&property);
         }
         if (shown.empty())
@@ -2251,10 +2893,11 @@ namespace IWXMVM::UI
                         std::nullopt);
             drawn.push_back({items, hit, tick, tick, lane});
         }
+        if (!byTick.empty()) DrawKeyRangeEdges(rect, byTick.begin()->first, byTick.rbegin()->first);
         drawList->PopClipRect();
         y += rowHeight + ImGui::GetStyle().ItemSpacing.y;
 
-        if (open)
+        if (open || TrackSearchActive())
         {
             for (const auto property : shown)
                 y = DrawKeyTrack(*property, y, arrowSize);
@@ -2290,6 +2933,11 @@ namespace IWXMVM::UI
         }
         SetItemTooltip("Drag its bar to move it, or its ends to trim it");
         AddRowName(actor);
+        if (BeginPopupContextItem("trackFolder"))
+        {
+            DrawTrackFolderEntry(actor);
+            EndPopup();
+        }
 
         const auto lane = lanes.size();
         const auto row = AddLane(RowKind::Effect, actor.id, y, rowHeight, std::format("actor {} effect", actor.id));
@@ -2401,6 +3049,11 @@ namespace IWXMVM::UI
         }
         SetItemTooltip("Drag its bar to move it, or its ends to trim it");
         AddRowName(actor);
+        if (BeginPopupContextItem("trackFolder"))
+        {
+            DrawTrackFolderEntry(actor);
+            EndPopup();
+        }
 
         const auto lane = lanes.size();
         const auto row = AddLane(RowKind::Light, actor.id, y, rowHeight, std::format("actor {} light", actor.id));
@@ -2453,6 +3106,7 @@ namespace IWXMVM::UI
                         std::nullopt);
             drawn.push_back({items, hit, tick, tick, lane});
         }
+        if (!byTick.empty()) DrawKeyRangeEdges(row, byTick.begin()->first, byTick.rbegin()->first);
         drawList->PopClipRect();
 
         // its ends are grabbed a few pixels in and out
@@ -2472,7 +3126,7 @@ namespace IWXMVM::UI
         PopID();
         y += rowHeight + style.ItemSpacing.y;
 
-        if (open)
+        if (open || TrackSearchActive())
         {
             // (its place's rows too, : on a bone its Position is its Offset)
             for (const auto channel : LightLogic::ALL_CHANNELS)
@@ -2538,7 +3192,11 @@ namespace IWXMVM::UI
 
         SetCursorScreenPos(ImVec2(headerX + arrowSize + 2, y));
         cell = PushNameColors();
-        const bool clicked = Selectable(std::format(ICON_FA_CUBE " {}##prop", actor.name).c_str(), selected, 0,
+        const auto track = Components::ImportedPropSolo::TrackOf(actor);
+        const auto solo = Components::ImportedPropSolo::Preview.Active();
+        const auto name = std::format(ICON_FA_CUBE " {}{}###prop", actor.name,
+                                      track && track == solo ? " (Solo)" : "");
+        const bool clicked = Selectable(name.c_str(), selected, 0,
                                         ImVec2(axis.x0 - headerX - arrowSize - 8, rowHeight));
         if (cell)
             PopStyleColor(cell);
@@ -2549,6 +3207,23 @@ namespace IWXMVM::UI
         }
         SetItemTooltip("Drag its bar to move it, or its ends to trim it");
         AddRowName(actor);
+        if (BeginPopupContextItem("trackFolder"))
+        {
+            const auto game = Mod::GetGameInterface();
+            auto& preview = Components::ImportedPropSolo::Preview;
+            const auto& capture = Components::CaptureManager::Get();
+            const bool canSolo = game && game->GetGame() == Types::Game::T6 &&
+                game->GetGameState() == Types::GameState::InDemo && !Components::Actors::IsSceneLoadPending() &&
+                !capture.IsCapturing() && !capture.IsRestarting() && !capture.IsRerendering() && !capture.IsHoldingStart();
+            if (track && track != solo && game && game->GetGame() == Types::Game::T6)
+            {
+                if (MenuItem("Solo imported model (preview)", nullptr, false, canSolo)) preview.Set(track);
+                SetItemTooltip("Hide other standalone imported models in the editor. Does not change the scene.");
+            }
+            if (solo && MenuItem("Exit imported model solo")) preview.Clear();
+            DrawTrackFolderEntry(actor);
+            EndPopup();
+        }
 
         const auto lane = lanes.size();
         const auto row = AddLane(RowKind::Light, actor.id, y, rowHeight, std::format("actor {} prop", actor.id));
@@ -2581,10 +3256,12 @@ namespace IWXMVM::UI
         if (bar.Max.x >= row.Min.x && bar.Min.x <= row.Max.x)
             drawn.push_back({{item}, bar, ActorToTimeline(prop.start), ActorToTimeline(prop.end), lane});
 
-        // every key of its place
+        // Every supported key on this prop's timeline bar.
         std::map<std::uint32_t, std::vector<Item>> byTick;
         for (const auto channel : PropLogic::ALL_CHANNELS)
         {
+            if (!PropLogic::Applies(prop, channel))
+                continue;
             const auto type = Components::RuntimeProperties::FindById(PropLogic::GetPropertyId(prop.id, channel));
             if (!type || !KeyframeManager::Get().HasProperty(*type))
                 continue;
@@ -2604,6 +3281,7 @@ namespace IWXMVM::UI
                         std::nullopt);
             drawn.push_back({items, hit, tick, tick, lane});
         }
+        if (!byTick.empty()) DrawKeyRangeEdges(row, byTick.begin()->first, byTick.rbegin()->first);
         drawList->PopClipRect();
 
         // its ends are grabbed a few pixels in and out
@@ -2623,11 +3301,12 @@ namespace IWXMVM::UI
         PopID();
         y += rowHeight + style.ItemSpacing.y;
 
-        if (open)
+        if (open || TrackSearchActive())
         {
             for (const auto channel : PropLogic::ALL_CHANNELS)
-                y = DrawKeyTrack(Components::Props::GetProperty(prop.id, channel), y, arrowSize,
-                                 PropLogic::GetChannelName(channel));
+                if (PropLogic::Applies(prop, channel))
+                    y = DrawKeyTrack(Components::Props::GetProperty(prop.id, channel), y, arrowSize,
+                                     PropLogic::GetChannelName(channel));
         }
         return y;
     }
@@ -2661,7 +3340,7 @@ namespace IWXMVM::UI
             return pressed;
         };
         if (hit("fold", parts.arrow, groupOpen[index] ? "Fold" : "Open"))
-            groupOpen[index] = !groupOpen[index];
+            ToggleFolder(group);
         const bool hidden = std::ranges::all_of(rows, [](const Types::Actor* row) { return row->hidden; });
         if (hit("eye", parts.eye, hidden ? "Show all" : "Hide all"))
             ToggleRowsHidden(group, rows);
@@ -2678,8 +3357,10 @@ namespace IWXMVM::UI
             }
         }
         // (the rest of it folds too, and takes the mouse from a row behind it)
-        if (hit("name", parts.header, groupOpen[index] ? "Fold" : "Open"))
-            groupOpen[index] = !groupOpen[index];
+        if (hit("name", parts.header, groupOpen[index] ? "Fold; right-click to rename or recolor"
+                                                      : "Open; right-click to rename or recolor"))
+            ToggleFolder(group);
+        DrawFolderStylePopup(group);
         ImGui::PopID();
     }
 
@@ -2692,6 +3373,10 @@ namespace IWXMVM::UI
         PaintRowBack(drawList, parts.lane.Min, parts.lane.Max, LookWidgets::Back::Heading);
         DrawLines(parts.lane);
 
+        const auto& style = GetFolderStyle(group);
+        if (style.color)
+            drawList->AddRectFilled(parts.header.Min + ImVec2(0, 2), ImVec2(parts.header.Min.x + 2, parts.header.Max.y - 2),
+                                    FolderColor(group), 1.0f);
         const auto text = ImGui::GetColorU32(ImGuiCol_Text);
         const auto muted = ImGui::GetColorU32(ImGuiCol_TextDisabled);
         const auto centerY = parts.header.GetCenter().y - ImGui::GetTextLineHeight() / 2;
@@ -2706,13 +3391,19 @@ namespace IWXMVM::UI
         auto x = parts.arrow.Max.x + 3;
         drawList->AddText(ImVec2(x, centerY), text, GetGroupIcon(group));
         x += ImGui::GetFontSize() * 1.3f;
-        const auto name = std::string(TimelineGroups::GetName(group));
+        const auto name = style.name.empty() ? std::string(TimelineGroups::GetName(group)) : style.name;
         ImGui::PushFont(UIManager::Get().GetBoldFont());
         const auto nameWidth = ImGui::CalcTextSize(name.c_str()).x;
-        drawList->AddText(ImVec2(x, centerY), text, name.c_str());
-        ImGui::PopFont();
         const auto count = std::to_string(rows.size());
-        drawList->AddText(ImVec2(x + nameWidth + ImGui::GetFontSize() * 0.5f, centerY), muted, count.c_str());
+        const auto countX = std::max(x, std::min(x + nameWidth + ImGui::GetFontSize() * 0.5f,
+                                                parts.eye.Min.x - ImGui::CalcTextSize(count.c_str()).x - 4.0f));
+        drawList->PushClipRect(ImVec2(x, parts.header.Min.y),
+                               ImVec2(std::max(x, countX - 3.0f), parts.header.Max.y), true);
+        drawList->AddText(ImVec2(x, centerY), text, name.c_str());
+        drawList->PopClipRect();
+        ImGui::PopFont();
+        if (countX < parts.eye.Min.x - 4.0f)
+            drawList->AddText(ImVec2(countX, centerY), muted, count.c_str());
         const bool hidden = std::ranges::all_of(rows, [](const Types::Actor* row) { return row->hidden; });
         icon(hidden ? ICON_FA_EYE_SLASH : ICON_FA_EYE, parts.eye, lit(parts.eye));
         icon(ICON_FA_PLUS, parts.add, lit(parts.add));
@@ -2724,11 +3415,7 @@ namespace IWXMVM::UI
         constexpr float BAR_HEIGHT = 3.0f;
         constexpr float FIRST_BAR = 3.0f;
         constexpr float BAR_STEP = 3.6f;
-        const auto color = group == Group::Effects       ? IM_COL32(208, 138, 60, 255)
-                           : group == Group::Lights      ? IM_COL32(190, 165, 90, 255)
-                           : group == Group::Props       ? IM_COL32(120, 165, 135, 255)
-                           : group == Group::Killstreaks ? IM_COL32(154, 154, 154, 255)
-                                                         : IM_COL32(180, 180, 180, 255);
+        const auto color = FolderColor(group);
         // (a click or a box on any of them takes everything in the group)
         std::vector<Item> items;
         for (const auto* actor : rows)
@@ -2771,6 +3458,32 @@ namespace IWXMVM::UI
             DrawGroupHeader(group, rows, parts);
         }
         if (!groupOpen[static_cast<std::size_t>(group)])
+            DrawGroupSummary(group, rows, rect, lane);
+        return y + rowHeight + ImGui::GetStyle().ItemSpacing.y;
+    }
+
+    float TimelineFrame::DrawTrackFolder(Group group, const std::string& name,
+                                         std::span<const Types::Actor* const> rows, float y)
+    {
+        const FolderKey key{group, name};
+        const bool folded = foldedTrackFolders.contains(key);
+        const auto label = std::format("{} {} ({})", folded ? ICON_FA_CARET_RIGHT : ICON_FA_CARET_DOWN,
+                                       name, rows.size());
+        const auto lane = lanes.size();
+        const auto rect = AddLane(RowKind::Group, static_cast<std::uint32_t>(group), y, rowHeight,
+                                  "folder." + TimelineGroups::GetKey(group) + "." + name, false);
+        ImGui::PushID(TimelineGroups::GetKey(group).c_str());
+        ImGui::PushID(name.c_str());
+        const float left = headerX + ImGui::GetFontSize() * .8f;
+        ImGui::SetCursorScreenPos(ImVec2(left, y));
+        if (ImGui::Selectable(label.c_str(), false, 0, ImVec2(std::max(1.f, axis.x0 - left - 6.f), rowHeight)))
+        {
+            if (folded) foldedTrackFolders.erase(key);
+            else foldedTrackFolders.insert(key);
+        }
+        ImGui::PopID();
+        ImGui::PopID();
+        if (foldedTrackFolders.contains(key) && !TrackSearchActive())
             DrawGroupSummary(group, rows, rect, lane);
         return y + rowHeight + ImGui::GetStyle().ItemSpacing.y;
     }
@@ -2845,7 +3558,8 @@ namespace IWXMVM::UI
     {
         AddRow(std::format("actor {} name", actor.id));
         rowNames.push_back(
-            {actor.id, TimelineGroups::GetGroup(actor), ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax())});
+            {actor.id, TimelineGroups::GetGroup(actor), actor.timelineFolder,
+             ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax())});
         if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, DRAG_PIXELS))
             draggedRow = actor.id;
     }
@@ -2866,7 +3580,7 @@ namespace IWXMVM::UI
         auto lineY = moved->rect.Max.y;
         for (const auto& row : rowNames)
         {
-            if (row.group != moved->group)
+            if (row.group != moved->group || row.folder != moved->folder)
                 continue;
             lineY = row.rect.Max.y;
             if (mouseY < row.rect.GetCenter().y)
@@ -2909,8 +3623,11 @@ namespace IWXMVM::UI
         SetCursorScreenPos(ImVec2(headerX, y));
         const auto headerWidth = axis.x0 - headerX - 6;
         const int actorCell = PushNameCell(y, blockHeight, Components::Actors::GetSelected() == actor.id);
-        const bool actorClicked = Selectable(std::format("{} {}##actor", GetRowIcon(actor), actor.name).c_str(),
-                                             Components::Actors::GetSelected() == actor.id, 0,
+        const bool dragLocked = TimelineSelection::IsActorLocked(actor.id);
+        const auto header = std::format("{} {}{}{}###actor", GetRowIcon(actor), actor.name,
+                                        actor.hidden ? " " ICON_FA_EYE_SLASH : "",
+                                        dragLocked ? " " ICON_FA_LOCK : "");
+        const bool actorClicked = Selectable(header.c_str(), Components::Actors::GetSelected() == actor.id, 0,
                                              ImVec2(headerWidth, blockHeight));
         if (actorCell)
             PopStyleColor(actorCell);
@@ -2919,10 +3636,44 @@ namespace IWXMVM::UI
             Components::Actors::Select(actor.id);
             UIManager::Get().SelectTab(Tab::Scene, Page::Actors);
         }
+        PopStyleVar();
         SetItemTooltip(
             "Double-click the lane to add a clip there, right-click it for more; drag a clip to move it, or its ends "
             "to trim it. The Face row takes animations of the face; the path bar's end sets when it arrives");
+        const auto catalog = Components::Actors::GetCatalog();
+        const auto slots = ReadActorAnimationSlots(actor, TimelineToActor(currentTick), catalog.get());
+        if (blockHeight >= GetTextLineHeightWithSpacing() * 2)
+        {
+            auto* labelDraw = ImGui::GetWindowDrawList();
+            const auto bounds = ImRect(GetItemRectMin(), GetItemRectMax());
+            const auto caption = std::format("{}: {}", slots.bodyRegion, slots.body);
+            labelDraw->PushClipRect(bounds.Min, bounds.Max, true);
+            labelDraw->AddText(GetFont(), GetFontSize() * 0.75f, ImVec2(bounds.Min.x + 5, bounds.Max.y - GetFontSize()),
+                               GetColorU32(ImGuiCol_TextDisabled), caption.c_str());
+            labelDraw->PopClipRect();
+        }
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("Rig: %s\n%s: %s\nUpper overlay: %s\nFace: %s\nAuthored timeline slots",
+                              slots.rig.data(), slots.bodyRegion.data(), slots.body.data(), slots.upper.data(), slots.face.data());
+        }
         AddRowName(actor);
+        if (BeginPopupContextItem("actorTrackControls"))
+        {
+            if (MenuItem("Mute actor", nullptr, actor.hidden))
+            {
+                auto changed = actor;
+                changed.hidden = !changed.hidden;
+                Components::Actors::Update(changed, false, (changed.hidden ? "mute " : "unmute ") + actor.name);
+            }
+            if (MenuItem("Lock timeline edits", nullptr, dragLocked))
+                TimelineSelection::SetActorLocked(actor.id, !dragLocked);
+            SetItemTooltip("Protect this actor's clips, events, keys, and path timing here. "
+                           "You can still select, seek, copy, and mute.");
+            ImGui::Separator();
+            DrawTrackFolderEntry(actor);
+            EndPopup();
+        }
 
         // one block of rows: events along the top, the clips, the Face row's under them when it has its own face or
         // face clips, and its keys under those when it moves by keys
@@ -2968,6 +3719,11 @@ namespace IWXMVM::UI
         if (keyed)
         {
             const auto radius = std::floor(keysRect.GetHeight() * 0.32f);
+            if (!actor.keys.empty())
+            {
+                const auto [first, last] = std::ranges::minmax_element(actor.keys, {}, &Types::ActorKey::tick);
+                DrawKeyRangeEdges(keysRect, ActorToTimeline(first->tick), ActorToTimeline(last->tick));
+            }
             for (const auto& key : actor.keys)
             {
                 const auto at = ActorToTimeline(key.tick);
@@ -3395,7 +4151,7 @@ namespace IWXMVM::UI
         auto& io = ImGui::GetIO();
         // the wheel scrolls the tracks; with Shift it pans and with Ctrl it zooms (HandleInput)
         ImGuiWindowFlags flags = ImGuiWindowFlags_None;
-        if (io.KeyCtrl || io.KeyShift || drag.gesture != Gesture::None)
+        if ((io.KeyCtrl != PreferencesConfiguration::Get().vegasTimeline) || io.KeyShift || drag.gesture != Gesture::None)
             flags |= ImGuiWindowFlags_NoScrollWithMouse;
         ImGui::BeginChild("##tracks", size, false, flags);
         const auto window = ImGui::GetCurrentWindow();
@@ -3416,14 +4172,50 @@ namespace IWXMVM::UI
         const auto top = y;
         EndActorEditStepWhenIdle();
 
-        const auto actors = Components::Actors::GetActors();
+        auto actors = Components::Actors::GetActors();
+        const auto keyedProps = Components::Props::GetKeyed();
+        std::erase_if(actors, [&](const Types::Actor& actor) {
+            return actor.placedProp && actor.placedProp->replacesMapProp &&
+                   !keyedProps->contains(actor.placedProp->id);
+        });
+        if (const auto pending = std::exchange(revealActor, {}))
+        {
+            if (const auto actor = std::ranges::find(actors, *pending, &Types::Actor::id); actor != actors.end())
+            {
+                const auto group = TimelineGroups::GetGroup(*actor);
+                groupOpen[static_cast<std::size_t>(group)] = true;
+                foldedTrackFolders.erase({group, actor->timelineFolder});
+                revealActor = *pending;  // consumed when its native lane's Y position is known
+            }
+            else
+                Toasts::Show("This prop has no timeline row yet. A stock replacement needs an authored key.");
+        }
+        if (TrackSearchActive())
+            std::erase_if(actors, [](const Types::Actor& actor) {
+                const auto label = actor.timelineFolder.empty() ? actor.name
+                    : std::format("{} {}", actor.name, actor.timelineFolder);
+                if (actor.placedProp && MatchesTrack(label, actor.placedProp->model)) return false;
+                if (!actor.placedProp && MatchesTrack(label)) return false;
+                const auto& manager = KeyframeManager::Get();
+                return std::ranges::none_of(manager.GetKeyframes(), [&](const auto& pair) {
+                    const auto& property = pair.first;
+                    if (pair.second.empty()) return false;
+                    const auto owner = Components::RuntimeProperties::IsProp(property.type) ?
+                        Components::Props::FindActor(property.type) : Components::Lights::FindActor(property.type);
+                    return owner == actor.id && MatchesTrack(property);
+                });
+            });
         // one picked in a folded group opens it
         if (const auto picked = Components::Actors::GetSelected(); picked != seenPicked)
         {
             seenPicked = picked;
             if (const auto actor = std::ranges::find(actors, picked.value_or(0), &Types::Actor::id);
                 picked && actor != actors.end())
-                groupOpen[static_cast<std::size_t>(TimelineGroups::GetGroup(*actor))] = true;
+            {
+                const auto group = TimelineGroups::GetGroup(*actor);
+                groupOpen[static_cast<std::size_t>(group)] = true;
+                foldedTrackFolders.erase({group, actor->timelineFolder});
+            }
         }
 
         // the header of the group whose rows are scrolling by stays at the top: it takes the mouse first, as what is
@@ -3461,20 +4253,38 @@ namespace IWXMVM::UI
                 continue;
             const auto groupTop = y;
             y = DrawGroup(group, rows, y, pin && pin->group == i);
-            for (const auto* actor : rows)
-            {
-                if (groupOpen[i])
-                    y = actor->effect       ? DrawEffectTrack(*actor, y)
-                        : actor->light      ? DrawLightTrack(*actor, y)
-                        : actor->placedProp ? DrawPropTrack(*actor, y)
-                                            : DrawActorTrack(*actor, y);
-            }
+            if (groupOpen[i] || TrackSearchActive())
+                for (const auto& [name, members] : Membership::Partition<Types::Actor>(rows))
+                {
+                    if (!name.empty())
+                    {
+                        y = DrawTrackFolder(group, name, members, y);
+                        if (foldedTrackFolders.contains({group, name}) && !TrackSearchActive()) continue;
+                    }
+                    for (const auto* actor : members)
+                    {
+                        if (revealActor == actor->id)
+                        {
+                            ImGui::SetScrollY(ImGui::GetScrollY() + y - lanesView.Min.y - lanesView.GetHeight() * 0.25f);
+                            revealActor.reset();
+                        }
+                        const auto left = headerX;
+                        if (!name.empty()) headerX += std::clamp(axis.x0 - left - 80.f, 0.f,
+                                                                ImGui::GetFontSize() * 1.5f);
+                        y = actor->effect       ? DrawEffectTrack(*actor, y)
+                            : actor->light      ? DrawLightTrack(*actor, y)
+                            : actor->placedProp ? DrawPropTrack(*actor, y)
+                                                : DrawActorTrack(*actor, y);
+                        headerX = left;
+                    }
+                }
             groupSpans[i] = TimelineGroups::Span{groupTop - top, y - top};
         }
         if (pin && !pinnedRows.empty())
             DrawGroupHeader(TimelineGroups::ALL[pin->group], pinnedRows, GetGroupParts(pin->y));
         HandleRowDrag();
         DrawGroupMenu();
+        DrawTrackFolderDialog();
 
         // adding a track
         ImGui::SetCursorScreenPos(ImVec2(headerX, y));
@@ -3540,6 +4350,7 @@ namespace IWXMVM::UI
         const auto lane = std::ranges::find_if(lanes, [&](const Lane& each) {
             return (each.kind == RowKind::ActorEvents || each.kind == RowKind::ActorClips ||
                     each.kind == RowKind::ActorFace || each.kind == RowKind::ActorKeys) &&
+                   !TimelineSelection::IsActorLocked(each.owner) &&
                    each.rect.Contains(mouse) && lanesClip.Contains(mouse);
         });
         // (the browser's popup keeps the timeline from being hovered as usual; a custom target looks at the window
@@ -3651,7 +4462,7 @@ namespace IWXMVM::UI
     void TimelineFrame::DrawTooltip(const Drawn& item)
     {
         const auto& first = item.items.front();
-        const auto time = TimelineMath::FormatTime(item.start);
+        const auto time = DisplayTick(static_cast<std::uint32_t>(std::clamp<std::int64_t>(item.start, 0, endTick)));
         std::string text;
         if (item.items.size() > 1)
         {
@@ -3667,8 +4478,10 @@ namespace IWXMVM::UI
         else if (first.kind == Kind::Marker)
         {
             const auto marker = Components::Markers::Find(static_cast<std::uint32_t>(first.id));
-            text = std::format("{} at {} (tick {})\nDrag to move, double-click to rename, right-click for more",
-                               marker ? marker->name : "Marker", time, item.start);
+            text = std::format("{} [{}] at {} (tick {})\nDrag to move, double-click to rename, right-click to color",
+                               marker ? marker->name : "Marker",
+                               Components::Markers::CategoryName(marker ? marker->category : Components::Markers::Category::General),
+                               time, item.start);
         }
         else if (TimelineSelection::IsBar(first))
         {
@@ -3711,7 +4524,8 @@ namespace IWXMVM::UI
                 const auto clip = std::ranges::find(clips, static_cast<std::uint32_t>(first.id), &Types::ActorClip::id);
                 if (clip != clips.end())
                     text = std::format(
-                        "{}{}\n{:.2f} s from {}{}{}\nDrag to move it, its ends to trim it; right-click for more",
+                        "{}{}\n{:.2f} s from {}{}{}\nSource starts {:.3f} s into the animation.\nDrag the body to move, "
+                        "or an available edge to trim.\nRight-click > Clip edit gestures for Slip, Stretch and Ripple.",
                         clip->animation, first.kind == Kind::FaceClip ? " (the face)" : "", clip->length / 1000.0f,
                         time, clip->loop ? ", looping" : "",
                         clip->anchor == Types::ActorAnchor::Time
@@ -3721,7 +4535,7 @@ namespace IWXMVM::UI
                                           clip->anchor == Types::ActorAnchor::End
                                               ? std::string("the path's end")
                                               : std::format("point {}", clip->anchorPoint + 1),
-                                          clip->anchorOffset / 1000.0f));
+                                          clip->anchorOffset / 1000.0f), clip->offset);
             }
             else if (first.kind == Kind::Event)
             {
@@ -3782,7 +4596,7 @@ namespace IWXMVM::UI
                 timeline.SetView(TimelineMath::Pan(timeline.view,
                                                    -io.MouseWheel * 0.1 * (timeline.view.end - timeline.view.start),
                                                    static_cast<std::int32_t>(endTick)));
-            else if (io.KeyCtrl || rulerHovered || markersHovered)
+            else if ((io.KeyCtrl != PreferencesConfiguration::Get().vegasTimeline) || rulerHovered || markersHovered)
                 timeline.SetView(TimelineMath::Zoom(timeline.view, io.MouseWheel, (mouse.x - axis.x0) / axis.width,
                                                     MIN_SPAN, static_cast<std::int32_t>(endTick)));
         }
@@ -3808,8 +4622,9 @@ namespace IWXMVM::UI
         else if (hovered)
         {
             const auto& item = drawn[*hovered];
-            if ((item.trimStart && std::abs(mouse.x - item.startX) < EDGE_PIXELS) ||
-                (item.trimEnd && std::abs(mouse.x - item.endX) < EDGE_PIXELS))
+            if (!item.items.empty() && !TimelineSelection::IsLocked(item.items.front()) &&
+                ((item.trimStart && std::abs(mouse.x - item.startX) < EDGE_PIXELS) ||
+                 (item.trimEnd && std::abs(mouse.x - item.endX) < EDGE_PIXELS)))
                 ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
             if (!ImGui::IsAnyMouseDown())
                 DrawTooltip(item);
@@ -3911,7 +4726,8 @@ namespace IWXMVM::UI
                     case RowKind::ActorEvents:
                     case RowKind::ActorClips:
                     case RowKind::ActorKeys:
-                        if (const auto actor = Components::Actors::GetActor(row.owner); actor && !actor->mortar)
+                        if (const auto actor = Components::Actors::GetActor(row.owner);
+                            actor && !actor->mortar && !TimelineSelection::IsActorLocked(row.owner))
                         {
                             const Item item{
                                 Kind::Clip, actor->id,
@@ -3921,7 +4737,8 @@ namespace IWXMVM::UI
                         }
                         break;
                     case RowKind::ActorFace:
-                        if (const auto actor = Components::Actors::GetActor(row.owner))
+                        if (const auto actor = Components::Actors::GetActor(row.owner);
+                            actor && !TimelineSelection::IsActorLocked(row.owner))
                         {
                             const Item item{Kind::FaceClip, actor->id,
                                             Components::Actors::AddFaceClip(
@@ -3946,6 +4763,7 @@ namespace IWXMVM::UI
             if (hovered)
             {
                 const auto& item = drawn[*hovered];
+                menuJump = JumpForClick(item.lane < lanes.size() ? &lanes[item.lane] : nullptr, item.items);
                 if (!std::ranges::all_of(item.items, TimelineSelection::IsSelected))
                 {
                     TimelineSelection::Set(item.items);
@@ -3969,6 +4787,7 @@ namespace IWXMVM::UI
             else if (hoveredLane)
             {
                 menuLane = lanes[*hoveredLane];
+                menuJump = JumpForLane(menuLane);
                 menuKind = MenuKind::Lane;
                 ImGui::OpenPopup(LANE_MENU);
             }
@@ -4040,7 +4859,8 @@ namespace IWXMVM::UI
                 arriving = walkEnd->actor;
         }
         for (const auto& handle : pathHandles)
-            if (!arriving && lanesHovered && handle.end.Contains(mouse))
+            if (!arriving && lanesHovered && !TimelineSelection::IsActorLocked(handle.actor) &&
+                handle.end.Contains(mouse))
                 arriving = handle.actor;
         if (arriving)
         {
@@ -4081,10 +4901,18 @@ namespace IWXMVM::UI
         if (hovered)
         {
             const auto& item = drawn[*hovered];
+            if (item.items.empty())
+                return;
             // a clip's ends trim it
-            const bool onStart = item.trimStart && std::abs(mouse.x - item.startX) < EDGE_PIXELS;
-            const bool onEnd = item.trimEnd && std::abs(mouse.x - item.endX) < EDGE_PIXELS;
-            if ((onStart || onEnd) && io.KeyMods == ImGuiMod_None)
+            const bool locked = TimelineSelection::IsLocked(item.items.front());
+            const bool onStart = !locked && item.trimStart && std::abs(mouse.x - item.startX) < EDGE_PIXELS;
+            const bool onEnd = !locked && item.trimEnd && std::abs(mouse.x - item.endX) < EDGE_PIXELS;
+            const auto kind = item.items.front().kind;
+            const bool animation = kind == Kind::Clip || kind == Kind::FaceClip;
+            using ClipAction = TimelineClipGestures::Action;
+            const auto action = TimelineClipGestures::Resolve(PreferencesConfiguration::Get().vegasTimeline,
+                                                              animation, locked, ClipModifier(io.KeyMods), onStart, onEnd);
+            if (action != ClipAction::None)
             {
                 const auto& clipItem = item.items.front();
                 if (const auto actor = Components::Actors::GetActor(clipItem.owner))
@@ -4095,9 +4923,35 @@ namespace IWXMVM::UI
                         std::ranges::find(clips, static_cast<std::uint32_t>(clipItem.id), &Types::ActorClip::id);
                     if (clip != clips.end())
                     {
-                        TimelineSelection::Set(item.items);
+                        if (action != ClipAction::RippleTracks)
+                            TimelineSelection::Set(item.items);
+                        if (action == ClipAction::RippleRow || action == ClipAction::RippleTracks)
+                        {
+                            // A single row uses the same mark, overlap and undo checks as a multi-row ripple.
+                            drag.rippleGeneration = Components::Actors::GetGeneration();
+                            drag.rippleRows.emplace(clipItem.owner, face);
+                            if (action == ClipAction::RippleTracks)
+                                for (const auto& selected : TimelineSelection::Get())
+                                    if (selected.kind == Kind::Clip || selected.kind == Kind::FaceClip)
+                                        drag.rippleRows.emplace(selected.owner, selected.kind == Kind::FaceClip);
+                        }
                         TimelineSelection::SetAnchor(clipItem);
                         ShowInPanel(clipItem);
+                        switch (action)
+                        {
+                            case ClipAction::Slip: drag.editMode = ClipEdits::Mode::Slip; break;
+                            case ClipAction::Stretch: drag.editMode = ClipEdits::Mode::Stretch; break;
+                            case ClipAction::RippleRow:
+                            case ClipAction::RippleTracks: drag.editMode = ClipEdits::Mode::Ripple; break;
+                            default: drag.editMode = ClipEdits::Mode::Trim; break;
+                        }
+                        if (action == ClipAction::Slip)
+                        {
+                            // Read immutable metadata once per drag, not from the game on every mouse move.
+                            const auto catalog = Components::Actors::GetCatalog();
+                            const auto animation = catalog ? catalog->FindAnimation(clip->animation) : nullptr;
+                            drag.slipSourceDuration = animation ? animation->duration : 0.f;
+                        }
                         drag.gesture = Gesture::Trim;
                         drag.actor = *actor;
                         drag.clip = *clip;
@@ -4243,7 +5097,7 @@ namespace IWXMVM::UI
         switch (drag.gesture)
         {
             case Gesture::PressItem:
-                if (moved && TimelineSelection::Count() > 0)
+                if (moved && TimelineSelection::Count() > 0 && !TimelineSelection::HasLockedSelection())
                 {
                     drag.gesture = Gesture::Move;
                     CollectSnapTargets(axis, TimelineSelection::Get(), true);
@@ -4279,14 +5133,80 @@ namespace IWXMVM::UI
                     timeline, axis,
                     static_cast<std::int64_t>(ActorToTimeline(drag.trimStart ? drag.clip.start : drag.clip.End())) +
                         delta));
+                if (!drag.rippleRows.empty())
+                {
+                    drag.rippleMoved = drag.rippleMoved || moved;
+                    ImGui::SetTooltip("Ripple %zu %s on release | New end %s", drag.rippleRows.size(),
+                                      drag.rippleRows.size() == 1 ? "row" : "rows",
+                                      Toasts::FormatTime(ActorToTimeline(edge)).c_str());
+                    break;
+                }
                 auto edited = drag.actor;
                 auto& clips = drag.face ? edited.faceClips : edited.clips;
                 const auto clip = std::ranges::find(clips, drag.clip.id, &Types::ActorClip::id);
                 if (clip == clips.end())
                     break;
-                *clip = drag.trimStart ? ActorLogic::TrimClipStart(drag.clip, edge, MIN_CLIP_LENGTH)
-                                       : ActorLogic::TrimClipEnd(drag.clip, edge, MIN_CLIP_LENGTH);
-                Components::Actors::Update(edited, false, "trim clip of " + drag.actor.name);
+                using Mode = ClipEdits::Mode;
+                if (drag.editMode == Mode::Stretch && drag.trimStart && !drag.clip.faceRatePoints.empty())
+                {
+                    // A trim crops a ramp and refuses a negative source in-point. Stretch
+                    // keeps its source in-point and may extend the leading edge instead.
+                    const auto oldEnd = drag.clip.End();
+                    clip->start = std::min(edge, oldEnd - std::min(oldEnd, MIN_CLIP_LENGTH));
+                    clip->length = oldEnd - clip->start;
+                }
+                else
+                    *clip = drag.trimStart ? ActorLogic::TrimClipStart(drag.clip, edge, MIN_CLIP_LENGTH)
+                                           : ActorLogic::TrimClipEnd(drag.clip, edge, MIN_CLIP_LENGTH);
+                if (drag.editMode == Mode::Slip)
+                {
+                    if (Components::ActorClipTimingBatch::IsLinked(drag.actor, drag.face, drag.clip) ||
+                        (!drag.face && drag.actor.movement == Types::ActorMovement::Path))
+                    {
+                        ImGui::SetTooltip("Slip is unavailable on linked or path-fitted clips.");
+                        break;
+                    }
+                    // Both ends of the drag are in actor time; a frozen timeline segment advances no source.
+                    const auto localTime = [&](double timelineTick) -> std::int64_t {
+                        return static_cast<std::int64_t>(TimelineToActor(std::llround(
+                            std::clamp(timelineTick, 0.0, static_cast<double>(endTick))))) - drag.clip.start;
+                    };
+                    const auto press = localTime(drag.pressTick), cursor = localTime(mouseTick);
+                    const auto offset = drag.clip.faceRatePoints.empty()
+                        ? TimelineSlip::SourceOffset(drag.clip.offset, drag.clip.speed, drag.clip.length,
+                                                     drag.clip.loop, drag.slipSourceDuration, cursor - press)
+                        : TimelineSlip::RampedSourceOffset(drag.clip.offset, drag.clip.faceRatePoints,
+                            drag.clip.length, drag.clip.loop, drag.slipSourceDuration, press, cursor);
+                    if (!offset)
+                    {
+                        ImGui::SetTooltip("Source duration or timing is unavailable for this clip.");
+                        break;
+                    }
+                    // A slip changes only the source in-point; drag edges and the selected clip's neighbors stay put.
+                    *clip = drag.clip;
+                    clip->offset = *offset;
+                }
+                else if (drag.editMode != Mode::Trim &&
+                         (drag.clip.anchor != Types::ActorAnchor::Time || drag.clip.chain != Types::ActorChain::None))
+                {
+                    ImGui::SetTooltip("Detach the clip from its path or chain first");
+                    break;
+                }
+                else if (drag.editMode == Mode::Stretch && !ClipEdits::Stretch(drag.clip, *clip))
+                {
+                    ImGui::SetTooltip(drag.clip.faceRatePoints.empty() ? "Stretch would exceed 3x playback"
+                        : "Stretch exceeds the speed limit or puts two speed keys on the same tick.");
+                    break;
+                }
+                const char* action = drag.editMode == Mode::Slip ? "slip" :
+                    drag.editMode == Mode::Stretch ? "stretch" : "trim";
+                Components::Actors::Update(edited, false, std::string(action) + " clip of " + drag.actor.name);
+                if (drag.editMode != Mode::Trim)
+                {
+                    ImGui::SetTooltip("%s | duration %.3f s | source in %.3f s | %.2fx", action,
+                                      clip->length / 1000.f, clip->offset, clip->speed);
+                    break;
+                }
                 ImGui::SetTooltip(
                     "%s %s, %.2f s long", drag.trimStart ? "Starts at" : "Ends at",
                     TimelineMath::FormatTime(ActorToTimeline(drag.trimStart ? clip->start : clip->End())).c_str(),
@@ -4304,7 +5224,8 @@ namespace IWXMVM::UI
             {
                 // dragged: the walk slides, the tick nearest where it was grabbed
                 // (where it sets off, a point's, the end) snapping to the playhead, markers and the rest
-                const auto actor = moved ? Components::Actors::GetActor(drag.pathActor) : std::nullopt;
+                const auto actor = moved && !TimelineSelection::IsActorLocked(drag.pathActor)
+                    ? Components::Actors::GetActor(drag.pathActor) : std::nullopt;
                 const auto timing = actor ? Components::Actors::GetPathTiming(*actor) : ActorLogic::PathTiming{};
                 if (!actor || !timing.start)
                     break;
@@ -4536,6 +5457,74 @@ namespace IWXMVM::UI
     {
         switch (drag.gesture)
         {
+            case Gesture::Trim:
+            {
+                const auto mouse = ImGui::GetIO().MousePos;
+                if (drag.rippleRows.empty() || !drag.rippleMoved || !ImGui::IsMousePosValid(&mouse))
+                    break;
+                const auto delta = std::llround(axis.ToTick(mouse.x) - drag.pressTick);
+                const auto oldEnd = drag.clip.End();
+                const auto edge = TimelineToActor(SnapTick(timeline, axis,
+                    static_cast<std::int64_t>(ActorToTimeline(oldEnd)) + delta));
+                const auto trimmed = ActorLogic::TrimClipEnd(drag.clip, edge, MIN_CLIP_LENGTH);
+                if (trimmed.End() == oldEnd)
+                    break;
+                const auto apply = [&] {
+                    namespace Timing = Components::ActorClipTimingBatch;
+                    if (drag.rippleGeneration != Components::Actors::GetGeneration()) return false;
+                    std::map<std::uint32_t, Types::Actor> staged;
+                    std::vector<RipplePlan::Clip> plan;
+                    std::vector<Timing::Edit> targets;
+                    std::uint32_t rowIndex = 0;
+                    bool foundTrim = false;
+                    for (const auto& [owner, face] : drag.rippleRows)
+                    {
+                        if (TimelineSelection::IsActorLocked(owner)) return false;
+                        if (!staged.contains(owner))
+                        {
+                            auto actor = Components::Actors::GetActor(owner);
+                            if (!actor) return false;
+                            staged.emplace(owner, std::move(*actor));
+                        }
+                        const auto& actor = staged.at(owner);
+                        // Path-fit body edits can re-anchor other clips; Face lanes are independent of path fitting.
+                        if (!face && actor.movement == Types::ActorMovement::Path) return false;
+                        ++rowIndex;
+                        for (const auto& clip : Timing::Clips(actor, face))
+                        {
+                            const bool linked = Timing::IsLinked(actor, face, clip);
+                            if (owner == drag.actor.id && face == drag.face && clip.id == drag.clip.id)
+                            {
+                                if (linked || foundTrim || clip != drag.clip) return false;
+                                foundTrim = true;
+                                continue;
+                            }
+                            if (plan.size() >= Timing::MAX_EDITS - 1) return false;
+                            plan.push_back({clip.start, clip.End(), true, false, linked, rowIndex});
+                            targets.push_back({owner, clip.id, clip.start, clip.length, face});
+                        }
+                    }
+                    if (!foundTrim) return false;
+                    std::vector<std::uint32_t> pins;
+                    for (const auto& marker : Components::Markers::GetAll())
+                        pins.push_back(TimelineToActor(marker.tick));
+                    const auto actorEnd = TimelineToActor(endTick);
+                    const auto result = RipplePlan::Plan(plan, pins, oldEnd, trimmed.End(), actorEnd);
+                    if (result.error != RipplePlan::Error::None) return false;
+                    std::vector<Timing::Edit> edits{{drag.actor.id, trimmed.id, trimmed.start, trimmed.length, drag.face}};
+                    edits.reserve(result.moves.size() + 1);
+                    for (const auto& move : result.moves)
+                    {
+                        auto edit = targets[move.index];
+                        edit.start = move.start;
+                        edits.push_back(edit);
+                    }
+                    return Components::Actors::CommitClipTimingBatch(drag.rippleGeneration, actorEnd, edits);
+                };
+                if (!apply())
+                    Toasts::Show("Ripple canceled: check locked tracks, linked clips, markers, or the demo boundary.");
+                break;
+            }
             case Gesture::PressItem:
                 // a click on one of several selected items selects only it
                 if (drag.collapse)
@@ -4593,7 +5582,7 @@ namespace IWXMVM::UI
                                         ActorActions::GetGaitName(*actor, gait->gait, crouched)),
                             ActorActions::GetGaitName(*actor, instead, crouched) + "?", [id, instead, crouched, tick] {
                                 auto actor = Components::Actors::GetActor(id);
-                                if (!actor)
+                                if (!actor || TimelineSelection::IsActorLocked(id))
                                     return;
                                 Components::Actors::SetGait(*actor, 0, actor->path.size(), instead, crouched);
                                 Components::Actors::ArriveAt(*actor, tick);
@@ -4637,7 +5626,28 @@ namespace IWXMVM::UI
                                     TimelineMath::FormatTime(menuTick).c_str());
                 if (ImGui::MenuItem(ICON_FA_LOCATION_CROSSHAIRS " Go to"))
                     Seek(menuTick, false);
+                DrawNextChange(currentTick);
                 const auto& only = items.front();
+                const bool editLocked = std::ranges::any_of(items, TimelineSelection::IsLocked);
+                const auto isKey = [](const Item& item) { return item.kind == Kind::Key || item.kind == Kind::ActorKey; };
+                if (std::ranges::all_of(items, isKey))
+                {
+                    if (ImGui::MenuItem("Duplicate key range to playhead", nullptr, false, !editLocked))
+                        TimelineSelection::DuplicateKeyRangeTo(currentTick, endTick);
+                    ImGui::SetItemTooltip("Keep the original key spacing; refuse the entire copy if any destination collides.");
+                    if (ImGui::MenuItem("Fit selected keys"))
+                    {
+                        std::int64_t first = endTick, last = -1;
+                        for (const auto& item : items)
+                            if (const auto span = TimelineSelection::GetSpan(item))
+                            {
+                                first = std::min(first, span->start);
+                                last = std::max(last, span->end);
+                            }
+                        if (last >= first)
+                            timeline.SetView(TimelineMath::Fit(first, last, 0.12, MIN_SPAN, static_cast<std::int32_t>(endTick)));
+                    }
+                }
                 if (items.size() == 1 && only.kind == Kind::Key &&
                     only.owner == static_cast<std::uint32_t>(Types::KeyframeablePropertyType::CampathCamera))
                 {
@@ -4655,7 +5665,30 @@ namespace IWXMVM::UI
                     std::snprintf(renameText, sizeof(renameText), "%s", marker ? marker->name.c_str() : "");
                     openRename = true;
                 }
-                if (items.size() == 1 && (only.kind == Kind::Clip || only.kind == Kind::FaceClip))
+                if (std::ranges::all_of(items, [](const Item& item) { return item.kind == Kind::Marker; }) &&
+                    ImGui::BeginMenu("Marker category and color"))
+                {
+                    std::vector<std::uint32_t> ids;
+                    for (const auto& item : items) ids.push_back(static_cast<std::uint32_t>(item.id));
+                    for (const auto category : Components::Markers::CATEGORIES)
+                    {
+                        const auto label = Components::Markers::CategoryName(category);
+                        const bool isActive = std::ranges::all_of(ids, [category](std::uint32_t id) {
+                            const auto marker = Components::Markers::Find(id);
+                            return marker && marker->category == category;
+                        });
+                        ImGui::PushStyleColor(ImGuiCol_Text, MarkerAccent(category));
+                        const bool pressed = ImGui::MenuItem(label.data(), nullptr, isActive);
+                        ImGui::PopStyleColor();
+                        if (pressed) Components::Markers::SetCategory(ids, category);
+                    }
+                    ImGui::EndMenu();
+                }
+                if (std::ranges::any_of(items, [](const Item& item) {
+                        return item.kind == Kind::Clip || item.kind == Kind::FaceClip;
+                    }))
+                    DrawClipEditGuide();
+                if (items.size() == 1 && !editLocked && (only.kind == Kind::Clip || only.kind == Kind::FaceClip))
                 {
                     const bool face = only.kind == Kind::FaceClip;
                     if (auto actor = Components::Actors::GetActor(only.owner))
@@ -4665,15 +5698,58 @@ namespace IWXMVM::UI
                             std::ranges::find(clips, static_cast<std::uint32_t>(only.id), &Types::ActorClip::id);
                         if (clip != clips.end())
                         {
+                            if (clip->chain == Types::ActorChain::None)
+                            {
+                                if (const auto chosen = PickAnimationTake(*actor, face, clip->animation,
+                                                                         clip->alternateTakes);
+                                    chosen && ActorLogic::SwitchClipTake(*clip, chosen->animation, chosen->defaultLoop))
+                                    Components::Actors::Update(*actor, false, "change animation take for " + actor->name);
+                            }
+                            if (face && ImGui::BeginMenu("Face speed ramp",
+                                clip->anchor == Types::ActorAnchor::Time && clip->chain == Types::ActorChain::None))
+                            {
+                                ImGui::PushID(static_cast<int>(actor->id));
+                                ImGui::PushID(static_cast<int>(clip->id));
+                                if (DrawFaceSpeedPlot(clip->faceRatePoints, clip->speed, clip->length))
+                                    Components::Actors::Update(*actor, false, "edit Face speed key");
+                                ImGui::PopID();
+                                ImGui::PopID();
+                                ImGui::TextDisabled("Speed %% (100 normal, 0 pause)");
+                                const bool up = ImGui::MenuItem("Slow to fast (50 / 100 / 150%)");
+                                const bool down = ImGui::MenuItem("Fast to slow (150 / 100 / 50%)");
+                                const bool pause = ImGui::MenuItem("Ease to a pause (100 / 0 / 0%)");
+                                const bool clear = ImGui::MenuItem("Use clip speed (remove ramp)", nullptr, false,
+                                    !clip->faceRatePoints.empty());
+                                if (clear)
+                                {
+                                    clip->faceRatePoints.clear();
+                                    Components::Actors::Update(*actor, false, "remove Face speed ramp");
+                                }
+                                else if ((up || down || pause) &&
+                                    ActorLogic::SetFaceSpeedRamp(*clip, up ? 0.5 : down ? 1.5 : 1.0,
+                                                                pause ? 0.0 : 1.0, up ? 1.5 : down ? 0.5 : 0.0))
+                                    Components::Actors::Update(*actor, false, "set Face speed ramp");
+                                ImGui::EndMenu();
+                            }
                             const auto actorTick = TimelineToActor(currentTick);
                             if (ImGui::MenuItem(ICON_FA_SCISSORS " Split at the playhead", nullptr, false,
                                                 actorTick > clip->start && actorTick < clip->End()))
                             {
                                 auto second = *clip;
                                 second.id = 0;
+                                // Existing alternatives stay with the original clip; their offsets were authored at
+                                // its start, not at the newly split playhead.
+                                second.alternateTakes.clear();
                                 second.start = actorTick;
                                 second.length = clip->End() - actorTick;
-                                second.offset = clip->offset + (actorTick - clip->start) / 1000.0f * clip->speed;
+                                if (!clip->faceRatePoints.empty())
+                                {
+                                    auto sliced = ActorLogic::TrimClipStart(*clip, actorTick, 1);
+                                    second.offset = sliced.offset;
+                                    second.faceRatePoints = std::move(sliced.faceRatePoints);
+                                }
+                                else
+                                    second.offset = clip->offset + (actorTick - clip->start) / 1000.0f * clip->speed;
                                 second.blendIn = 0;
                                 clip->length = actorTick - clip->start;
                                 Components::Actors::Update(*actor, false, "split clip of " + actor->name);
@@ -4689,16 +5765,19 @@ namespace IWXMVM::UI
                         }
                     }
                 }
-                DrawKeyOptions();
+                if (!editLocked)
+                    DrawKeyOptions();
+                else
+                    ImGui::TextDisabled("Actor track locked");
                 ImGui::Separator();
-                if (ImGui::MenuItem(ICON_FA_CLONE " Duplicate", shortcut("edit.duplicate").c_str()))
+                if (ImGui::MenuItem(ICON_FA_CLONE " Duplicate", shortcut("edit.duplicate").c_str(), false, !editLocked))
                     TimelineSelection::Duplicate();
                 if (ImGui::MenuItem(ICON_FA_COPY " Copy", shortcut("edit.copy").c_str()))
                     TimelineSelection::Copy();
                 if (ImGui::MenuItem(ICON_FA_PASTE " Paste here", shortcut("edit.paste").c_str(), false,
                                     TimelineSelection::CountCopied() > 0))
                     TimelineSelection::Paste(menuTick);
-                if (ImGui::MenuItem(ICON_FA_TRASH " Delete", shortcut("edit.delete").c_str()))
+                if (ImGui::MenuItem(ICON_FA_TRASH " Delete", shortcut("edit.delete").c_str(), false, !editLocked))
                     TimelineSelection::Delete();
             }
             ImGui::EndPopup();
@@ -4710,6 +5789,8 @@ namespace IWXMVM::UI
             const auto actor = Components::Actors::GetActor(menuPathActor);
             if (!actor)
                 ImGui::CloseCurrentPopup();
+            else if (TimelineSelection::IsActorLocked(menuPathActor))
+                ImGui::TextDisabled("Actor track locked");
             else if (menuPathPiece.kind == TimelineMath::PathPiece::Kind::Stretch)
                 ViewMenu::DrawPathLineMenu(*actor, menuPathPiece.index, TimelineToActor(menuTick), "timeline.path.");
             else
@@ -4725,9 +5806,12 @@ namespace IWXMVM::UI
                 case RowKind::Campath:
                 case RowKind::Property:
                 {
-                    const auto& property = KeyframeManager::Get().GetProperty(
-                        static_cast<Types::KeyframeablePropertyType>(menuLane.owner));
+                    const auto type = static_cast<Types::KeyframeablePropertyType>(menuLane.owner);
+                    const auto& manager = KeyframeManager::Get();
+                    if (!manager.HasProperty(type)) break;
+                    const auto& property = manager.GetProperty(type);
                     const bool campath = property.type == Types::KeyframeablePropertyType::CampathCamera;
+                    DrawNextChange(currentTick);
                     if (ImGui::MenuItem(campath ? ICON_FA_DIAMOND " Add a node here"
                                                 : ICON_FA_DIAMOND " Add a key here"))
                         AddKeyAt(property, menuTick);
@@ -4754,6 +5838,13 @@ namespace IWXMVM::UI
                     const auto actor = Components::Actors::GetActor(menuLane.owner);
                     if (!actor)
                         break;
+                    if (menuLane.kind == RowKind::ActorKeys)
+                        DrawNextChange(currentTick);
+                    if (TimelineSelection::IsActorLocked(menuLane.owner))
+                    {
+                        ImGui::TextDisabled("Actor track locked");
+                        break;
+                    }
                     const auto actorTick = TimelineToActor(menuTick);
                     const auto opened = [&](Item item) {
                         TimelineSelection::Set(std::span(&item, 1));
@@ -4762,6 +5853,16 @@ namespace IWXMVM::UI
                     if (!actor->mortar && ImGui::MenuItem(ICON_FA_FILM " Clip"))
                         opened({Kind::Clip, actor->id,
                                 Components::Actors::AddClip(actor->id, MakeClipAt(*actor, actorTick))});
+                    if (!actor->mortar && menuLane.kind == RowKind::ActorClips)
+                    {
+                        if (const auto chosen = PickAnimationTake(*actor, false, {}, {}))
+                        {
+                            auto clip = MakeClipAt(*actor, actorTick);
+                            clip.animation = chosen->animation;
+                            clip.loop = chosen->defaultLoop;
+                            opened({Kind::Clip, actor->id, Components::Actors::AddClip(actor->id, clip)});
+                        }
+                    }
                     ImGui::Separator();
                     for (const auto type :
                          {Types::ActorEventType::Fire, Types::ActorEventType::Hit, Types::ActorEventType::Effect,
@@ -4837,6 +5938,11 @@ namespace IWXMVM::UI
                     auto actor = Components::Actors::GetActor(menuLane.owner);
                     if (!actor)
                         break;
+                    if (TimelineSelection::IsActorLocked(menuLane.owner))
+                    {
+                        ImGui::TextDisabled("Actor track locked");
+                        break;
+                    }
                     if (ImGui::MenuItem(ICON_FA_FACE_SMILE " Face clip"))
                     {
                         const Item item{Kind::FaceClip, actor->id,
@@ -5045,12 +6151,29 @@ namespace IWXMVM::UI
 
     void Timeline::Initialize()
     {
+        LoadFolderStyles();
+        Events::RegisterListener(EventType::PreDemoLoad, [] {
+            Components::ImportedPropSolo::Preview.Clear();
+            menuJump.reset();
+        });
+        Events::RegisterListener(EventType::PostDemoLoad, [] {
+            Components::ImportedPropSolo::Preview.Clear();
+            LoadFolderStyles();
+        });
         Events::RegisterListener(EventType::OnDemoBoundsDetermined, [this]() {
             view = {0, static_cast<std::int32_t>(Components::Playback::GetTimelineEnd())};
             LOG_DEBUG("Set the timeline's view to {} to {}", view.start, view.end);
         });
         Events::RegisterListener(EventType::PostDemoLoad, [] {
             shownProperties.clear();
+            TimelineSelection::ClearActorLocks();
+            foldedTrackFolders.clear();
+            trackFolderActor.reset();
+            openTrackFolder = false;
+            menuJump.reset();
+            revealActor.reset();
+            showTrackSearch = false;
+            trackSearch.Clear();
             TimelineGraph::Clear();
             drag = {};
         });
@@ -5161,9 +6284,10 @@ namespace IWXMVM::UI
 
         const auto frameStep = [](int direction) {
             return [direction] {
-                Seek(static_cast<std::int64_t>(Components::Playback::GetTimelineTick()) +
-                         direction * static_cast<std::int64_t>(GetFrameTicks()),
-                     false);
+                const auto tick = Components::Playback::GetTimelineTick();
+                const auto target = TimelineEditorial::AdjacentFrameTick(tick, DisplayFrameRate(), direction);
+                if (target != tick)
+                    Seek(target, false);
             };
         };
         Commands::Register({
@@ -5375,7 +6499,21 @@ namespace IWXMVM::UI
         });
 
         const auto nudge = [](int direction) {
-            return [direction] { TimelineSelection::MoveBy(direction * static_cast<std::int64_t>(GetFrameTicks())); };
+            return [direction] {
+                // Snap the earliest selected item to the adjacent frame; keep all relative offsets.
+                std::optional<std::uint32_t> first;
+                for (const auto& item : TimelineSelection::Get())
+                    if (const auto span = TimelineSelection::GetSpan(item);
+                        span && span->start >= 0 && span->start <= std::numeric_limits<std::uint32_t>::max())
+                    {
+                        const auto tick = static_cast<std::uint32_t>(span->start);
+                        if (!first || tick < *first) first = tick;
+                    }
+                if (!first) return;
+                const auto target = TimelineEditorial::AdjacentFrameTick(*first, DisplayFrameRate(), direction);
+                if (target != *first)
+                    TimelineSelection::MoveBy(static_cast<std::int64_t>(target) - *first);
+            };
         };
         const auto nothingSelected = []() -> std::optional<std::string> {
             if (TimelineSelection::Count() == 0)
@@ -5450,7 +6588,11 @@ namespace IWXMVM::UI
             .label = "Cut",
             .category = "Edit",
             .defaults = {ImGuiMod_Ctrl | ImGuiKey_X},
-            .unavailable = nothingSelected,
+            .unavailable = [nothingSelected]() -> std::optional<std::string> {
+                if (const auto nothing = nothingSelected()) return nothing;
+                if (TimelineSelection::HasLockedSelection()) return "Unlock the actor track to cut.";
+                return std::nullopt;
+            },
             .run =
                 [] {
                     TimelineSelection::Copy();
@@ -5481,6 +6623,9 @@ namespace IWXMVM::UI
                         Components::KeyframeSerializer::Read(*path);
                         LOG_INFO("Read keyframes from {}", path->string());
                         TimelineGraph::Refit();
+                        const auto report = Components::KeyframeSerializer::GetReadWarnings();
+                        if (report.total)
+                            openKeyReadWarnings = true;
                     }
                 },
             .keywords = "open load keyframes campath file",

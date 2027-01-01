@@ -36,6 +36,22 @@ namespace IWXMVM::Components::CaptureWatch
         return START_WAIT_MS + 2 * std::max<std::uint32_t>(step, 1) + 8;
     }
 
+    std::optional<std::uint32_t> GetT6PrerollSeek(std::uint32_t tick, std::uint32_t requested, bool seeking)
+    {
+        constexpr std::uint32_t prerollMs = 1000;
+        const auto preroll = requested > prerollMs ? requested - prerollMs : 0;
+        if (!seeking && tick >= preroll && tick <= requested)
+            return std::nullopt;
+        return preroll;
+    }
+
+    std::int32_t GetT6FrameStep(std::uint32_t frame, std::int32_t framerate)
+    {
+        const auto rate = std::clamp(framerate, 1, 1000);
+        const auto elapsed = static_cast<std::uint64_t>(frame) * 1000;
+        return static_cast<std::int32_t>((elapsed + 1000) / rate - elapsed / rate);
+    }
+
     Stop Advance(Watch& watch, std::uint32_t tick, std::uint32_t timelineEnd, std::uint32_t stallFrames)
     {
         // a frozen timeline is held a tick short of the end, see Playback::CalculatePlaybackDelta
@@ -57,6 +73,8 @@ namespace IWXMVM::Components::CaptureWatch
         {
             case Stop::DemoEnded:
                 return std::format("Capture stopped at the demo's end, {}", time);
+            case Stop::ReplayClosed:
+                return "Theater closed the replay. Any saved footage is partial.";
             case Stop::Stalled:
                 return std::format("Capture stopped at {}: the timeline didn't move for {} s", time, STALL_SECONDS);
             default:

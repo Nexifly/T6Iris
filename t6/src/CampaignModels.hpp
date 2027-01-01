@@ -44,7 +44,7 @@ namespace IWXMVM::T6::CampaignModels
     // The built models' textures: each image of the pack read from the game's archives (sp.ipak, base.ipak, ...: where they are), made a Direct3D texture, and
     // each surface's material made again from the game's own of its techset with those textures. Game's thread, after
     // Load. Returns a line for the log.
-    std::string GiveTextures(const Donors& donors, const std::filesystem::path& zoneFolder);
+    std::string GiveTextures(const Donors& donors, const std::filesystem::path& zoneFolder, bool dumpImages);
 
     // Whether the game's script strings or materials are new since the models were built or last refreshed (a film was
     // loaded again), and giving the models the bones' names as the game has them now and forgetting their materials,

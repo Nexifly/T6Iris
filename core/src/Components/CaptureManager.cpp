@@ -5,6 +5,7 @@
 #include "CaptureOutputDirectory.hpp"
 #include "CaptureFileName.hpp"
 #include "FFmpegLog.hpp"
+#include "Nexifly/Components/CapturePreflight.hpp"
 #include "TakeRecipe.hpp"
 #include "Components/Actors.hpp"
 #include "Components/CameraManager.hpp"
@@ -12,6 +13,7 @@
 #include "Components/RecordedSEModel.hpp"
 #include "Components/Props.hpp"
 #include "Components/ExternalPropPath.hpp"
+#include "Nexifly/Components/ImportedPropSolo.hpp"
 #include "Utilities/MathUtils.hpp"
 #include "ShotRanges.hpp"
 
@@ -116,19 +118,6 @@ namespace IWXMVM::Components
 
     namespace
     {
-        // The next take's folder: take0000, take0001, ... the first that isn't there
-        std::filesystem::path NextTakeDirectory(const std::filesystem::path& base)
-        {
-            std::error_code error;
-            for (int number = 0; number < 100000; ++number)
-            {
-                auto take = base / std::format("take{:04}", number);
-                if (!std::filesystem::exists(take, error))
-                    return take;
-            }
-            return base / "take";
-        }
-
         // An EXR stream's folder in a take: its number and name (1fullframeEXR, 6depthEXR), the number being its place in
         // the list of streams, as hlae-ae-tool's "6depthEXR" is the sixth of its author's
         std::string TakeStreamName(const Components::CaptureSettings& settings, std::size_t passIndex, std::size_t streamOrdinal)
@@ -170,6 +159,15 @@ namespace IWXMVM::Components
                     fov};
         }
 
+        // The pass count is the number of written stream images, not the number of output instants.
+        // Never publish a camera companion with a missing row or a half-written final multi-pass frame.
+        bool CameraMatchesFootage(std::int32_t writtenPasses, std::size_t streams, std::size_t cameraRows)
+        {
+            if (writtenPasses <= 0 || streams == 0) return false;
+            const auto written = static_cast<std::size_t>(writtenPasses);
+            return written % streams == 0 && written / streams == cameraRows;
+        }
+
         // HLAE's camera motion data (what mirv_camio writes, version 2): a header, then a row a frame. The header is
         // four lines and the rows follow at once, which is what the After Effects tool reads (it skips four lines, and
         // would take a fifth "DATA" line for a row and stop on it)
@@ -183,11 +181,12 @@ namespace IWXMVM::Components
             for (const auto& row : rows)
                 file << std::format("{:.6f} {:.6f} {:.6f} {:.6f} {:.6f} {:.6f} {:.6f} {:.6f}\n", row[0], row[1], row[2],
                                     row[3], row[4], row[5], row[6], row[7]);
+            file.close();
             return static_cast<bool>(file);
         }
     }  // namespace
 
-    std::string_view CaptureManager::GetOutputFormatLabel(OutputFormat outputFormat)
+    std::string_view CaptureManager::GetOutputFormatLabel(OutputFormat outputFormat) const
     {
         switch (outputFormat)
         {
@@ -353,8 +352,16 @@ namespace IWXMVM::Components
         // neither are the frames the game built before the capture or during the rewind (see OnFrameHandedOver)
         if (reportsFrameHandOver ? drawnFrame < 0 : Rewinding::IsRewinding() || holdingStart)
             return;
+        const auto game = Mod::GetGameInterface();
+        // T6's native End Film doesn't signal core's generic rewind path.
+        // Do not send a lobby frame to an active capture's encoder/sidecars.
+        if (game->GetGame() == Types::Game::T6 && !game->IsPlayingDemo())
+        {
+            StopEarly(CaptureWatch::Stop::ReplayClosed);
+            return;
+        }
         // nor those of a game's own seek (T6's theater plays on fast to the start tick)
-        if (Mod::GetGameInterface()->IsDemoSeeking())
+        if (game->IsDemoSeeking())
             return;
         // with the shutter, only the last of a recorded frame's frames (the others are blended into it, see D3D11)
         if (const auto role = GetShutterRole(); role && !role->last)
@@ -613,7 +620,7 @@ namespace IWXMVM::Components
         }
 
         // a take's camera: the view of each frame recorded, once (by the first of its passes)
-        if (takeActive && passIndex == 0)
+        if (takeActive && !takeMissingCamera && passIndex == 0)
         {
             if (const auto view = Tracking::GetView())
                 camSamples.push_back(CameraRow(static_cast<double>(camSamples.size()) /
@@ -621,9 +628,9 @@ namespace IWXMVM::Components
                                                *view));
             else
             {
-                static bool told = false;
-                if (!std::exchange(told, true))
-                    LOG_WARN("A take's camera: the game gave no view for a frame; the camera file skips such frames");
+                takeMissingCamera = true;
+                camSamples.clear();
+                LOG_WARN("No camera view for a recorded frame; keeping footage without camera.cam");
             }
         }
 
@@ -667,8 +674,15 @@ namespace IWXMVM::Components
     {
         const auto reason = CaptureWatch::Describe(stop, UI::Toasts::FormatTime(Playback::GetTimelineTick()));
         LOG_WARN("{0} (end tick {1})", reason, captureSettings.endTick);
-        StopCapture();
-        UI::Toasts::Show(reason);
+        // Capture settings can be restored by StopCapture on a one-stream re-record.
+        const bool reportT6grResult = stop == CaptureWatch::Stop::ReplayClosed &&
+            (captureSettings.saveCameraRecording || captureSettings.outputFormat == OutputFormat::T6Recording ||
+             SceneExport::Get().Active());
+        StopCapture(stop);
+        if (reportT6grResult)
+            PublishRecordingResult(reason);
+        else
+            UI::Toasts::Show(reason);
     }
 
     void CaptureManager::OnDemoEnd()
@@ -1157,7 +1171,7 @@ namespace IWXMVM::Components
         places.insert(places.end() - 1, game / "ffmpeg.exe");
         std::error_code error;
         for (const auto& place : places)
-            if (std::filesystem::exists(place, error))
+            if (std::filesystem::is_regular_file(place, error))
                 return place;
         return places.back();
     }
@@ -1264,7 +1278,7 @@ namespace IWXMVM::Components
             {
                 std::int32_t profile = 0;
                 const char* pixelFormat = nullptr;
-                switch (captureSettings.videoCodec.value())
+                switch (captureSettings.videoCodec.value_or(VideoCodec::Count))
                 {
                     case VideoCodec::Prores4444XQ:
                         profile = 5;
@@ -1287,19 +1301,18 @@ namespace IWXMVM::Components
                         pixelFormat = "yuv422p10le";
                         break;
                     default:
-                        profile = 4;
-                        pixelFormat = "yuv444p10le";
-                        LOG_ERROR("Unsupported video codec. Choosing default ({})",
-                                  static_cast<std::int32_t>(VideoCodec::Prores4444));
-                        break;
+                        throw std::runtime_error("Select a video codec.");
                 }
 
                 const auto stem = PassFileStem(captureSettings, passIndex, " ", streamOrdinal);
                 std::string filename = stem + ".mov";
                 auto i = 0;
-                while (std::filesystem::exists(outputDirectory / filename) ||
-                       std::filesystem::exists((outputDirectory / filename).replace_extension(".iris-take.json")))
+                for (;;)
                 {
+                    std::error_code error;
+                    const auto occupied = CapturePreflight::ExistingVideoOutput(outputDirectory / filename, error);
+                    if (error) throw std::filesystem::filesystem_error("Cannot check video output", outputDirectory / filename, error);
+                    if (occupied.empty()) break;
                     filename = std::format("{}({}).mov", stem, ++i);
                 }
 
@@ -1452,17 +1465,162 @@ namespace IWXMVM::Components
         return true;
     }
 
+    CapturePreflightReport CaptureManager::InspectCapture(bool inspectFolder, bool inspectConflicts) const
+    {
+        namespace Check = CapturePreflight;
+        const auto format = captureSettings.outputFormat;
+        const auto sceneOnly = captureSettings.sceneExport.enabled && captureSettings.sceneExport.only;
+        const auto sceneData = format == OutputFormat::T6Recording || sceneOnly;
+        const auto sequence = format == OutputFormat::ExrSequence || format == OutputFormat::PngSequence ||
+                              format == OutputFormat::ImageSequence;
+        const auto newDirectory = sceneData || sequence || captureSettings.hlaeTake || IsRerendering() ||
+            captureSettings.sceneExport.enabled || captureSettings.saveCameraRecording;
+        const auto ffmpeg = !sceneData && format != OutputFormat::ExrSequence;
+        const auto game = Mod::GetGameInterface();
+        CapturePreflightReport report;
+        report.needsOutputDirectory = newDirectory;
+        report.mode = sceneOnly ? "T6GR scene data" : std::string(GetOutputFormatLabel(format));
+        if (MultiPassEnabled()) report.mode += std::format(" / {} streams", captureSettings.passes.size());
+        if (captureSettings.hlaeTake && !sceneOnly) report.mode += " / HLAE take";
+        if (IsRerendering()) report.mode += " / re-record";
+        if (captureSettings.sceneExport.enabled && !sceneOnly) report.mode += " + T6GR scene data";
+        const auto block = [&](const char* reason) {
+            if (report.blocked.empty()) report.blocked = reason;
+        };
+        if (!game || game->GetGameState() != Types::GameState::InDemo)
+        {
+            report.range = "No replay loaded";
+            block("Load a replay before recording.");
+        }
+        else
+        {
+            switch (Check::InspectRange(captureSettings.startTick, captureSettings.endTick, Playback::GetTimelineEnd()))
+            {
+                case Check::RangeState::Ready:
+                    report.range = std::format("{} to {}", UI::Toasts::FormatTime(captureSettings.startTick),
+                                               UI::Toasts::FormatTime(captureSettings.endTick));
+                    break;
+                case Check::RangeState::Reversed:
+                    report.range = "Start must be before end";
+                    block("Set an ordered capture range.");
+                    break;
+                case Check::RangeState::BeyondEnd:
+                    report.range = "End exceeds the replay timeline";
+                    block("Move the capture end inside the replay timeline.");
+                    break;
+                case Check::RangeState::EndUnknown:
+                    report.range = "Range set; replay length not reported";
+                    break;
+            }
+        }
+        switch (ImportedPropSolo::Preview.BlockOutput())
+        {
+            case ImportedPropSolo::OutputBlock::SoloActive:
+                block("Exit imported model solo in Timeline before recording."); break;
+            case ImportedPropSolo::OutputBlock::FullFramePending:
+                block("Wait for the full scene to redraw before recording."); break;
+            default: break;
+        }
+        if (captureSettings.framerate <= 0) block("Choose a usable capture frame rate.");
+        if (!sceneData && captureSettings.outputFormat == OutputFormat::Video && !captureSettings.HasUsableVideoCodec())
+            block("Select a video codec.");
+        if (sceneData && game && game->GetGame() != Types::Game::T6)
+            block("T6GR recording requires Black Ops II.");
+        if (!sceneData && format == OutputFormat::ExrSequence && !IsD3D11())
+            block("This game's renderer does not support EXR recording.");
+        if (MultiPassEnabled() && IsD3D11() && game && game->GetPassSettleFrames() == 0)
+            block("Remove the streams: this game cannot record multi-pass capture yet.");
+        if (!inspectFolder) return report;
+
+        if (ffmpeg)
+        {
+            std::error_code error;
+            report.encoderMissing = !std::filesystem::is_regular_file(GetFFmpegPath(), error);
+            if (report.encoderMissing) block(Check::MissingEncoder);
+        }
+        const auto& root = PreferencesConfiguration::Get().captureOutputDirectory;
+        const auto folder = Check::InspectFolder(root);
+        if (folder.error)
+        {
+            report.folderBlocked = true;
+            report.folder = "Output folder unavailable (" + folder.error.message() + ")";
+            block("Choose an accessible output folder.");
+            return report;
+        }
+        const auto addsDirectory = folder.needsCreation || newDirectory;
+        const HANDLE handle = CreateFileW(folder.existing.c_str(),
+            addsDirectory ? FILE_ADD_SUBDIRECTORY : FILE_ADD_FILE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (handle == INVALID_HANDLE_VALUE)
+        {
+            report.folderBlocked = true;
+            report.folder = std::format("Output access not granted (Windows {})", GetLastError());
+            block("Choose an output location where Iris can create its next file or folder.");
+            return report;
+        }
+        CloseHandle(handle);
+        report.folder = folder.needsCreation ? "Folder can be created when recording starts"
+                      : addsDirectory ? "Can create a new take folder" : "Can create output files";
+        if (!inspectConflicts || sceneData || folder.needsCreation) return report;
+        if (format == OutputFormat::Video && !newDirectory)
+        {
+            // Read only the unsuffixed names. The writer selects the final free number when recording starts.
+            for (std::size_t i = 0; i < std::max<std::size_t>(captureSettings.passes.size(), 1); ++i)
+            {
+                const auto movie = folder.existing / (PassFileStem(captureSettings, i, " ", i) + ".mov");
+                std::error_code error;
+                const auto occupied = Check::ExistingVideoOutput(movie, error);
+                if (error)
+                {
+                    report.conflict = "Could not verify the next movie name. Recheck output before recording.";
+                    break;
+                }
+                if (!occupied.empty())
+                {
+                    report.conflict = std::format("{} already exists. Iris will use a numbered movie name.",
+                                                  PathUtils::ToUtf8(occupied.filename()));
+                    break;
+                }
+            }
+        }
+        if (!sequence) return report;
+        if (format == OutputFormat::ExrSequence && captureSettings.hlaeTake)
+        {
+            report.conflict = "HLAE EXR streams always use a new take folder.";
+            return report;
+        }
+
+        // Advisory only: old captures in the selected directory stay untouched. The writer always claims a fresh
+        // take folder below, regardless of the result or whether this bounded scan saw the whole directory.
+        const std::wstring_view extension = format == OutputFormat::ExrSequence ? L".exr" :
+                                            format == OutputFormat::PngSequence ? L".png" : L".tga";
+        std::vector<std::wstring> stems;
+        const auto streams = std::max<std::size_t>(captureSettings.passes.size(), 1);
+        for (std::size_t i = 0; i < streams; ++i)
+            stems.push_back(std::filesystem::path(PassFileStem(captureSettings, i, "_", IsRerendering() ? replayStreamIndex : i)).wstring());
+        const auto match = Check::InspectSequenceConflict(folder.existing, stems, extension);
+        if (!match.filename.empty())
+            report.conflict = std::format("Found {}. This recording will use a new take folder.",
+                                          PathUtils::ToUtf8(match.filename));
+        else
+            report.conflict = match.incomplete ? "Existing outputs were not fully scanned. A new take folder is required."
+                                               : "Sequences always use a new take folder; existing outputs stay unchanged.";
+        return report;
+    }
+
     void CaptureManager::StartCapture()
     {
         startRefusal.clear();
-        if (captureSettings.startTick >= captureSettings.endTick)
-        {
-            LOG_ERROR("Start tick must be less than end tick");
-            return;
-        }
-
         if (IsCapturing() || IsRestarting())
             return;
+        if (const auto report = InspectCapture(true); !report.blocked.empty())
+        {
+            startRefusal = report.blocked;
+            LOG_WARN("Capture preflight: {}", startRefusal);
+            UI::Toasts::Show(startRefusal);
+            return;
+        }
 
         const auto sceneOnly = captureSettings.sceneExport.enabled && captureSettings.sceneExport.only;
         const bool resizing = !sceneOnly && captureSettings.outputFormat != OutputFormat::T6Recording &&
@@ -1514,6 +1672,8 @@ namespace IWXMVM::Components
     void CaptureManager::OpenCapture()
     {
         reachedCaptureEnd = false;
+        activeFootageDirectory.clear();
+        firstFootageFiles.clear();
         recordingRecipe.reset();
         recordingRecipeFile.clear();
         // ensure output directory exists
@@ -1526,25 +1686,25 @@ namespace IWXMVM::Components
         // a take: a folder of its own for the files, and the camera of each frame kept for its .cam file
         captureDirectory = outputDirectory;
         const bool sceneOnly = captureSettings.sceneExport.enabled && captureSettings.sceneExport.only;
-        takeActive = !sceneOnly && captureSettings.hlaeTake;
+        const bool wantsHlaeTake = !sceneOnly && captureSettings.outputFormat != OutputFormat::T6Recording &&
+                                   captureSettings.hlaeTake;
+        takeMissingCamera = false;
+        takeActive = false;
         const bool combinedTake = !IsRerendering() && !sceneOnly && captureSettings.outputFormat != OutputFormat::T6Recording &&
             ((captureSettings.sceneExport.enabled && !captureSettings.sceneExport.only) ||
              captureSettings.saveCameraRecording);
         camSamples.clear();
-        if (takeActive)
+        if (wantsHlaeTake)
         {
-            captureDirectory = NextTakeDirectory(outputDirectory);
             std::error_code error;
-            const bool created = std::filesystem::create_directory(captureDirectory, error);
-            if (error || (combinedTake && !created))
+            const auto folder = CapturePreflight::ReserveHlaeFolder(outputDirectory, error);
+            if (error || folder.empty())
             {
                 takeActive = false;
-                if (combinedTake)
-                    throw std::filesystem::filesystem_error("Cannot reserve the combined take folder", captureDirectory,
-                        error ? error : std::make_error_code(std::errc::file_exists));
-                LOG_ERROR("Couldn't make the take's folder {}: {}", captureDirectory.string(), error.message());
-                captureDirectory = outputDirectory;
+                throw std::filesystem::filesystem_error("Cannot reserve a new HLAE take folder", outputDirectory, error);
             }
+            captureDirectory = folder;
+            takeActive = true;
         }
         else if (combinedTake)
         {
@@ -1555,8 +1715,16 @@ namespace IWXMVM::Components
             captureDirectory = folder;
         }
 
-        // skip to start tick
-        Playback::SeekTimeline(captureSettings.startTick, true);
+        const auto game = Mod::GetGameInterface();
+        if (game->GetGame() == Types::Game::T6 && !Playback::IsGameFrozen())
+        {
+            // Theater scrubbing can overshoot. Seek into the lead-in, then let the capture clock reach the in-point.
+            if (const auto seek = CaptureWatch::GetT6PrerollSeek(
+                    Playback::GetTimelineTick(), captureSettings.startTick, game->IsDemoSeeking()))
+                Playback::SeekTimeline(*seek, true);
+        }
+        else
+            Playback::SeekTimeline(captureSettings.startTick, true);
 
         capturedFrameCount = 0;
         firstFrameTick = lastFrameTick = -1;
@@ -1615,7 +1783,6 @@ namespace IWXMVM::Components
         };
         if (captureSettings.sceneExport.enabled && captureSettings.sceneExport.only)
         {
-            ffmpegNotFound = false;
             if (startSceneExport())
                 isCapturing.store(true);
             return;
@@ -1690,14 +1857,14 @@ namespace IWXMVM::Components
             StopCapture();
             return;
         }
-        if (!exr && !std::filesystem::exists(GetFFmpegPath()))
+        std::error_code encoderError;
+        if (!exr && !std::filesystem::is_regular_file(GetFFmpegPath(), encoderError))
         {
-            LOG_ERROR("ffmpeg is not present in the game directory");
-            ffmpegNotFound = true;
+            LOG_ERROR("{}", CapturePreflight::MissingEncoder);
+            UI::Toasts::Show(CapturePreflight::MissingEncoder);
             StopCapture();
             return;
         }
-        ffmpegNotFound = false;
 
         const bool imageSequence = exr || captureSettings.outputFormat == OutputFormat::ImageSequence ||
                                    captureSettings.outputFormat == OutputFormat::PngSequence;
@@ -1712,6 +1879,12 @@ namespace IWXMVM::Components
             return;
         }
 
+        activeFootageDirectory = pixelDirectory;
+        const auto addFirstSequenceFrame = [&](std::size_t index, std::string_view extension) {
+            const auto ordinal = IsRerendering() ? replayStreamIndex : index;
+            firstFootageFiles.push_back(pixelDirectory / std::format("{}_000001.{}",
+                PassFileStem(captureSettings, index, "_", ordinal), extension));
+        };
         // Remember the first actual video name (including a collision suffix), so its recipe stays beside it.
         std::filesystem::path firstVideo;
         if (exr)
@@ -1723,8 +1896,15 @@ namespace IWXMVM::Components
                 for (std::size_t i = 0; i < std::max<std::size_t>(captureSettings.passes.size(), 1); ++i)
                 {
                     std::error_code error;
-                    std::filesystem::create_directories(captureDirectory / TakeStreamName(captureSettings, i, IsRerendering() ? replayStreamIndex : i), error);
+                    const auto folder = captureDirectory / TakeStreamName(captureSettings, i, IsRerendering() ? replayStreamIndex : i);
+                    if (!std::filesystem::create_directory(folder, error))
+                        throw std::filesystem::filesystem_error("Cannot reserve a fresh EXR stream folder", folder,
+                            error ? error : std::make_error_code(std::errc::file_exists));
+                    firstFootageFiles.push_back(folder / "00000.exr");
                 }
+            else
+                for (std::size_t i = 0; i < exrFrames.size(); ++i)
+                    addFirstSequenceFrame(i, "exr");
             ExrSequence::Begin();
             exrActive = true;
             LOG_INFO("EXR capture: {} stream(s), written at {}, {}", std::max<std::size_t>(captureSettings.passes.size(), 1),
@@ -1735,6 +1915,10 @@ namespace IWXMVM::Components
             ffmpegLogs.assign(1, FFmpegLog::File(PathUtils::GetModPath(), 0));
             std::string ffmpegCommand =
                 GetFFmpegCommand(captureSettings, pixelDirectory, screenDimensions, 0, 0, firstVideo, ffmpegLogs[0]);
+            if (imageSequence)
+                addFirstSequenceFrame(0, captureSettings.outputFormat == OutputFormat::PngSequence ? "png" : "tga");
+            else
+                firstFootageFiles.push_back(firstVideo);
             LOG_DEBUG("ffmpeg command: {}", ffmpegCommand);
             // (in quotes as a whole: cmd /c takes off the first and last, keeping the program's and the file's own)
             pipe = _popen(ffmpegCommand.c_str(), "wb");
@@ -1757,6 +1941,10 @@ namespace IWXMVM::Components
                 ffmpegLogs.push_back(FFmpegLog::File(PathUtils::GetModPath(), stream));
                 std::string ffmpegCommand = GetFFmpegCommand(captureSettings, pixelDirectory, screenDimensions, i,
                                                             stream, video, ffmpegLogs.back());
+                if (imageSequence)
+                    addFirstSequenceFrame(i, captureSettings.outputFormat == OutputFormat::PngSequence ? "png" : "tga");
+                else
+                    firstFootageFiles.push_back(video);
                 if (i == 0)
                     firstVideo = std::move(video);
                 LOG_DEBUG("ffmpeg command: {}", ffmpegCommand);
@@ -1811,6 +1999,21 @@ namespace IWXMVM::Components
 
     void CaptureManager::StopCapture()
     {
+        StopCapture(CaptureWatch::Stop::None);
+    }
+
+    void CaptureManager::StopCapture(CaptureWatch::Stop reason)
+    {
+        const bool replayClosed = reason == CaptureWatch::Stop::ReplayClosed;
+        const bool completed = !replayClosed && isCapturing && reachedCaptureEnd;
+        std::filesystem::path completedDataFile;
+        std::filesystem::path sceneForBlender;
+        // A finished movie alone does not complete a take that also requested a scene or camera file.
+        const auto recordedStreams = MultiPassEnabled() ? captureSettings.passes.size() : std::size_t{1};
+        bool sceneFileComplete = !SceneExport::Get().Active();
+        const bool wantsCameraSidecar = !activeFootageDirectory.empty() && !IsRerendering() &&
+            captureSettings.saveCameraRecording && Mod::GetGameInterface()->GetGame() == Types::Game::T6;
+        bool cameraFileComplete = !wantsCameraSidecar;
         LOG_INFO("Stopped capture (wrote {0} frames)", capturedFrameCount);
         if (isCapturing && capturedFrameCount > 1 && firstFrameTick >= 0)
         {
@@ -1844,27 +2047,22 @@ namespace IWXMVM::Components
         isCapturing.store(false);
         try
         {
-            if (const auto result = SceneExport::Get().Finish())
+            if (const auto result = SceneExport::Get().Finish(!replayClosed))
             {
+                completedDataFile = result->path;
+                sceneFileComplete = result->frames > 0 &&
+                    CameraMatchesFootage(capturedFrameCount, recordedStreams, static_cast<std::size_t>(result->frames)) &&
+                    CapturePreflight::NonEmptyFile(result->path);
                 LOG_INFO("T6GR export: {}", result->path.string());
                 for (std::size_t i = 0; i < SceneObjectLabels.size(); ++i)
                     if (captureSettings.sceneExport.objects[i])
                         LOG_INFO("T6GR export samples: {} = {}", SceneObjectLabels[i], result->samples[i]);
-                UI::Toasts::Show("Saved animation.t6gr");
+                UI::Toasts::Show(sceneFileComplete ? "Saved animation.t6gr" :
+                    "T6GR scene and capture frames did not finish together.");
                 if (const auto mapId = Mod::GetGameInterface()->GetDvarText("mapname"); mapId && !mapId->empty())
                     std::ofstream(result->path.parent_path() / "map-id.txt") << *mapId << '\n';
-                if (captureSettings.blenderBuild.requested)
-                {
-                    try
-                    {
-                        captureSettings.blenderBuild.Launch(result->path);
-                    }
-                    catch (const std::exception& error)
-                    {
-                        LOG_ERROR("Blender build: {}", error.what());
-                        UI::Toasts::Show("T6GR saved. Could not start the Blender build.");
-                    }
-                }
+                if (sceneFileComplete && captureSettings.blenderBuild.requested)
+                    sceneForBlender = result->path;
             }
         }
         catch (const std::exception& ex)
@@ -1900,17 +2098,69 @@ namespace IWXMVM::Components
         closePipe(pipe, 0);
         for (std::size_t i = 0; i < captureSettings.passes.size(); ++i)
             closePipe(captureSettings.passes[i].pipe, i);
-        if (!cameraRecordingFile.empty())
+
+        // Finish every footage writer before publishing camera companions for its frames.
+        bool exrCompleted = true;
+        if (exrActive)
+        {
+            exrActive = false;
+            const auto result = ExrSequence::Finish();
+            exrCompleted = result.written > 0 && result.failed == 0;
+            if (exrCompleted)
+            {
+                // Stopping between passes can leave the final Beauty image without a matching Depth/Matte frame.
+                // Keep those images, but only publish a paired take when every pass has the same written length.
+                const bool aligned = !exrFrames.empty() && std::ranges::all_of(exrFrames, [&](auto count) {
+                    return count == exrFrames.front();
+                });
+                if (!aligned || static_cast<std::int64_t>(exrFrames.front()) *
+                                    static_cast<std::int64_t>(exrFrames.size()) != result.written)
+                {
+                    exrCompleted = false;
+                    LOG_WARN("EXR pass counts did not match the completed footage");
+                    UI::Toasts::Show("EXR images kept. The passes did not finish together.");
+                }
+            }
+            LOG_INFO("EXR capture: {} frame(s) written, {} failed", result.written, result.failed);
+            if (result.failed > 0)
+            {
+                LOG_ERROR("EXR capture: {}", result.firstError);
+                UI::Toasts::Show(std::format("{} EXR frame(s) couldn't be written ({})", result.failed,
+                                             result.firstError));
+            }
+        }
+
+        // A clean encoder exit is not enough to publish a paired take: the named movie
+        // or the ends of one of the image streams can be missing or empty. Data-only
+        // T6GR captures deliberately have no footage directory.
+        using Layout = CapturePreflight::FootageLayout;
+        const auto layout = captureSettings.outputFormat == OutputFormat::Video ? Layout::Movie :
+            captureSettings.outputFormat == OutputFormat::ExrSequence && takeActive ? Layout::HlaeExrSequence :
+            Layout::FlatSequence;
+        const bool filesPresent = activeFootageDirectory.empty() ||
+            CapturePreflight::FootageEndpointsPresent(firstFootageFiles, recordedStreams, capturedFrameCount, layout);
+        const bool footageCompleted = encoded && exrCompleted && filesPresent;
+        if (!replayClosed && encoded && exrCompleted && !filesPresent && capturedFrameCount > 0)
+            UI::Toasts::Show("Incomplete footage. The take was not published.");
+        if (!replayClosed && !cameraRecordingFile.empty())
         {
             if (!encoded)
                 PublishRecordingResult("T6GR was not saved: the footage encoder failed.");
+            else if (!exrCompleted)
+                PublishRecordingResult("T6GR was not saved: the EXR sequence did not finish.");
+            else if (!filesPresent)
+                PublishRecordingResult("T6GR was not saved: the footage files did not finish together.");
             else if (cameraFrames.empty())
                 PublishRecordingResult("T6GR was not saved: no camera frames were captured.");
+            else if (!CameraMatchesFootage(capturedFrameCount, recordedStreams, cameraFrames.size()))
+                PublishRecordingResult("T6GR was not saved: camera and stream frame counts do not match.");
             else
             {
                 try
                 {
                     const auto tracks = WriteCameraRecording(cameraRecordingFile, captureSettings.framerate, cameraFrames);
+                    cameraFileComplete = CapturePreflight::NonEmptyFile(cameraRecordingFile);
+                    completedDataFile = cameraRecordingFile;
                     std::string message = "Saved " + cameraRecordingFile.string() + "\nCamera frames: " +
                         std::to_string(cameraFrames.size()) + ". Imported character tracks: " + std::to_string(tracks) + ".";
                     if (!captureSettings.recordImportedCharacters)
@@ -1932,27 +2182,36 @@ namespace IWXMVM::Components
         if (!encoded)
             UI::Toasts::Show("FFmpeg could not finish the recording. Check the output folder and Iris log.");
 
-        if (exrActive)
-        {
-            exrActive = false;
-            const auto result = ExrSequence::Finish();
-            LOG_INFO("EXR capture: {} frame(s) written, {} failed", result.written, result.failed);
-            if (result.failed > 0)
-            {
-                LOG_ERROR("EXR capture: {}", result.firstError);
-                UI::Toasts::Show(std::format("{} EXR frame(s) couldn't be written ({})", result.failed,
-                                             result.firstError));
-            }
-        }
-
+        bool hlaeCameraCompleted = true;
         if (takeActive)
         {
             takeActive = false;
             std::error_code error;
-            if (camSamples.empty())
+            if (replayClosed)
             {
+                // Keep partial footage; do not publish a camera companion as a finished take.
+                hlaeCameraCompleted = false;
+            }
+            else if (takeMissingCamera)
+            {
+                hlaeCameraCompleted = false;
+                UI::Toasts::Show("Footage kept. A camera sample was missing, so camera.cam was not saved.");
+            }
+            else if (camSamples.empty())
+            {
+                hlaeCameraCompleted = false;
                 // (nothing was recorded: no folder left behind)
                 std::filesystem::remove(captureDirectory, error);
+            }
+            else if (!footageCompleted)
+            {
+                hlaeCameraCompleted = false;
+                UI::Toasts::Show("Camera data was not saved because the footage did not finish.");
+            }
+            else if (!CameraMatchesFootage(capturedFrameCount, recordedStreams, camSamples.size()))
+            {
+                hlaeCameraCompleted = false;
+                UI::Toasts::Show("Footage kept. The streams did not finish together, so camera.cam was not saved.");
             }
             else if (WriteCamFile(captureDirectory / "camera.cam", camSamples))
             {
@@ -1961,11 +2220,44 @@ namespace IWXMVM::Components
             }
             else
             {
+                hlaeCameraCompleted = false;
                 LOG_ERROR("Couldn't write the take's camera file in {}", captureDirectory.string());
                 UI::Toasts::Show("The take's camera file couldn't be written");
             }
             camSamples.clear();
         }
+
+        const bool takeComplete = !replayClosed && footageCompleted && hlaeCameraCompleted &&
+                                  sceneFileComplete && cameraFileComplete;
+        if (takeComplete && !sceneForBlender.empty())
+        {
+            try { captureSettings.blenderBuild.Launch(sceneForBlender); }
+            catch (const std::exception& error)
+            {
+                LOG_ERROR("Blender build: {}", error.what());
+                UI::Toasts::Show("T6GR saved. Could not start the Blender build.");
+            }
+        }
+        if (completed && takeComplete)
+        {
+            std::filesystem::path finished;
+            if (!activeFootageDirectory.empty())
+                finished = activeFootageDirectory;
+            else if (activeFootageDirectory.empty() && CapturePreflight::NonEmptyFile(completedDataFile))
+                finished = completedDataFile.parent_path();
+            if (!finished.empty())
+            {
+                std::error_code error;
+                const auto absolute = std::filesystem::absolute(finished, error);
+                if (!error)
+                {
+                    std::lock_guard lock(recordingResultMutex);
+                    lastOutputDirectory = absolute;
+                }
+            }
+        }
+        activeFootageDirectory.clear();
+        firstFootageFiles.clear();
 
         if (IsD3D11())
             D3D11::ReleaseFrameReading();
@@ -2004,7 +2296,7 @@ namespace IWXMVM::Components
         renderSizeChanged = false;
 
         RestoreTakeSettings();
-        if (recordingRecipe && reachedCaptureEnd && capturedFrameCount > 0 && encoded)
+        if (recordingRecipe && reachedCaptureEnd && capturedFrameCount > 0 && takeComplete)
         {
             try
             {

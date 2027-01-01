@@ -679,6 +679,13 @@ namespace IWXMVM::UI
                 {"view.layoutWatching", "Layout for watching (a big view)", Layout::Preset::Watching,
                  "splitters panel timeline small"},
             }};
+        Commands::Register({
+            .id = "view.layoutVegas",
+            .label = "Vegas timeline layout",
+            .category = "View",
+            .run = [] { Layout::Apply(LayoutMath::Sizes{28.f, 27.f, 34.f, true}); },
+            .keywords = "editing tracks wheel zoom splitters panel",
+        });
         for (const auto& [id, label, preset, keywords] : layouts)
         {
             Commands::Register({

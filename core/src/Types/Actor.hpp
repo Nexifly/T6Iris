@@ -1,10 +1,17 @@
 #pragma once
 #include <map>
 #include <array>
+#include <cmath>
 #include "Types/BoneCamera.hpp"
+#include "Nexifly/Types/MaterialUv.hpp"
 #include "Types/ScreenTrack.hpp"
+#include "Nexifly/Types/ImageSheet.hpp"
 #include "Types/Character.hpp"
+#include "Nexifly/Types/ClipTakeChoice.hpp"
 #include "Types/Particles.hpp"
+#include "Nexifly/Components/ClipRateCurve.hpp"
+#include "Nexifly/Components/FaceChannelLogic.hpp"
+#include "Nexifly/Components/ActorBlink.hpp"
 
 namespace IWXMVM::Types
 {
@@ -121,6 +128,7 @@ namespace IWXMVM::Types
             std::string source;       // "Multiplayer", or the display name of the pack it came from
             std::uint32_t bones = 0;  // how many it has
             bool facePaint = false;   // it has a face the game can paint (the campaign's heads too, on a map that can)
+            bool proceduralBlink = false; // the selected native rig supplies eyelids T6Iris can carry
         };
 
         struct Pack
@@ -128,6 +136,9 @@ namespace IWXMVM::Types
             std::string name;  // the zone, e.g. vorkuta
             std::string displayName;
             std::string group;  // Campaign or Zombies; for a multiplayer map who fights on it ("SEALs vs SDC")
+            // the character picker lists its characters under a heading that opens and closes, closed until opened
+            // (a game with many levels, such as BO2's maps)
+            bool collapsible = false;
         };
 
         struct Animation
@@ -163,6 +174,7 @@ namespace IWXMVM::Types
 
         std::vector<Model> models;
         std::vector<Animation> animations;  // sorted by name
+        FaceChannelLogic::ClipRigIndex faceRigIndex;  // clip-specific facial joint names, where known
         // What an effect looks like, for the effect browser's icons: what its main element is, and for a sprite or a
         // decal the picture it draws, its material's colour map (where the game keeps the image's texture, as a
         // camo's: null until it loads, and something else in its place till then), the part of it the first frame
@@ -332,6 +344,13 @@ namespace IWXMVM::Types
         ActorAnchor anchor = ActorAnchor::Time;
         std::int32_t anchorOffset = 0;
         std::uint32_t anchorPoint = 0;
+        // Dormant source options belong to this authored clip, not a temporary actor/clip ID.
+        std::vector<ClipTakeChoice> alternateTakes;
+        // Editable source rates on authored Face clips only. Body/root motion remains scalar.
+        std::vector<ClipClock::RatePoint> faceRatePoints;
+        bool smoothFaceBlend = false;  // authored Face fade-in only; old scenes use a linear fade
+        std::uint8_t bodyBlendEase = 0; // % of smooth easing mixed into a body clip's linear fade
+        std::uint8_t faceStrength = 100; // non-destructive strength of an authored Face expression
 
         std::uint32_t End() const
         {
@@ -680,9 +699,33 @@ namespace IWXMVM::Types
         bool operator==(const ActorLight&) const = default;
     };
 
-    // A model of the map placed in the scene on its own, not on an actor: an actor of
-    // no models whose position is where it stands, turned (with the actor's yaw) as the game turns a script model. Its
-    // position and turn can have keys (Components::PropLogic).
+    struct BakedPropPose
+    {
+        glm::vec3 angles{0.0f};
+        float scale = 1.0f;
+
+        bool operator==(const BakedPropPose&) const = default;
+    };
+
+    struct BakedPropSource
+    {
+        std::string world;
+        std::uint32_t index = 0;
+        std::string model;
+        glm::vec3 position{0.0f};
+        std::optional<BakedPropPose> originalPose;
+        // Map-local static draw index. Zero is a valid instance.
+        std::optional<std::uint32_t> parentIndex;
+
+        bool Matches(const BakedPropSource& other) const
+        {
+            return world == other.world && index == other.index && model == other.model && position == other.position;
+        }
+
+        bool operator==(const BakedPropSource&) const = default;
+    };
+
+    // A scene model that uses the actor's position and yaw. Its Position and Turn can have keys.
     struct ActorPlacedProp
     {
         std::uint32_t id = 0;  // its keys are filed under this, which stays across saves as an actor's id doesn't
@@ -699,6 +742,7 @@ namespace IWXMVM::Types
         // an actor, as a lens flare can): its place then, moved by imageOffset.
         static constexpr float IMAGE_WIDTH = 64.0f;
         std::string image;
+        std::optional<ImageSheet::Layout> imageSheet;  // evenly packed, left to right, top to bottom
         float imageOpacity = 1.0f;
         float imageBrightness = 1.0f;
         bool imageFacesCamera = false;
@@ -724,6 +768,33 @@ namespace IWXMVM::Types
 
         std::string clipRig, baseClip, upperClip;
         std::map<std::string, std::string> materialTextures;
+        std::map<std::string, float> materialOpacity;
+        std::map<std::string, std::pair<std::string, float>> materialNormals;
+
+        MaterialUv::Overrides materialUv;
+
+        // A stock map instance replaced by this timeline prop while its bar is active.
+        std::optional<BakedPropSource> replacesMapProp;
+        // Model-local source semantic and image name -> resident donor material.
+        std::map<std::string, std::string> stockImages;
+        std::string note;  // editor-only shot note, never used for runtime identity or placement
+
+        // The rotate handles' model-local offset. This metadata does not translate a mesh on its own.
+        static constexpr float MAX_GIZMO_PIVOT = 131072.0f;
+        glm::vec3 rotationPivot{0.0f};
+        static bool ValidGizmoPivot(glm::vec3 p)
+        {
+            for (int i = 0; i < 3; ++i)
+                if (!std::isfinite(p[i]) || std::abs(p[i]) > MAX_GIZMO_PIVOT)
+                    return false;
+            return true;
+        }
+
+        // Independent translation tracks are opt-in; stock replacements and image props stay native.
+        bool separatePosition = false;
+
+        bool SupportsSeparatePosition() const { return !replacesMapProp && !IsImage(); }
+        bool UsesSeparatePosition() const { return separatePosition && SupportsSeparatePosition(); }
 
         bool operator==(const ActorPlacedProp&) const = default;
     };
@@ -755,6 +826,7 @@ namespace IWXMVM::Types
         // with Locomotion Auto its path starts, turns at its corners and stops with them (see TransitionLogic)
         bool autoTransitions = false;
         ActorFace face = ActorFace::Off;
+        ActorBlink::Settings blink;
         // the Face row's clips of animations of the face alone, sorted by start: while one plays it is the face,
         // over what Face Auto does
         std::vector<ActorClip> faceClips;
@@ -818,6 +890,8 @@ namespace IWXMVM::Types
         std::optional<ActorMortar> mortar;          // the Mortar Team's; none for others
 
         std::string lowerBodyAnimation;  // optional loop for legs during locomotion and torso clips
+
+        std::string timelineFolder;  // editor organization only: one name within the native track type
 
         bool operator==(const Actor&) const = default;
     };

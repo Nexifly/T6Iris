@@ -43,6 +43,12 @@ namespace IWXMVM::UI::DemoLoadLogic
         bool waitingForLobby = false;
     };
 
+    // Update sets sent before the frame draws; Send actually hands off the file after drawing.
+    inline bool CanDescribeAcceptedMap(const Load& load, bool sendNow, bool waitingForLobby)
+    {
+        return load.sent.has_value() && !sendNow && !waitingForLobby;
+    }
+
     enum class Outcome
     {
         Waiting,

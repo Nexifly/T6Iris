@@ -40,6 +40,7 @@ namespace IWXMVM::Components
         struct Result
         {
             std::filesystem::path path;
+            int frames;
             std::array<std::uint64_t, static_cast<std::size_t>(SceneObject::Count)> samples;
         };
         struct Sprite
@@ -204,7 +205,7 @@ namespace IWXMVM::Components
             return true;
         }
 
-        std::optional<Result> Finish()
+        std::optional<Result> Finish(bool publishOutput = true)
         {
             if (!active)
                 return std::nullopt;
@@ -221,12 +222,12 @@ namespace IWXMVM::Components
             const bool hadSprites = spriteOutput.is_open();
             if (hadSprites)
                 spriteOutput.close();
-            writer.Finish();
-            if (writer.FrameCount() == 0)
+            writer.Finish(publishOutput);
+            if (!publishOutput || writer.FrameCount() == 0)
                 return std::nullopt;
             if (hadSprites && spriteOutput)
                 std::filesystem::rename(destination / "fx-sprites.jsonl.partial", destination / "fx-sprites.jsonl");
-            return Result{destination / "animation.t6gr", samples};
+            return Result{destination / "animation.t6gr", writer.FrameCount(), samples};
         }
 
         bool Active() const { return active; }

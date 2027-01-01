@@ -47,13 +47,13 @@ namespace IWXMVM::Components::Markers
         return it != markers.end() ? std::optional(*it) : std::nullopt;
     }
 
-    std::uint32_t Add(std::uint32_t tick, std::string name)
+    std::uint32_t Add(std::uint32_t tick, std::string name, Category category)
     {
         auto before = markers;
         const auto id = nextId++;
         if (name.empty())
             name = std::format("Marker {}", markers.size() + 1);
-        markers.push_back({id, tick, std::move(name)});
+        markers.push_back({id, tick, std::move(name), category});
         Changed(std::move(before), "add marker");
         return id;
     }
@@ -74,6 +74,15 @@ namespace IWXMVM::Components::Markers
         if (const auto it = std::ranges::find(markers, id, &Marker::id); it != markers.end())
             it->name = std::move(name);
         Changed(std::move(before), "rename marker");
+    }
+
+    void SetCategory(std::span<const std::uint32_t> ids, Category category)
+    {
+        auto before = markers;
+        for (auto& marker : markers)
+            if (std::ranges::find(ids, marker.id) != ids.end()) marker.category = category;
+        if (before != markers)
+            Changed(std::move(before), "color timeline markers");
     }
 
     void SetTick(std::uint32_t id, std::uint32_t tick)

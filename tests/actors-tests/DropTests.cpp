@@ -431,7 +431,8 @@ TEST("props: a bar is a tenth of a second at least, and a scale stays sane")
 
 TEST("props: a prop's name is its model's without its prefixes")
 {
-    CHECK(ActorLogic::GetPropBaseName("p_rus_chair_metal") == "Chair metal");
-    CHECK(ActorLogic::GetPropBaseName("t5_veh_jet_f4_gearup") == "Veh jet f4 gearup");
+    // 1.4.4 title-cases each word, and a killstreak model keeps the killstreak's name.
+    CHECK(ActorLogic::GetPropBaseName("p_rus_chair_metal") == "Chair Metal");
+    CHECK(ActorLogic::GetPropBaseName("t5_veh_jet_f4_gearup") == "Napalm Strike");
     CHECK(ActorLogic::GetPropBaseName("barrel") == "Barrel");
 }

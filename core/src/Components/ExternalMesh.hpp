@@ -25,6 +25,7 @@ namespace IWXMVM::Components::ExternalMesh
         glm::vec3 diffuse{1.0f};
         float opacity = 1.0f;
         std::filesystem::path diffuseTexture;
+        std::filesystem::path normalTexture; // explicit tangent-space RGB map, not a grayscale height or packed specular map
     };
 
     struct BindTransform

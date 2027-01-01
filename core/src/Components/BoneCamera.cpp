@@ -1,5 +1,6 @@
 #include "StdInclude.hpp"
 #include "BoneCamera.hpp"
+#include "Nexifly/Components/BoneLensLink.hpp"
 
 #include "Mod.hpp"
 #include "Events.hpp"
@@ -252,8 +253,15 @@ namespace IWXMVM::Components
 
     void BoneCamera::Update()
     {
-        const auto target = Mod::GetGameInterface()->GetTargetBone(settings.target, settings.bone);
-        fov = settings.fov;
+        auto* game = Mod::GetGameInterface();
+        const auto target = game->GetTargetBone(settings.target, settings.bone);
+        const bool t6 = game->GetGame() == Types::Game::T6;
+        std::optional<float> dollyFov;
+        if (t6 && settings.matchDollyFov)
+            if (const auto pose = KeyframeManager::Get().EvaluateCampath(Playback::GetTimelineTick()))
+                dollyFov = pose->fov;
+        const auto linkedFov = BoneLensLink::Source(t6, settings.matchDollyFov, dollyFov);
+        fov = linkedFov.value_or(settings.fov);
         if (!target)
             return;
 
@@ -263,6 +271,7 @@ namespace IWXMVM::Components
                                                    BoneCameraLogic::MakeFrame(target->origin, target->yaw), settings);
         position = placed.position;
         rotation = placed.angles;
-        fov = settings.fov;
+        // Keep input/keyed edits directed at the authored fallback, not at the Dolly path.
+        fov = linkedFov.value_or(settings.fov);
     }
 }  // namespace IWXMVM::Components

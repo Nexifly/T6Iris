@@ -14,6 +14,8 @@ namespace IWXMVM::Components::CaptureWatch
     // framerate, each pass a frame of its own (only the first pass's frame moves the timeline)
     std::uint32_t GetStallFrames(std::int32_t framerate, std::size_t passes);
     bool IsWithinStartFrame(std::uint32_t tick, std::uint32_t requested, std::int32_t framerate);
+    std::optional<std::uint32_t> GetT6PrerollSeek(std::uint32_t tick, std::uint32_t requested, bool seeking);
+    std::int32_t GetT6FrameStep(std::uint32_t frame, std::int32_t framerate);
 
     // The first frame a BO2 capture writes, against the tick it was asked to start at. The theater's seek lands near
     // its target, not on it (from 4 ms before to 11 ms after, seen in a log), while a capture at 1000 fps has its frames
@@ -54,6 +56,7 @@ namespace IWXMVM::Components::CaptureWatch
         None,
         DemoEnded,  // the timeline is at the demo's end, or the demo read its end (and rewinds)
         Stalled,    // the timeline didn't move for STALL_SECONDS of video
+        ReplayClosed,  // native Theater closed the replay before the capture stopped
     };
 
     // A frame written at a timeline tick, the timeline ending at timelineEnd: whether the capture stops there

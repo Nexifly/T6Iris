@@ -157,6 +157,24 @@ namespace IWXMVM::FilmSummaryLogic
         bool failed = false;
     };
 
+    // The second string in a version-13 summary is the recorded map ID, not
+    // its localized name or the filename. Just read the leading metadata here.
+    inline std::optional<std::string> ReadMap(std::span<const std::uint8_t> bytes)
+    {
+        Reader reader(bytes);
+        if (reader.U32() != VERSION) return std::nullopt;
+        const auto start = reader.U32();
+        const auto end = reader.U32();
+        const auto listed = reader.U32();
+        if (reader.Failed() || end <= start || listed > MAX_SHORT_LIST) return std::nullopt;
+        for (std::uint32_t i = 0; i < listed && !reader.Failed(); ++i)
+            reader.U32();
+        reader.String();  // game type
+        auto map = reader.String();
+        if (reader.Failed() || map.empty()) return std::nullopt;
+        return map;
+    }
+
     // a film's summary, as the game reads it; none for one that doesn't read as it
     inline std::optional<Summary> Read(std::span<const std::uint8_t> bytes)
     {

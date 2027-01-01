@@ -9,4 +9,5 @@ namespace IWXMVM::Components::ProjectEffects
 {
     nlohmann::json Write();
     void Read(const nlohmann::json& effects);
+    void ResetForReplay();
 }  // namespace IWXMVM::Components::ProjectEffects

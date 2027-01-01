@@ -2,6 +2,7 @@
 #include "Configuration.hpp"
 
 #include <mutex>
+#include "Nexifly/UI/PropLayoutPresets.hpp"
 
 #include "Utilities/PathUtils.hpp"
 #include "InputConfiguration.hpp"
@@ -141,6 +142,30 @@ namespace IWXMVM
             LOG_ERROR("Could not save config: {}", e.what());
             return false;
         }
+    }
+
+    bool Configuration::ReadPropLayoutPresets(nlohmann::json& snapshot)
+    {
+        try
+        {
+            const auto folder=GetUserConfigPath().parent_path();
+            const SavedLayoutsLock lock(folder);
+            snapshot=UI::PropLayoutPresets::ReadFile(folder / "prop-layout-presets.json");
+            return true;
+        }
+        catch (const std::exception& e) { LOG_ERROR("Could not read prop layout presets: {}",e.what()); return false; }
+    }
+
+    const char* Configuration::CommitPropLayoutPreset(nlohmann::json& snapshot,const std::string& name,
+                                                       const std::optional<nlohmann::json>& value)
+    {
+        try
+        {
+            const auto folder=GetUserConfigPath().parent_path();
+            const SavedLayoutsLock lock(folder);
+            return UI::PropLayoutPresets::CommitFile(folder/"prop-layout-presets.json",snapshot,name,value,WriteJson);
+        }
+        catch (const std::exception& e) { LOG_ERROR("Could not save prop layout preset: {}",e.what()); return "Preset was not saved."; }
     }
 
     bool Configuration::ReloadSavedLayouts()

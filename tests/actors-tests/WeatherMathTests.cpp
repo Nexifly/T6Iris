@@ -243,7 +243,7 @@ TEST("the constants are as big as the shader's constant buffer wants: a whole nu
 {
     CHECK(sizeof(Constants) % 16 == 0);
     // (the shader's cbuffer, counted in 16-byte registers: see weather.hlsl; tools/weather-preview checks it exactly)
-    CHECK(sizeof(Constants) / 16 == 109);
+    CHECK(sizeof(Constants) / 16 == 113);
 }
 
 TEST("the glass is dry unless there is rain on the lens")

@@ -61,6 +61,10 @@ namespace IWXMVM::D3D11::WeatherMath
         float flashDir[4];
         float boltPlane[4];
         float boltSeg[BOLT_SEGMENTS][4];
+        float dryCenter[4];
+        float dryHalfSize[4];
+        float roofBounds[4];
+        float roofScale[4];
     };
     static_assert(sizeof(Constants) % 16 == 0);
 

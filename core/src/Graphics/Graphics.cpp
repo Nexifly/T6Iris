@@ -23,10 +23,12 @@
 #include "Renderer.hpp"
 #include "Types/Vertex.hpp"
 #include "Utilities/MathUtils.hpp"
+#include "Nexifly/Components/PropAssemblyScene.hpp"
 #include "UI/Components/GameView.hpp"
 #include "UI/ActorActions.hpp"
 #include "UI/GaitColors.hpp"
 #include "UI/Theme.hpp"
+#include "Nexifly/UI/SceneEditorTools.hpp"
 
 #include "imgui_internal.h"
 
@@ -913,7 +915,8 @@ namespace IWXMVM::GFX
         float best = 8.0f;
         for (const auto& actor : Components::Actors::GetActors())
         {
-            if (actor.id == selected || actor.hidden || actor.movement != Types::ActorMovement::Path)
+            if (actor.id == selected || actor.hidden || actor.movement != Types::ActorMovement::Path ||
+                !UI::SceneEditorTools::AllowsViewportPick(actor.id))
                 continue;
             for (std::size_t i = 0; i < actor.path.size(); ++i)
                 if (const auto screen = GFX::WorldToScreen(actor.path[i] + LIFT);
@@ -1185,6 +1188,37 @@ namespace IWXMVM::GFX
         const auto actor = selected ? Components::Actors::GetActor(*selected) : std::nullopt;
         if (!actor || !actor->placedProp || actor->hidden)
             return;
+        if (actor->placedProp->UsesSeparatePosition())
+        {
+            const auto keys = Components::Props::ReadKeys(actor->placedProp->id);
+            std::vector<std::uint32_t> ticks;
+            for (const auto channel : Components::PropLogic::POSITION_AXES)
+                for (const auto& key : keys[static_cast<std::size_t>(channel)])
+                    ticks.push_back(key.tick);
+            std::ranges::sort(ticks);
+            ticks.erase(std::unique(ticks.begin(), ticks.end()), ticks.end());
+            if (ticks.size() < 2) return;
+            // Use the same evaluator as playback, with a bounded overlay budget.
+            constexpr std::size_t MaxDots = 96, SamplesPerSpan = 8;
+            const auto stride = (ticks.size() + MaxDots - 1) / MaxDots;
+            const auto values = Components::PropLogic::PreparePositionSamples(keys);
+            const auto sample = [&](double t) {
+                return Components::PropLogic::EvaluateSeparatePosition(actor->position, keys, t, &values);
+            };
+            std::vector<glm::vec3> path;
+            path.reserve((MaxDots + 1) * SamplesPerSpan);
+            for (std::size_t i = 0; i + 1 < ticks.size(); i += stride)
+            {
+                DrawPoint(sample(ticks[i]), KEY_DOT_COLOR, true, 5.0f);
+                const auto next = ticks[std::min(ticks.size() - 1, i + stride)];
+                for (std::size_t j = 0; j < SamplesPerSpan; ++j)
+                    path.push_back(sample(std::lerp(double(ticks[i]), double(next), double(j) / SamplesPerSpan)));
+            }
+            path.push_back(sample(ticks.back()));
+            DrawPoint(path.back(), KEY_DOT_COLOR, true, 5.0f);
+            DrawLines(lightLines, {path}, D3DCOLOR_COLORVALUE(1, 1, 1, 0.8f), 1.0f, LineDepth::Faint);
+            return;
+        }
         const auto& keys = Components::KeyframeManager::Get().GetKeyframes(
             Components::Props::GetProperty(actor->placedProp->id, Components::PropLogic::Channel::Position));
         if (keys.size() < 2)
@@ -1444,30 +1478,46 @@ namespace IWXMVM::GFX
 
     void GraphicsManager::DrawPropGizmo(Types::Actor& actor)
     {
-        // (its turn on all three axes, as the game turns a script model: yaw, then pitch, then roll)
-        const auto keyed = Components::Props::WithKeyedPlacementNow(actor, Components::Playback::GetTimelineTick());
-        const auto& prop = *keyed.placedProp;
-        auto position = keyed.position;
-        glm::vec3 turn(prop.pitch, keyed.yaw, prop.roll);
-        const auto keyedTurn = turn;
-        const auto scale = GetActorGizmoScale(position);
-        const auto translate = glm::translate(position);
-        if (gizmoMode == GizmoMode::Rotate)
+        const auto frameTick = Components::Playback::GetTimelineTick();
+        auto keyed = Components::Props::WithKeyedPlacementNow(actor, frameTick);
+        // Most props are independent: do not copy all actors on the legacy render path for them.
+        const auto& source = keyed.placedProp->replacesMapProp;
+        const auto frame = Components::PropAssemblyScene::MakeGizmoFrame(
+            keyed, source && source->parentIndex ? Components::Actors::GetActors() : std::vector<Types::Actor>{},
+            Components::Playback::GetActorTick(), frameTick, Components::Props::WithKeyedPlacementNow);
+        if (!frame)
+            return;
+        auto position = frame->position, turn = frame->turn;
+        const bool rotating = gizmoMode == GizmoMode::Rotate;
+        const auto pivot = rotating ? Components::PropAssemblyScene::GizmoPivot(*frame, keyed) : std::nullopt;
+        const auto center = pivot.value_or(position);
+        const auto scale = GetActorGizmoScale(center);
+        const auto translate = glm::translate(center);
+        if (rotating)
+        {
+            const bool wasHeld = heldAxis.has_value();
             DrawRotationGizmo(turn, translate, scale);
+            // A press selects the ring; a still mouse must not key an Euler round-trip.
+            if (!wasHeld || (ImGui::GetIO().MouseDelta.x == 0.f && ImGui::GetIO().MouseDelta.y == 0.f))
+                return;
+        }
         else
         {
             const auto rotate = glm::eulerAngleZYX(glm::radians(turn.y), glm::radians(turn.x), glm::radians(turn.z));
             DrawTranslationGizmo(position, translate,
                                  gizmoMode == GizmoMode::TranslateLocal ? rotate : glm::identity<glm::mat4>(), scale);
         }
-        if (position == keyed.position && turn == keyedTurn)
-            return;
-        auto placed = keyed;
-        placed.position = position;
-        placed.yaw = turn.y;
-        placed.placedProp->pitch = turn.x;
-        placed.placedProp->roll = turn.z;
-        UI::ActorActions::MoveProp(actor, placed, "move " + actor.name);
+        if (pivot)
+        {
+            if (Components::Props::MixedTransformKeys(*keyed.placedProp))
+                return; // A pose edit must not overwrite the base of just one animated channel.
+            const auto origin = Components::PropAssemblyScene::OriginForGizmoTurn(*frame, keyed, *pivot, turn);
+            if (!origin)
+                return;
+            position = *origin;
+        }
+        if (Components::PropAssemblyScene::ApplyGizmo(*frame, position, turn, keyed))
+            UI::ActorActions::MoveProp(actor, keyed, "move " + actor.name);
     }
 
     // The campath as the camera goes along it, a point every 20 units
@@ -1628,14 +1678,17 @@ namespace IWXMVM::GFX
             return;
 
         objectHoveredThisFrame = false;
-        mouseOverView = IsMouseOverGameView();
+        const bool cameraOwnsPointer = UI::UIManager::Get().IsFlying();
+        mouseOverView = !cameraOwnsPointer && IsMouseOverGameView();
+        if (cameraOwnsPointer)
+            heldAxis.reset();
         // the button let go ends a drag (and counts as on something, so the release doesn't put the gizmo away)
         const bool releasedAxis = heldAxis && !ImGui::IsMouseDown(ImGuiMouseButton_Left);
         if (releasedAxis)
         {
             objectHoveredThisFrame = true;
             // A quick drag can deliver its final movement and release in the same frame.
-            if (!heldAxis->rotationAxis)
+            if (!heldAxis->rotationAxis && !heldAxis->lightDrag)
                 heldAxis.reset();
         }
         const bool wasShown = gizmoShown;
@@ -1756,6 +1809,11 @@ namespace IWXMVM::GFX
         const auto mouseForLights = glm::vec2(ImGui::GetIO().MousePos.x, ImGui::GetIO().MousePos.y);
         const auto timelineTick = Components::Playback::GetTimelineTick();
         const auto selectedActor = Components::Actors::GetSelected();
+        if (heldAxis && heldAxis->lightDrag &&
+            (selectedActor != heldAxis->lightDrag->owner || gizmoTarget != GizmoTarget::Actor))
+            heldAxis.reset();
+        if (UI::SceneEditorTools::viewportSelectionLock != selectedActor)
+            UI::SceneEditorTools::viewportSelectionLock.reset();
         // the handle or ring of shapes nearest the mouse, within 8 px on the screen
         const auto pickShape = [&](const std::array<std::vector<glm::vec3>, 3>& shapes,
                                    float within = 8.0f) -> std::optional<int> {
@@ -1918,7 +1976,8 @@ namespace IWXMVM::GFX
                 drawList->AddCircleFilled(at, 6.0f, withAlpha(actor.light->color, 1.0f));
                 drawList->AddCircle(at, 7.0f, withAlpha(color, 1.0f), 0, selected || hovered ? 2.0f : 1.0f);
             }
-            if (hovered && !selected && Input::KeyDown(ImGuiKey_MouseLeft))
+            if (hovered && !selected && Input::KeyDown(ImGuiKey_MouseLeft) &&
+                UI::SceneEditorTools::AllowsViewportPick(actor.id))
             {
                 Components::Actors::Select(actor.id);
                 gizmoTarget = GizmoTarget::Actor;
@@ -1935,13 +1994,15 @@ namespace IWXMVM::GFX
             gizmoShown = true;
             const bool turning = gizmoMode == GizmoMode::Rotate && spot;
             const auto yawAxes = glm::mat3(glm::eulerAngleZYX(glm::radians(keyed.yaw), 0.0f, 0.0f));
+            const auto localAxes = glm::mat3(glm::eulerAngleZYX(glm::radians(keyed.yaw),
+                                                                glm::radians(keyed.light->pitch), 0.0f));
             std::array<glm::vec3, 3> axes{};
             for (int i = 0; i < 3; ++i)
             {
                 axes[i] = glm::vec3(0.0f);
                 axes[i][i] = 1.0f;
-                if (gizmoMode == GizmoMode::TranslateLocal)
-                    axes[i] = yawAxes[i];
+                if (spot && gizmoMode == GizmoMode::TranslateLocal)
+                    axes[i] = localAxes[i];
             }
             std::array<std::vector<glm::vec3>, 3> shapes;
             const auto makeShapes = [&](glm::vec3 at) {
@@ -1957,7 +2018,7 @@ namespace IWXMVM::GFX
                     if (i == 2)
                         continue;
                     const auto normal = i == 0 ? glm::vec3(0.0f, 0.0f, 1.0f) : yawAxes[1];
-                    const auto b = i == 0 ? yawAxes[0] : yawAxes[0];
+                    const auto b = yawAxes[0];
                     const auto c = glm::cross(normal, b);
                     for (int k = 0; k <= 48; ++k)
                     {
@@ -1967,43 +2028,55 @@ namespace IWXMVM::GFX
                 }
             };
             makeShapes(placed.position);
-            const auto hoveredHandle = !heldAxis && mouseOverView ? pickShape(shapes) : std::nullopt;
+            const auto hoveredHandle = !heldAxis && mouseOverView ? pickShape(shapes, turning ? 14.0f : 8.0f) : std::nullopt;
             objectHoveredThisFrame |= hoveredHandle.has_value();
             bool grabbed = false;
             auto gizmoAt = placed.position;
             if (hoveredHandle && Input::KeyDown(ImGuiKey_MouseLeft))
             {
-                heldAxis.emplace(TranslationGizmoData{*hoveredHandle, glm::vec3{}});
+                const auto i = *hoveredHandle;
+                heldAxis.emplace(TranslationGizmoData{i, glm::vec3{}});
                 heldAxis->grabbedAt = placed.position;
+                const auto eyeOffset = GetFrameView().position - placed.position;
+                const auto side = (i + 1) % 3, up = (i + 2) % 3;
+                const auto plane = std::abs(glm::dot(axes[side], eyeOffset)) > std::abs(glm::dot(axes[up], eyeOffset))
+                                       ? axes[side] : axes[up];
+                const auto axis = turning ? (i == 0 ? glm::vec3(0, 0, 1) : yawAxes[1]) : axes[i];
+                heldAxis->lightDrag.emplace(TranslationGizmoData::LightDrag{actor.id, placed.position, axis, plane, {}});
+                heldAxis->startTurn = {keyed.light->pitch, keyed.yaw, 0.0f};
                 grabbed = true;
             }
-            if (heldAxis)
+            if (heldAxis && heldAxis->lightDrag && heldAxis->lightDrag->owner == actor.id)
             {
                 objectHoveredThisFrame = true;
                 auto moved = keyed;
                 const auto i = heldAxis->axisIndex;
-                if (!turning)
+                auto& drag = *heldAxis->lightDrag;
+                const auto delta = ImGui::GetIO().MouseDelta;
+                const bool movedMouse = delta.x != 0.f || delta.y != 0.f;
+                if (!turning && (grabbed || movedMouse))
                 {
-                    const auto towardsCamera = glm::normalize(GetFrameView().position - placed.position);
-                    const auto normal = std::abs(glm::dot(axes[(i + 1) % 3], towardsCamera)) >
-                                                std::abs(glm::dot(axes[(i + 2) % 3], towardsCamera))
-                                            ? axes[(i + 1) % 3]
-                                            : axes[(i + 2) % 3];
-                    if (auto at = GetMousePositionOnPlane(placed.position, normal))
+                    if (const auto at = GetMousePositionOnPlane(drag.origin, drag.plane))
                     {
-                        if (grabbed)
-                            heldAxis->objectOffset = *at - placed.position;
-                        *at -= heldAxis->objectOffset;
-                        moved.position += axes[i] * glm::dot(*at - placed.position, axes[i]);
+                        // An edge-on handle may not intersect its plane until after the press.
+                        // That first usable sample anchors the drag; it must never teleport the light.
+                        if (!drag.anchor)
+                            drag.anchor = at;
+                        else if (movedMouse)
+                            moved.position = drag.origin + drag.axis * glm::dot(*at - *drag.anchor, drag.axis);
                     }
                 }
-                else
+                else if (turning && (grabbed || movedMouse))
                 {
-                    const auto delta = ImGui::GetIO().MouseDelta;
-                    if (i == 0)
-                        moved.yaw = std::remainder(moved.yaw - delta.x * 0.5f, 360.0f);
-                    else
-                        moved.light->pitch = std::clamp(moved.light->pitch + delta.y * 0.5f, -89.0f, 89.0f);
+                    const auto amount = glm::degrees(UpdateRotationDrag(*heldAxis, drag.origin, drag.axis, grabbed));
+                    if (!grabbed)
+                    {
+                        if (i == 0)
+                            moved.yaw = heldAxis->startTurn.y + amount;
+                        else
+                            moved.light->pitch = amount == 0.f ? heldAxis->startTurn.x
+                                                               : std::clamp(heldAxis->startTurn.x + amount, -90.f, 90.f);
+                    }
                 }
                 if (moved.position != keyed.position || moved.yaw != keyed.yaw ||
                     moved.light->pitch != keyed.light->pitch)
@@ -2113,11 +2186,25 @@ namespace IWXMVM::GFX
             // look draws it after the actor's path, over it)
             std::optional<int> hoveredHandle;
             std::optional<GizmoDraw> actorGizmo;
-            if (chosen && onActors && chosen->movement != Types::ActorMovement::Attached &&
-                viewPickedActor == chosen->id)
+            const bool showChosen = chosen && onActors && chosen->movement != Types::ActorMovement::Attached &&
+                                    viewPickedActor == chosen->id;
+            std::optional<Types::Actor> keyedProp;
+            std::optional<Components::PropAssemblyScene::GizmoFrame> propFrame;
+            if (showChosen && chosen->placedProp)
+            {
+                keyedProp = Components::Props::WithKeyedPlacementNow(*chosen, timelineTick);
+                propFrame = Components::PropAssemblyScene::MakeGizmoFrame(*keyedProp, sceneActors, actorTick,
+                                                                          timelineTick, Components::Props::WithKeyedPlacementNow);
+                if (!propFrame)
+                    heldAxis.reset();
+            }
+            if (showChosen && (!chosen->placedProp || propFrame))
             {
                 gizmoShown = true;
                 const bool prop = chosen->placedProp.has_value();
+                const auto lockedAxis = [&](int i) {
+                    return prop && UI::SceneEditorTools::AxisLocked(chosen->id, i);
+                };
                 // (an effect, and in Black Ops II a person, a dog or a killstreak, turn up and down and over too, not
                 // about up alone: by the effect's own pitch and roll, and by the actor's tilt)
                 const bool tilts = !prop && Components::Actors::CanTilt(*chosen);
@@ -2129,23 +2216,24 @@ namespace IWXMVM::GFX
                 const bool canTurn = !onPoint;
                 const bool turning = gizmoMode == GizmoMode::Rotate && canTurn;
                 // where it is and how it's turned: a prop's keys go by the timeline's tick
-                auto keyedProp = prop ? Components::Props::WithKeyedPlacementNow(*chosen, timelineTick) : *chosen;
                 const auto placement = Components::Actors::EvaluatePlacement(*chosen, actorTick);
-                auto position = prop ? keyedProp.position : onPoint ? chosen->path[*waypoint] : placement.position;
-                glm::vec3 turn = prop ? glm::vec3(keyedProp.placedProp->pitch, keyedProp.yaw, keyedProp.placedProp->roll)
+                auto position = prop ? propFrame->position : onPoint ? chosen->path[*waypoint] : placement.position;
+                glm::vec3 turn = prop ? propFrame->turn
                                  : tilts && chosen->effect
                                      ? glm::vec3(chosen->effect->pitch, placement.yaw, chosen->effect->roll)
                                  : tilts ? glm::vec3(chosen->pitch, placement.yaw, chosen->roll)
                                          : glm::vec3(0.0f, placement.yaw, 0.0f);
                 const auto startPosition = position;
                 const auto startTurn = turn;
+                const auto pivot = prop && turning ? Components::PropAssemblyScene::GizmoPivot(*propFrame, *keyedProp)
+                                                    : std::nullopt;
                 // The gizmo at its middle: a person's waist (its feet are its place, and a tilted one's middle goes
                 // with its body), a prop's origin; a little smaller than a node's, so it fits a person. Its rings of
                 // a person stand upright, turned by its yaw alone: the flat one (blue) turns its yaw, the one across
                 // its side (green) tilts it up and down, the one across its front (red) leans it over, so they don't
                 // tip into the ground as it does.
                 const auto lift = prop || onPoint ? glm::vec3(0.0f) : glm::vec3(0.0f, 0.0f, 36.0f);
-                const auto size = ViewLines::GetNodeSize(eyeForLights, position + lift) * 0.6f;
+                const auto size = ViewLines::GetNodeSize(eyeForLights, pivot.value_or(position + lift)) * 0.6f;
                 std::array<glm::vec3, 3> axes{};
                 std::array<std::vector<glm::vec3>, 3> shapes;
                 // (where its middle is: a tilted body's waist is turned about its feet; as it was when a ring was
@@ -2153,6 +2241,7 @@ namespace IWXMVM::GFX
                 const bool bodyTilts = tilts && !chosen->effect;  // (an effect has no body: its pitch is the way it fires)
                 const auto centerNow = [&] {
                     const auto& tilt = heldAxis ? heldAxis->startTurn : turn;
+                    if (pivot) return *pivot;
                     return position + (bodyTilts ? glm::mat3(glm::eulerAngleZYX(glm::radians(tilt.y), glm::radians(tilt.x),
                                                                                 glm::radians(tilt.z))) *
                                                        lift
@@ -2173,6 +2262,8 @@ namespace IWXMVM::GFX
                     for (int i = 0; i < 3; ++i)
                     {
                         shapes[i].clear();
+                        if (lockedAxis(i))
+                            continue;
                         if (!turning)
                         {
                             shapes[i] = {center, center + axes[i] * size * 2.5f};
@@ -2190,6 +2281,8 @@ namespace IWXMVM::GFX
                     }
                 };
                 makeShapes();
+                if (heldAxis && lockedAxis(heldAxis->axisIndex))
+                    heldAxis.reset();
                 // (a ring a little easier to take hold of than an arrow)
                 hoveredHandle = !heldAxis && mouseOverView ? pickShape(shapes, turning ? 14.0f : 8.0f) : std::nullopt;
                 objectHoveredThisFrame |= hoveredHandle.has_value();
@@ -2227,8 +2320,11 @@ namespace IWXMVM::GFX
                         {
                             if (grabbed)
                                 heldAxis->objectOffset = *at - center;
-                            *at -= heldAxis->objectOffset;
-                            position += axes[i] * glm::dot(*at - center, axes[i]);
+                            else if (ImGui::GetIO().MouseDelta.x != 0.f || ImGui::GetIO().MouseDelta.y != 0.f)
+                            {
+                                *at -= heldAxis->objectOffset;
+                                position += axes[i] * glm::dot(*at - center, axes[i]);
+                            }
                         }
                     }
                     else if (heldAxis->rotationAxis &&
@@ -2239,7 +2335,7 @@ namespace IWXMVM::GFX
                         // goes round (seen from the side the ring's axis points to, a turn the other way round);
                         // seen nearly edge on, by the mouse's movement across. Shift turns in steps of 15 degrees.
                         const auto center = centerNow();
-                        const auto ringAxis = glm::mat3(glm::eulerAngleZYX(glm::radians(turn.y), 0.0f, 0.0f))[i];
+                        const auto ringAxis = *heldAxis->rotationAxis;
                         const auto facing = glm::dot(ringAxis, glm::normalize(GetFrameView().position - center));
                         const auto middle = WorldToScreen(center);
                         const auto mouse = glm::vec2(ImGui::GetIO().MousePos.x, ImGui::GetIO().MousePos.y);
@@ -2255,14 +2351,27 @@ namespace IWXMVM::GFX
                         {
                             heldAxis->lastAngle = std::numeric_limits<float>::quiet_NaN();
                             const auto delta = ImGui::GetIO().MouseDelta;
-                            step = (i == 2 ? -delta.x : delta.x + delta.y) * 0.4f;
+                            // MouseDelta on the press frame predates the grab; selection is not an edit.
+                            if (!grabbed)
+                                step = (i == 2 ? -delta.x : delta.x + delta.y) * 0.4f;
                         }
                         heldAxis->turned += step;
                         auto amount = heldAxis->turned;
                         if (ImGui::GetIO().KeyShift)
                             amount = std::round(amount / 15.0f) * 15.0f;
                         const auto& from = heldAxis->startTurn;
-                        if (i == 2)
+                        if (amount == 0.f)
+                            turn = from; // Preserve the exact authored values on click, snap-to-zero and drag back.
+                        else if (prop)
+                        {
+                            // The held ring's axis is fixed in world coordinates at the start of the drag.
+                            // A local ring has already transformed its basis by the starting object orientation.
+                            const auto startBasis = glm::eulerAngleZYX(glm::radians(from.y), glm::radians(from.x),
+                                                                        glm::radians(from.z));
+                            const auto delta = glm::rotate(glm::mat4(1.f), glm::radians(amount), ringAxis);
+                            turn = MathUtils::NearestAngles(glm::mat3(delta * startBasis), turn);
+                        }
+                        else if (i == 2)
                             turn.y = std::remainder(from.y + amount, 360.0f);
                         else if (i == 1)
                             turn.x = std::clamp(from.x + amount, -180.0f, 180.0f);
@@ -2282,12 +2391,18 @@ namespace IWXMVM::GFX
                         auto changed = *chosen;
                         if (prop)
                         {
-                            auto moved = keyedProp;
-                            moved.position = position;
-                            moved.yaw = turn.y;
-                            moved.placedProp->pitch = turn.x;
-                            moved.placedProp->roll = turn.z;
-                            UI::ActorActions::MoveProp(changed, moved, "move " + chosen->name);
+                            if (pivot)
+                            {
+                                const auto origin = !Components::Props::MixedTransformKeys(*keyedProp->placedProp)
+                                    ? Components::PropAssemblyScene::OriginForGizmoTurn(*propFrame, *keyedProp, *pivot, turn)
+                                    : std::nullopt;
+                                if (origin)
+                                    position = *origin;
+                                else
+                                    turn = startTurn;
+                            }
+                            if (Components::PropAssemblyScene::ApplyGizmo(*propFrame, position, turn, *keyedProp))
+                                UI::ActorActions::MoveProp(changed, *keyedProp, "move " + chosen->name);
                         }
                         else if (onPoint)
                             ActorLogic::MoveWaypoint(changed, *waypoint, position);
@@ -2430,6 +2545,7 @@ namespace IWXMVM::GFX
             if (hovered && !hoveredHandle && !heldAxis && !placingPathPoints)
             {
                 if (Input::KeyDown(ImGuiKey_MouseLeft) && !objectHoveredThisFrame &&
+                    UI::SceneEditorTools::AllowsViewportPick(*hovered) &&
                     (selectedActor != hovered || gizmoTarget != GizmoTarget::Actor || viewPickedActor != hovered))
                 {
                     viewPickedActor = *hovered;
@@ -2749,6 +2865,8 @@ namespace IWXMVM::GFX
         {
             const auto tick = Components::Playback::GetActorTick();
             const auto selected = Components::Actors::GetSelected();
+            if (UI::SceneEditorTools::viewportSelectionLock != selected)
+                UI::SceneEditorTools::viewportSelectionLock.reset();
             const auto waypoint = Components::Actors::GetSelectedWaypoint();
             // (one picked on another tab is focused once the actors show)
             if (actorsPage && (selected != seenActor || waypoint != seenWaypoint))
@@ -2906,6 +3024,7 @@ namespace IWXMVM::GFX
             if (hoveredActor)
             {
                 if (Input::KeyDown(ImGuiKey_MouseLeft) && !heldAxis.has_value() && !nodeClicked &&
+                    UI::SceneEditorTools::AllowsViewportPick(*hoveredActor) &&
                     !objectHoveredThisFrame)
                 {
                     Components::Actors::Select(*hoveredActor);

@@ -1,14 +1,24 @@
 #include "StdInclude.hpp"
+#include "Nexifly/Components/StockSurfaceTextures.hpp"
+#include "Nexifly/Components/SceneVariantTransaction.hpp"
+#include "Nexifly/Components/SceneVariantAssets.hpp"
+#include "Nexifly/Components/SceneAssetInventory.hpp"
+#include "Nexifly/Components/LocalAssetMetadata.hpp"
 #include "Actors.hpp"
 
 #include "nlohmann/json.hpp"
 
 #include "ActorLogic.hpp"
+#include "Nexifly/Components/ActorClipTimingBatch.hpp"
+#include "Nexifly/Components/RushStockGroup.hpp"
 #include "KillstreakLogic.hpp"
 #include "LightLogic.hpp"
 #include "Lights.hpp"
 #include "PropLogic.hpp"
+#include "Nexifly/Components/PropAssemblyScene.hpp"
+#include "Nexifly/Components/PropSurfaceBasis.hpp"
 #include "Props.hpp"
+#include "Utilities/MathUtils.hpp"
 
 #include "Events.hpp"
 #include "Mod.hpp"
@@ -27,6 +37,14 @@
 #include "Components/PoseSignatures.hpp"
 #include "Components/DemoSceneLogic.hpp"
 #include "Components/DemoFile.hpp"
+#include "Nexifly/Components/CurrentSessionDiagnostics.hpp"
+#include "Nexifly/Components/ClipTakeReplayKey.hpp"
+#include "Components/ExternalPropPath.hpp"
+#include "Nexifly/UI/EnvironmentScope.hpp"
+#include "Nexifly/UI/LookVariant.hpp"
+#include "Components/CaptureManager.hpp"
+#include "Nexifly/Types/TrackFolderMembership.hpp"
+#include "Components/Rewinding.hpp"
 
 namespace IWXMVM::Resources
 {
@@ -54,6 +72,15 @@ namespace IWXMVM::Components::Actors
     std::vector<Types::Actor> actors;
     std::string pack;
     std::uint32_t nextId = 1;
+    struct ArmedStockGroup {
+        std::uint32_t id;
+        std::string film;
+        RushStockGroup::Evidence evidence;
+        void (*notify)(const char*);
+        bool notified = false;
+        std::chrono::steady_clock::time_point retryAfter{};
+    };
+    std::optional<ArmedStockGroup> armedStockGroup; // editor state only; guarded by the scene mutex
     std::optional<std::uint32_t> selected;
     std::vector<PlacementRequest> placementRequests;
     std::atomic<std::uint32_t> generation = 0;
@@ -189,12 +216,56 @@ namespace IWXMVM::Components::Actors
         return PathUtils::GetModPath() / "scenes" / std::format("{:X}.json", std::hash<std::string>{}(demoName));
     }
 
-    // what tells a choice for the players changed, which is saved with the scene too
-    std::uint64_t savedPlayerGeneration = 0;
-
-    std::uint64_t GetPlayerGeneration()
+    // The scene was already per replay by name. An alternate archive additionally requires the loaded local
+    // recording's path and immutable native bytes, never a title-only guess. Cache this bounded read per load.
+    std::filesystem::path clipTakeScopeFile;
+    std::string activeClipTakeScope;
+    struct UnboundClipTakeArchive
     {
-        return static_cast<std::uint64_t>(Loadouts::GetChoicesGeneration()) + PlayerAnimation::GetChoicesGeneration();
+        std::filesystem::path scenePath;
+        std::string scope;
+        std::uint32_t loadedGeneration = 0;
+    };
+    std::optional<UnboundClipTakeArchive> unboundClipTakes;
+
+    const std::string& ResolveClipTakeScope(const Types::DemoInfo& demo)
+    {
+        const auto path = std::filesystem::path(demo.path);
+        if (path == clipTakeScopeFile) return activeClipTakeScope;
+        clipTakeScopeFile = path;
+        const auto game = Mod::GetGameInterface()->GetGame();
+        activeClipTakeScope =
+            ClipTakeArchive::ReplayKeyFromFile(game == Types::Game::T6 ? "T6" : game == Types::Game::T5 ? "T5" : "",
+                                               path);
+        return activeClipTakeScope;
+    }
+
+    bool KeepUnboundClipTakes(const std::filesystem::path& scenePath)
+    {
+        if (!unboundClipTakes || unboundClipTakes->scenePath != scenePath)
+            return true;
+        // Do not destroy unmatched metadata if a name-only scene was opened or the replay was replaced. The backup
+        // contains only the actor scene JSON; it does not touch or duplicate the demo. Retain one per source scope.
+        auto copy = scenePath;
+        copy += ".clip-takes-" + unboundClipTakes->scope + ".before";
+        std::error_code error;
+        if (!std::filesystem::copy_file(scenePath, copy, std::filesystem::copy_options::overwrite_existing, error))
+        {
+            LOG_ERROR("Couldn't keep unmatched alternate takes before replacing {} ({})", scenePath.filename().string(),
+                      error.message());
+            return false;
+        }
+        LOG_INFO("Kept unmatched alternate takes in {}", copy.filename().string());
+        unboundClipTakes.reset();
+        return true;
+    }
+
+    std::uint64_t savedSceneSettingsGeneration = 0;
+
+    std::uint64_t GetSceneSettingsGeneration()
+    {
+        return static_cast<std::uint64_t>(Loadouts::GetChoicesGeneration()) + PlayerAnimation::GetChoicesGeneration() +
+               StockSurfaceTextures::revision.load();
     }
 
     // this PC's own scene file for a demo, as it reads: whether it's there, with actors, and the last of another PC's
@@ -219,7 +290,9 @@ namespace IWXMVM::Components::Actors
             if (!root.is_object())
                 return read;
             const auto actors = root.find("actors");
-            read.own.content = actors != root.end() && actors->is_array() && !actors->empty();
+            const auto materials = root.find("worldMaterials");
+            read.own.content = (actors != root.end() && actors->is_array() && !actors->empty()) ||
+                               (materials != root.end() && materials->is_object() && !materials->empty());
             read.own.carriedRead = root.value("carriedRead", std::string());
             read.root = std::move(root);
         }
@@ -245,7 +318,7 @@ namespace IWXMVM::Components::Actors
         {
             const auto root = nlohmann::json::parse(*json);
             CarriedScene read{ActorLogic::SceneFromJson(root, Mod::GetGameInterface()->GetDemoInfo().endTick), {}};
-            read.carried = {.content = !read.scene.actors.empty(),
+            read.carried = {.content = !read.scene.actors.empty() || !read.scene.worldMaterials.empty(),
                             .by = root.value("by", std::string()),
                             .hash = DemoSceneLogic::Hash(*json)};
             return read;
@@ -257,10 +330,579 @@ namespace IWXMVM::Components::Actors
         }
     }
 
-    void Save()
+    // Old slots remain prop-only and are never treated as full-scene snapshots.
+    std::string LegacyPropVariant(unsigned slot, bool store) try
+    {
+        if (slot >= 6 || !IsCurrent() || loadPending)
+            return "Wait for the scene to load";
+        const auto demo = Mod::GetGameInterface()->GetDemoInfo();
+        auto path = GetScenePath();
+        path.replace_extension(std::format(".props-{}.json", slot + 1));
+        if (store)
+        {
+            ActorLogic::Scene snapshot;
+            for (const auto& actor : GetActors())
+                if (actor.placedProp)
+                    snapshot.actors.push_back(actor);
+            if (snapshot.actors.empty()) return "Add a prop before saving a variant";
+            auto root = ActorLogic::SceneToJson(snapshot, demo.name);
+            root["variantFilm"] = demo.name;
+            auto temp = path;
+            temp += ".tmp";
+            std::filesystem::create_directories(path.parent_path());
+            std::ofstream output(temp, std::ios::binary);
+            output << root.dump();
+            output.close();
+            if (!output) return "Could not write the prop variant";
+            std::filesystem::rename(temp, path);
+            return std::format("Saved prop variant {}", slot + 1);
+        }
+        std::ifstream input(path, std::ios::binary);
+        if (!input) return "This variant slot is empty";
+        if (std::filesystem::file_size(path) > 32u * 1024u * 1024u) return "Variant is too large";
+        const auto root = nlohmann::json::parse(input);
+        if (root.value("variantFilm", "") != demo.name) return "Variant belongs to another demo";
+        const auto snapshot = ActorLogic::SceneFromJson(root, demo.endTick);
+        std::lock_guard lock(mutex);
+        auto next = actors;
+        unsigned count = 0;
+        for (auto& actor : next)
+        {
+            if (!actor.placedProp) continue;
+            auto& prop = *actor.placedProp;
+            const auto it = std::ranges::find_if(snapshot.actors, [&](const auto& other) {
+                if (!other.placedProp || other.placedProp->id != prop.id) return false;
+                const auto& saved = *other.placedProp;
+                if (prop.replacesMapProp)
+                    return saved.replacesMapProp && prop.replacesMapProp->Matches(*saved.replacesMapProp);
+                return !saved.replacesMapProp && saved.model == prop.model &&
+                       saved.externalObj == prop.externalObj && saved.image == prop.image;
+            });
+            if (it == snapshot.actors.end()) continue;
+            const auto& saved = *it->placedProp;
+            actor.position = it->position;
+            actor.yaw = it->yaw;
+            actor.hidden = it->hidden;
+            prop.pitch = saved.pitch;
+            prop.roll = saved.roll;
+            prop.scale = saved.scale;
+            if (saved.model == prop.model) prop.rotationPivot = saved.rotationPivot;
+            if (saved.model == prop.model) prop.stockImages = saved.stockImages;
+            if (prop.replacesMapProp) prop.replacesMapProp->parentIndex = saved.replacesMapProp->parentIndex;
+            ++count;
+        }
+        if (!count) return "No matching props remain in this scene";
+        if (next != actors)
+        {
+            // Old slots recall matching props only. Their saved links must also work with
+            // the surviving (and unmatched) scene rows before changing the scene or Undo.
+            if (!StockAssemblyGraph::Valid(PropAssemblyScene::Describe(next)))
+                return "Saved prop links no longer fit this scene; nothing was changed";
+            Record("recall prop variant");
+            actors.swap(next);
+            Changed();
+        }
+        return std::format("Legacy prop-only variant: {} matching props recalled", count);
+    }
+    catch (const std::exception& error)
+    {
+        LOG_ERROR("Prop variant failed: {}", error.what());
+        return "Could not read or write the prop variant";
+    }
+
+    namespace
+    {
+        namespace Variants = SceneVariantTransaction;
+        namespace Stock = StockSurfaceTextures;
+        using Json = nlohmann::json;
+
+        std::atomic<std::uint64_t> sceneVariantEpoch{0};
+
+        struct VariantReplay
+        {
+            std::string identity, lookKey, map;
+            std::uint64_t epoch;
+            bool operator==(const VariantReplay&) const = default;
+        };
+
+        std::optional<VariantReplay> CurrentVariantReplay()
+        {
+            const auto game = Mod::GetGameInterface();
+            if (!game || game->GetGame() != Types::Game::T6 || game->GetGameState() != Types::GameState::InDemo ||
+                loadPending || !IsCurrent())
+                return std::nullopt;
+            const auto demo = game->GetDemoInfo();
+            const auto film = std::filesystem::path(demo.path);
+            const auto map = game->GetDvarText("mapname").value_or("");
+            if (demo.name.empty() || map.empty() || film.empty() || film != filmLookedAt)
+                return std::nullopt;
+            const auto path = PathUtils::ToUtf8(film);
+            const auto key = UI::EnvironmentScope::DemoKey(map, path);
+            if (key.empty())
+                return std::nullopt;
+            const auto identity = std::format("T6:{}:{}{}", demo.name.size(), demo.name, key);
+            return VariantReplay{identity, key, map, sceneVariantEpoch.load()};
+        }
+
+        std::filesystem::path CombinedVariantPath(const VariantReplay& replay, unsigned slot)
+        {
+            return GetScenePath().parent_path() /
+                std::format("{:X}.scene-variant-{}.json", std::hash<std::string>{}(replay.identity), slot + 1);
+        }
+
+        bool VariantEditSafe()
+        {
+            const auto& capture = CaptureManager::Get();
+            auto* game = Mod::GetGameInterface();
+            return game && Playback::IsPaused() && !capture.IsCapturing() && !capture.IsRestarting() &&
+                   !game->IsDemoSeeking() && !Rewinding::IsRewinding();
+        }
+
+        Json VariantActorRows(const std::vector<Types::Actor>& props, const std::string& demoName)
+        {
+            auto rows = ActorLogic::SceneToJson(ActorLogic::Scene{props, {}}, demoName).at("actors");
+            for (auto& row : rows)
+            {
+                auto prop = row.at("placedProp");
+                // These belong to the object or shared timeline, not its saved presentation.
+                for (const auto* field : {"note", "clipRig", "baseClip", "upperClip", "imageTrack"})
+                    prop.erase(field);
+                row = {{"position", row.at("position")}, {"yaw", row.at("yaw")}, {"hidden", row.at("hidden")},
+                       {"placedProp", std::move(prop)}};
+            }
+            return rows;
+        }
+
+        bool ValidMaterialReference(std::string_view reference)
+        {
+            return !reference.empty() && reference.size() <= 32767 && SessionDiagnostics::LocalProbeAllowed(reference) &&
+                   reference.find_first_of("\r\n") == reference.npos;
+        }
+
+        std::optional<std::string> VariantAssetProblem(const Json& root, const std::filesystem::path& film)
+        {
+            namespace Assets = SceneVariantAssets;
+            const auto catalog = GetCatalog();
+            LocalAssetMetadata::Probe metadata;
+            const auto checked = Assets::Check(root, [&](Assets::Kind kind, const std::string& reference) {
+                if (kind == Assets::Kind::NativeModel)
+                    return !catalog || !catalog->listsOnlyLoaded ? Assets::State::Unverified :
+                        std::ranges::binary_search(catalog->props, reference) ? Assets::State::Ready : Assets::State::Missing;
+                try
+                {
+                    if (!ValidMaterialReference(reference))
+                        return Assets::State::Unverified;
+                    const auto path = kind == Assets::Kind::RelativeFile ? ExternalPropPath::Resolve(film, reference) :
+                        PathUtils::FromUtf8(reference).lexically_normal();
+                    if (!path.is_absolute() || !ValidMaterialReference(ExternalPropPath::Utf8(path)))
+                        return Assets::State::Unverified;
+                    switch (metadata.File(path))
+                    {
+                        case LocalAssetMetadata::Status::Ready: return Assets::State::Ready;
+                        case LocalAssetMetadata::Status::Missing: return Assets::State::Missing;
+                        case LocalAssetMetadata::Status::Unchecked: return Assets::State::Unverified;
+                    }
+                    return Assets::State::Unverified;
+                }
+                catch (const std::exception&)
+                {
+                    return Assets::State::Unverified;
+                }
+            });
+            if (!checked)
+                return {};
+            if (checked->state == Assets::State::Budget)
+                return "Too many unique assets to check this variant";
+            const auto name = SessionDiagnostics::Leaf(checked->reference);
+            return checked->state == Assets::State::Missing
+                ? std::format("Variant asset missing: {}", name)
+                : std::format("Can't check variant asset yet: {}", name);
+        }
+
+        bool ValidPropPresentation(const Types::Actor& actor)
+        {
+            if (!actor.placedProp)
+                return false;
+            const auto& prop = *actor.placedProp;
+            const auto finite = [](float value) { return std::isfinite(value); };
+            const auto unit = [](float value) { return std::isfinite(value) && value >= 0.0f && value <= 1.0f; };
+            const auto boundedKeys = [](const auto& values) {
+                return values.size() <= 128 &&
+                       std::ranges::all_of(values, [](const auto& item) { return item.first.size() <= 512; });
+            };
+            if (!finite(actor.position.x) || !finite(actor.position.y) || !finite(actor.position.z) ||
+                !finite(actor.yaw) || !finite(prop.pitch) || !finite(prop.roll) || !finite(prop.scale) ||
+                prop.scale < ActorLogic::MIN_PROP_SCALE || prop.scale > ActorLogic::MAX_PROP_SCALE ||
+                !boundedKeys(prop.materialTints) || !boundedKeys(prop.materialTextures) ||
+                !boundedKeys(prop.materialNormals) || !boundedKeys(prop.materialOpacity) || !boundedKeys(prop.materialUv) ||
+                !std::ranges::all_of(prop.materialUv, [](const auto& entry) { return Types::MaterialUv::Valid(entry.second); }) ||
+                prop.stockImages.size() > 32)
+                return false;
+            return std::ranges::all_of(prop.materialTints, [&](const auto& item) {
+                       return std::ranges::all_of(item.second, unit);
+                   }) && std::ranges::all_of(prop.materialOpacity, [&](const auto& item) {
+                       return unit(item.second);
+                   }) && std::ranges::all_of(prop.materialTextures, [](const auto& item) {
+                       return ValidMaterialReference(item.second);
+                   }) && std::ranges::all_of(prop.materialNormals, [&](const auto& item) {
+                       return (item.second.first.empty() || ValidMaterialReference(item.second.first)) &&
+                              finite(item.second.second) &&
+                              item.second.second >= 0.0f && item.second.second <= 2.0f;
+                   }) && (!prop.IsImage() || (unit(prop.imageOpacity) && finite(prop.imageBrightness) &&
+                                              prop.imageBrightness >= 0.0f && prop.imageBrightness <= 20.0f &&
+                                              unit(prop.imageLight) && finite(prop.imageReach) &&
+                                              prop.imageReach >= 0.5f && prop.imageReach <= 500.0f &&
+                                              finite(prop.imageHeightScale) && prop.imageHeightScale >= 0.01f &&
+                                              prop.imageHeightScale <= 100.0f && finite(prop.imageOffset.x) &&
+                                              finite(prop.imageOffset.y) && finite(prop.imageOffset.z)));
+        }
+
+        bool MatchesVariantObject(const Types::ActorPlacedProp& current, const Types::ActorPlacedProp& saved)
+        {
+            return current.id == saved.id && current.model == saved.model && current.externalObj == saved.externalObj &&
+                   current.image == saved.image &&
+                   current.replacesMapProp.has_value() == saved.replacesMapProp.has_value() &&
+                   (!current.replacesMapProp || current.replacesMapProp->Matches(*saved.replacesMapProp));
+        }
+
+        // Only presentation comes from the slot. Names, notes, asset identity, clips/rig, keyframes, and
+        // actors that weren't in the slot all remain the current scene's.
+        void ApplyVariantProp(Types::Actor& next, const Types::Actor& saved)
+        {
+            next.position = saved.position;
+            next.yaw = saved.yaw;
+            next.hidden = saved.hidden;
+            auto& prop = *next.placedProp;
+            const auto& source = *saved.placedProp;
+            prop.pitch = source.pitch;
+            prop.roll = source.roll;
+            prop.scale = source.scale;
+            prop.rotationPivot = source.rotationPivot;
+            prop.stockImages = source.stockImages;
+            prop.materialTints = source.materialTints;
+            prop.materialTextures = source.materialTextures;
+            prop.materialOpacity = source.materialOpacity;
+            prop.materialUv = source.materialUv;
+            prop.materialNormals = source.materialNormals;
+            if (prop.IsImage())
+            {
+                prop.imageSheet = source.imageSheet;
+                prop.imageOpacity = source.imageOpacity;
+                prop.imageBrightness = source.imageBrightness;
+                prop.imageFacesCamera = source.imageFacesCamera;
+                prop.imageWraps = source.imageWraps;
+                prop.imageReach = source.imageReach;
+                prop.imageLight = source.imageLight;
+                prop.imageLockScale = source.imageLockScale;
+                prop.imageHeightScale = source.imageHeightScale;
+                prop.imageOffset = source.imageOffset;
+            }
+            if (prop.replacesMapProp)
+                prop.replacesMapProp->parentIndex = source.replacesMapProp->parentIndex;
+        }
+
+        struct VariantPropMemento
+        {
+            std::vector<Types::Actor> before;
+            bool changed = false;
+        };
+
+        bool PlanVariantProps(std::vector<Types::Actor>& current, const std::vector<Types::Actor>& props,
+                              VariantPropMemento* memento = nullptr)
+        {
+            std::unordered_map<std::uint32_t, Types::Actor*> index;
+            for (auto& actor : current)
+                if (actor.placedProp && !index.try_emplace(actor.placedProp->id, &actor).second)
+                    index[actor.placedProp->id] = nullptr;
+            std::set<std::uint32_t> seen;
+            for (const auto& saved : props)
+            {
+                if (!ValidPropPresentation(saved) || !seen.insert(saved.placedProp->id).second)
+                    return false;
+                const auto found = index.find(saved.placedProp->id);
+                if (found == index.end() || !found->second ||
+                    !MatchesVariantObject(*found->second->placedProp, *saved.placedProp))
+                    return false;
+                if (memento)
+                    memento->before.push_back(*found->second);
+                ApplyVariantProp(*found->second, saved);
+                if (memento && !memento->changed)
+                    memento->changed = memento->before.back() != *found->second;
+            }
+            // A variant may restore explicit nested links, but a stale/ambiguous/cyclic chain
+            // must reject the transaction before any live scene state changes.
+            return StockAssemblyGraph::Valid(PropAssemblyScene::Describe(current));
+        }
+
+        std::optional<Stock::Document> ReadVariantWorld(const Json& source, const std::string& map)
+        {
+            if (!Variants::ValidWorldMaterials(source, map, Stock::IsEditableWorldMaterial, Stock::IsLocalTexture,
+                                              Stock::IsGlass))
+                return std::nullopt;
+            Stock::Document document{map, {}};
+            if (source.empty())
+                return document;
+            for (const auto& row : source.at("slots"))
+            {
+                const auto& name = row.at("material").get_ref<const std::string&>();
+                auto current = std::ranges::find(document.edits, name, &Stock::Edit::material);
+                if (current == document.edits.end())
+                {
+                    document.edits.push_back(Stock::Edit{name});
+                    current = document.edits.end() - 1;
+                }
+                if (row.contains("semantic"))
+                    current->replacements[row.at("semantic") == Stock::SEMANTICS[0] ? 0 : 1] =
+                        row.at("replacement").get<std::string>();
+                else
+                {
+                    current->style.tint = row.at("tint").get<std::array<float, 3>>();
+                    current->style.opacity = row.at("opacity").get<float>();
+                }
+            }
+            return document;
+        }
+
+        bool SameVariantMaterials(const Stock::Document& a, const Stock::Document& b)
+        {
+            // Empty documents both mean stock materials. Edited material order is not presentation.
+            return (a.edits.empty() && b.edits.empty()) ||
+                   (a.map == b.map && std::ranges::is_permutation(a.edits, b.edits,
+                       [](const Stock::Edit& x, const Stock::Edit& y) {
+                           return x.material == y.material && x.replacements == y.replacements && x.style == y.style;
+                       }));
+        }
+
+        struct VariantState
+        {
+            std::vector<Types::Actor> props;
+            Stock::Document materials;
+            Json look;
+        };
+
+        Variants::Result ApplySceneVariant(const VariantReplay& replay, const VariantState& before,
+                                           const VariantState& after)
+        {
+            const auto current = [] { return CurrentVariantReplay(); };
+            const auto validate = [&](const VariantState& next, Variants::Part part) {
+                if (part == Variants::Part::BaseLook)
+                    return UI::ValidateVariantLook(next.look, replay.lookKey, replay.map);
+                if (part == Variants::Part::WorldMaterials)
+                    return next.materials.edits.empty() || next.materials.map == replay.map;
+                auto scene = GetActors();
+                return PlanVariantProps(scene, next.props);
+            };
+            const auto focus = Stock::Read().focused;
+            const auto publish = [&](const VariantState& next, Variants::Part part) {
+                if (part == Variants::Part::BaseLook)
+                    return UI::ApplyVariantLook(replay.lookKey, next.look);
+                if (part == Variants::Part::WorldMaterials)
+                {
+                    Stock::SetDocument(next.materials);
+                    if (!focus.empty()) Stock::Focus(focus);
+                    return true;
+                }
+                std::lock_guard lock(mutex);
+                auto scene = actors;
+                if (!PlanVariantProps(scene, next.props))
+                    return false;
+                if (scene != actors)
+                {
+                    actors.swap(scene);
+                    Changed();
+                }
+                return true;
+            };
+            return Variants::Apply(std::make_optional(replay), before, after, current, validate, publish);
+        }
+
+        std::string VariantFailure(Variants::Result result)
+        {
+            switch (result)
+            {
+                case Variants::Result::Invalid: return "Scene variant preflight failed; no changes made";
+                case Variants::Result::RolledBack: return "Scene variant could not apply; prior scene state restored";
+                case Variants::Result::RollbackIncomplete: return "Scene variant recovery incomplete; reopen the replay";
+                case Variants::Result::ReplayChanged: return "Replay changed; variant no longer applies";
+                case Variants::Result::Applied: break;
+            }
+            return {};
+        }
+    }  // namespace
+
+    std::optional<VariantSlots> GetSceneVariantSlots() try
+    {
+        const auto replay = CurrentVariantReplay();
+        if (!replay)
+            return {};
+        VariantSlots inventory{replay->epoch, {}};
+        for (unsigned i = 0; i < inventory.slots.size(); ++i)
+        {
+            std::error_code ec;
+            if (std::filesystem::exists(CombinedVariantPath(*replay, i), ec))
+                inventory.slots[i] = VariantSlot::Combined;
+            else if (!ec)
+            {
+                auto legacy = GetScenePath();
+                legacy.replace_extension(std::format(".props-{}.json", i + 1));
+                const auto exists = std::filesystem::exists(legacy, ec);
+                if (!ec)
+                    inventory.slots[i] = exists ? VariantSlot::Legacy : VariantSlot::Empty;
+            }
+        }
+        return CurrentVariantReplay() == replay ? std::optional{inventory} : std::nullopt;
+    }
+    catch (const std::exception&)
+    {
+        return {};
+    }
+
+    std::string PropVariant(unsigned slot, bool store, std::optional<std::uint64_t> replaceEpoch) try
+    {
+        if (slot >= 6)
+            return "Invalid scene variant slot";
+        const auto game = Mod::GetGameInterface();
+        if (game && game->GetGame() != Types::Game::T6)
+            return LegacyPropVariant(slot, store);
+        const auto replay = CurrentVariantReplay();
+        if (!replay || !VariantEditSafe())
+            return "Pause the fully loaded replay to use Scene variants";
+        const auto demo = game->GetDemoInfo();
+        const auto path = CombinedVariantPath(*replay, slot);
+        constexpr auto MaxFile = 32u * 1024u * 1024u;
+        if (store)
+        {
+            const auto alreadySaved = std::filesystem::exists(path);
+            if (alreadySaved && replaceEpoch != replay->epoch)
+                return "This slot is saved. Choose Replace, then confirm.";
+            const auto sceneGeneration = generation.load();
+            const auto worldRevision = Stock::revision.load();
+            const auto look = UI::CaptureVariantLook(replay->lookKey);
+            if (!look || !UI::ValidateVariantLook(*look, replay->lookKey, replay->map))
+                return "The replay look isn't ready yet";
+            auto scene = GetActors();
+            auto props = scene;
+            std::erase_if(props, [](const auto& actor) { return !actor.placedProp; });
+            if (props.size() > Variants::MAX_PROPS || !PlanVariantProps(scene, props))
+                return "Fix invalid prop links or transforms before saving this variant";
+            const auto materials = Stock::ToJson();
+            if (!ReadVariantWorld(materials, replay->map))
+                return "The current world material settings can't be saved in this variant";
+            const Json content{{"variantVersion", Variants::VERSION}, {"variantReplay", replay->identity},
+                               {"variantMap", replay->map}, {"actors", VariantActorRows(props, demo.name)},
+                               {"worldMaterials", materials}, {"viewLook", *look}};
+            if (!Variants::ValidEnvelope(content, replay->identity, replay->map))
+                return "Invalid scene variant data";
+            if (const auto problem = VariantAssetProblem(content, demo.path))
+                return *problem + "; previous slot kept";
+            const auto stillCurrent = [&] {
+                return VariantEditSafe() && CurrentVariantReplay() == replay && generation.load() == sceneGeneration &&
+                    Stock::revision.load() == worldRevision && UI::CaptureVariantLook(replay->lookKey) == look;
+            };
+            const auto bytes = content.dump(2);
+            if (bytes.size() > MaxFile || !stillCurrent())
+                return "Scene variant is too large, or the replay changed";
+            auto temporary = path;
+            temporary += ".tmp";
+            std::filesystem::create_directories(path.parent_path());
+            {
+                std::ofstream stream(temporary, std::ios::binary);
+                stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+                stream.close();
+                const DWORD flags = MOVEFILE_WRITE_THROUGH | (alreadySaved ? MOVEFILE_REPLACE_EXISTING : 0);
+                if (!stream || !stillCurrent() || !MoveFileExW(temporary.c_str(), path.c_str(), flags))
+                    return "Couldn't replace the scene variant; the previous slot was kept";
+            }
+            return std::format("Saved Scene variant {}", slot + 1);
+        }
+
+        if (!std::filesystem::exists(path))
+            return LegacyPropVariant(slot, false);
+        if (std::filesystem::file_size(path) > MaxFile)
+            return "Scene variant is too large";
+        std::ifstream input(path, std::ios::binary);
+        if (!input)
+            return "Couldn't open the saved scene variant";
+        const auto root = Json::parse(input);
+        if (!Variants::ValidEnvelope(root, replay->identity, replay->map))
+            return "Scene variant is invalid or belongs to a different replay";
+        auto materials = ReadVariantWorld(root.at("worldMaterials"), replay->map);
+        const auto currentLook = UI::CaptureVariantLook(replay->lookKey);
+        if (!materials || !currentLook || !UI::ValidateVariantLook(root.at("viewLook"), replay->lookKey, replay->map))
+            return "Invalid scene materials or look; no changes made";
+        if (const auto problem = VariantAssetProblem(root, demo.path))
+            return *problem + "; scene unchanged";
+        auto snapshot = ActorLogic::SceneFromJson(root, demo.endTick);
+        if (VariantActorRows(snapshot.actors, demo.name) != root.at("actors"))
+            return "A saved prop could not be read without changing it; no changes made";
+        const auto sceneGeneration = generation.load();
+        auto scene = GetActors();
+        VariantPropMemento props;
+        if (!PlanVariantProps(scene, snapshot.actors, &props))
+            return "A saved prop is missing, changed, or has an invalid assembly; no changes made";
+
+        auto world = Stock::Read();
+        auto& originalWorld = world.document;
+        if (!originalWorld.edits.empty() && originalWorld.map != replay->map)
+            return "World materials are still loading for this map; no changes made";
+        if (!props.changed && SameVariantMaterials(originalWorld, *materials) && *currentLook == root.at("viewLook"))
+        {
+            if (CurrentVariantReplay() != replay)
+                return VariantFailure(Variants::Result::ReplayChanged);
+            if (generation.load() != sceneGeneration || Stock::revision.load() != world.revision)
+                return "Scene changed while checking this variant; try again";
+            return std::format("Scene variant {} is already active", slot + 1);
+        }
+        auto before = std::make_shared<const VariantState>(VariantState{std::move(props.before),
+                                                        std::move(originalWorld), *currentLook});
+        auto after = std::make_shared<const VariantState>(VariantState{std::move(snapshot.actors),
+                                                       std::move(*materials), root.at("viewLook")});
+        const auto step = std::format("recall Scene variant {}", slot + 1);
+        const auto undo = [replay = *replay, before, after] {
+            const auto result = ApplySceneVariant(replay, *after, *before);
+            if (result != Variants::Result::Applied)
+                LOG_WARN("Scene variant undo: {}", VariantFailure(result));
+        };
+        const auto redo = [replay = *replay, before, after] {
+            const auto result = ApplySceneVariant(replay, *before, *after);
+            if (result != Variants::Result::Applied)
+                LOG_WARN("Scene variant redo: {}", VariantFailure(result));
+        };
+        if (CurrentVariantReplay() != replay)
+            return VariantFailure(Variants::Result::ReplayChanged);
+        if (!VariantEditSafe() || generation.load() != sceneGeneration || Stock::revision.load() != world.revision ||
+            UI::CaptureVariantLook(replay->lookKey) != currentLook)
+            return "Scene changed while checking this variant; try again";
+        EndEditStep();
+        const auto result = ApplySceneVariant(*replay, *before, *after);
+        if (result != Variants::Result::Applied)
+            return VariantFailure(result);
+        try
+        {
+            UndoHistory::Get().Push(step, undo, redo);
+        }
+        catch (...)
+        {
+            const auto rollback = ApplySceneVariant(*replay, *after, *before);
+            return rollback == Variants::Result::Applied ? "Couldn't record undo; the prior scene state was restored" :
+                                                            "Undo setup and scene recovery failed; reopen the replay";
+        }
+        return std::format("Recalled Scene variant {}: {} props, materials and look", slot + 1, after->props.size());
+    }
+    catch (const std::exception& error)
+    {
+        LOG_ERROR("Scene variant failed: {}", error.what());
+        return "Couldn't read or write this scene variant";
+    }
+
+    bool Save() try
     {
         if (!IsCurrent())
-            return;
+            return false;
+        const auto key = SessionDiagnostics::CurrentKey(*Mod::GetGameInterface());
+        // A concurrent edit stays dirty even when this snapshot succeeds.
+        const auto actorsRevision = generation.load();
+        const auto settingsRevision = GetSceneSettingsGeneration();
         ActorLogic::Scene scene;
         {
             std::lock_guard lock(mutex);
@@ -270,7 +912,9 @@ namespace IWXMVM::Components::Actors
         Loadouts::GetChoices(choices);
         PlayerAnimation::GetChoices(choices);
         scene.players = PlayerLookLogic::ChoicesToJson(choices);
-        auto root = ActorLogic::SceneToJson(scene, Mod::GetGameInterface()->GetDemoInfo().name);
+        scene.worldMaterials = StockSurfaceTextures::ToJson();
+        const auto demo = Mod::GetGameInterface()->GetDemoInfo();
+        auto root = ActorLogic::SceneToJson(scene, demo.name, ResolveClipTakeScope(demo));
         // whose it is, and the last scene of another PC's read for the demo
         root["by"] = DemoFile::GetSelf();
         if (!carriedRead.empty())
@@ -279,8 +923,10 @@ namespace IWXMVM::Components::Actors
         // written next to it first, so a crash while writing doesn't leave half a scene
         const auto path = GetScenePath();
         std::filesystem::create_directories(path.parent_path());
+        if (!KeepUnboundClipTakes(path)) return false;
         // (a scene without actors in place of one with them: that one kept beside it)
-        if (scene.actors.empty())
+        const bool empty = scene.actors.empty() && scene.worldMaterials.empty();
+        if (empty)
             if (const auto before = ReadOwnScene(path); before.own.content)
             {
                 auto kept = path;
@@ -293,25 +939,113 @@ namespace IWXMVM::Components::Actors
         {
             std::ofstream file(temporary);
             file << root.dump(4);
+            file.close();
             if (!file)
             {
                 LOG_ERROR("Failed to write the actors of this demo to {}", temporary.string());
-                return;
+                return false;
             }
         }
         std::error_code error;
         std::filesystem::rename(temporary, path, error);
         if (error)
+        {
             LOG_ERROR("Failed to save the actors of this demo to {}: {}", path.string(), error.message());
+            return false;
+        }
+        SessionDiagnostics::ledger.Record(key, SessionDiagnostics::Part::Scene, std::chrono::system_clock::now());
 
         // and inside the demo's file, once what it carries was looked at (one without actors taken out of it)
         if (const auto film = DemoFile::GetFilm(); !film.empty() && film == filmLookedAt && DemoFile::IsKeeping())
-            DemoFile::Write(film, DemoSceneLogic::SCENE, scene.actors.empty() ? std::string() : root.dump());
+        {
+            ClipTakeArchive::StripFromScene(root);
+            DemoFile::Write(film, DemoSceneLogic::SCENE, empty ? std::string() : root.dump());
+        }
+        savedGeneration = actorsRevision;
+        savedSceneSettingsGeneration = settingsRevision;
+        return true;
+    }
+    catch (const std::exception& error)
+    {
+        LOG_ERROR("Scene save failed: {}", error.what());
+        return false;
     }
 
     // (a scene from before looks, its picked walks made looks: see ActorLogic::ConvertPickedWalks; returns whether it
     // was)
     bool ConvertOldWalks(Types::Actor& actor);
+
+    // Only referenced assets are checked. Absence from a live catalog is not proof the asset is missing.
+    SessionDiagnostics::Findings InspectSceneAssets(SceneAssetInventory::Inventory inventory)
+    {
+        namespace Inventory = SceneAssetInventory;
+        using Check = Inventory::Status;
+        const auto film = DemoFile::GetFilm();
+        const auto catalog = GetCatalog();
+        LocalAssetMetadata::Probe metadata;
+        return std::move(inventory).Check([&](const Inventory::Request& item) {
+            if (item.source == Inventory::Source::CurrentClip)
+                return (KillstreakLogic::IsMotion(item.ref) || (catalog && catalog->FindAnimation(item.ref)))
+                    ? Check::Ready : Check::Unchecked;
+            if (item.source == Inventory::Source::ResidentProp)
+                return catalog && std::ranges::binary_search(catalog->props, item.ref) ? Check::Ready : Check::Unchecked;
+            try
+            {
+                if (!ValidMaterialReference(item.ref))
+                    return Check::Unchecked;
+                const auto raw = PathUtils::FromUtf8(item.ref);
+                if (!Inventory::SupportedExtension(item.kind, item.source, raw.extension().native()))
+                    return Check::Unchecked;
+                if (!raw.is_absolute() && (raw.has_root_name() || raw.has_root_directory() ||
+                    item.source != Inventory::Source::BesideFilm || !film.is_absolute()))
+                    return Check::Unchecked;
+                const auto path = raw.is_absolute() ? raw.lexically_normal() : ExternalPropPath::Resolve(film, item.ref);
+                if (!ValidMaterialReference(ExternalPropPath::Utf8(path)))
+                    return Check::Unchecked;
+                switch (metadata.File(path))
+                {
+                    case LocalAssetMetadata::Status::Ready: return Check::Ready;
+                    case LocalAssetMetadata::Status::Missing: return Check::Missing;
+                    case LocalAssetMetadata::Status::Unchecked: return Check::Unchecked;
+                }
+            }
+            catch (const std::exception&)
+            {
+                return Check::Unchecked;
+            }
+            return Check::Unchecked;
+        });
+    }
+
+    bool RefreshSceneAssetSummary() try
+    {
+        auto* game = Mod::GetGameInterface();
+        if (!game || !loaded || loadPending || !VariantEditSafe() || game->GetGameState() != Types::GameState::InDemo)
+            return false;
+        const auto key = SessionDiagnostics::CurrentKey(*game);
+        if (key.identity.file.empty() || key.identity.map.empty() || key.identity.replay != loadedName)
+            return false;
+        const auto sceneRevision = generation.load();
+        const auto worldRevision = StockSurfaceTextures::revision.load();
+        SceneAssetInventory::Inventory inventory;
+        {
+            std::lock_guard lock(mutex);
+            SceneAssetInventory::CollectActors(inventory, actors);
+        }
+        SceneAssetInventory::CollectWorld(inventory, StockSurfaceTextures::ToJson(), StockSurfaceTextures::FILE_PREFIX);
+        auto findings = InspectSceneAssets(std::move(inventory));
+        const auto current = SessionDiagnostics::CurrentKey(*game);
+        if (key.generation != current.generation || key.identity != current.identity ||
+            !loaded || loadPending || !VariantEditSafe() || sceneRevision != generation.load() ||
+            worldRevision != StockSurfaceTextures::revision.load())
+            return false;
+        SessionDiagnostics::ledger.Report(key, std::move(findings));
+        return true;
+    }
+    catch (const std::exception&)
+    {
+        return false;
+    }
 
     // the demo's scene: this PC's, else one its file carries (see LookAtFilm)
     void Load(std::optional<ActorLogic::Scene> carried = std::nullopt)
@@ -326,7 +1060,14 @@ namespace IWXMVM::Components::Actors
             {
                 std::ifstream file(path);
                 const auto root = nlohmann::json::parse(file);
-                scene = ActorLogic::SceneFromJson(root, Mod::GetGameInterface()->GetDemoInfo().endTick);
+                const auto demo = Mod::GetGameInterface()->GetDemoInfo();
+                const auto& scope = ResolveClipTakeScope(demo);
+                const auto archived = ClipTakeArchive::StoredKey(root);
+                if (!archived.empty() && archived != scope)
+                    unboundClipTakes = UnboundClipTakeArchive{path, std::string(archived)};
+                else
+                    unboundClipTakes.reset();
+                scene = ActorLogic::SceneFromJson(root, demo.endTick, scope);
                 carriedRead = root.value("carriedRead", std::string());
             }
             catch (const std::exception& e)
@@ -345,8 +1086,17 @@ namespace IWXMVM::Components::Actors
         else
             carriedRead.clear();
 
+        // Keep the preflight result before moving this scene's actors into the active editor.
+        const auto assetKey = SessionDiagnostics::CurrentKey(*Mod::GetGameInterface());
+        SceneAssetInventory::Inventory assetInventory;
+        SceneAssetInventory::CollectActors(assetInventory, scene.actors);
+        SceneAssetInventory::CollectWorld(assetInventory, scene.worldMaterials, StockSurfaceTextures::FILE_PREFIX);
+        auto assetReport = InspectSceneAssets(std::move(assetInventory));
+        SessionDiagnostics::ledger.Report(assetKey, std::move(assetReport));
+
         {
             std::lock_guard lock(mutex);
+            armedStockGroup.reset();
             actors.clear();
             // ids of this session, and the actors looked at with them
             std::map<std::uint32_t, std::uint32_t> ids;
@@ -388,7 +1138,8 @@ namespace IWXMVM::Components::Actors
         const auto choices = PlayerLookLogic::ChoicesFromJson(scene.players);
         Loadouts::SetChoices(choices);
         PlayerAnimation::SetChoices(choices);
-        savedPlayerGeneration = GetPlayerGeneration();
+        StockSurfaceTextures::LoadJson(scene.worldMaterials);
+        savedSceneSettingsGeneration = GetSceneSettingsGeneration();
         // (scenes from before looks: their picked walks become looks, keeping their arrival; those from before deaths had
         // one rule: a death that follows the path falls where it is, not a change to undo)
         for (const auto& loaded : GetActors())
@@ -425,6 +1176,13 @@ namespace IWXMVM::Components::Actors
     {
         filmLookedAt = film;
         const auto path = GetScenePath();
+        // A local film can be resolved after the normal scene-load timeout. Restore its archive this one time only
+        // if the exact local scene is still untouched. Never reload away actor edits or an in-place texture/look edit.
+        if (unboundClipTakes && unboundClipTakes->scenePath == path &&
+            unboundClipTakes->loadedGeneration == generation.load() &&
+            GetSceneSettingsGeneration() == savedSceneSettingsGeneration &&
+            ResolveClipTakeScope(Mod::GetGameInterface()->GetDemoInfo()) == unboundClipTakes->scope)
+            Load();
         auto mine = ReadOwnScene(path);
         auto read = ReadSceneInFilm(film);
         // (right after the demo's own was read: what it changed of it, as a scene from before is made today's, is of
@@ -455,6 +1213,7 @@ namespace IWXMVM::Components::Actors
         if (mine.own.content)
         {
             (*mine.root)["by"] = DemoFile::GetSelf();
+            ClipTakeArchive::StripFromScene(*mine.root);
             DemoFile::Write(film, DemoSceneLogic::SCENE,
                             mine.root->dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
         }
@@ -487,6 +1246,9 @@ namespace IWXMVM::Components::Actors
 
         // a demo's actors stand in its map
         Events::RegisterListener(EventType::PreDemoLoad, [] {
+            ++sceneVariantEpoch;
+            SessionDiagnostics::ledger.SetCurrent({});
+            StockSurfaceTextures::Clear();
             // the setup may have run meanwhile
             RescanCharacterZones();
             std::lock_guard lock(mutex);
@@ -506,6 +1268,9 @@ namespace IWXMVM::Components::Actors
             loadPending = false;
             filmLookedAt.clear();
             carriedRead.clear();
+            clipTakeScopeFile.clear();
+            activeClipTakeScope.clear();
+            unboundClipTakes.reset();
             loaded = false;
         });
         Events::RegisterListener(EventType::PostDemoLoad, [] { loadPending = true; });
@@ -518,6 +1283,8 @@ namespace IWXMVM::Components::Actors
                 loadPending = false;
                 filmLookedAt.clear();
                 Load();
+                if (unboundClipTakes)
+                    unboundClipTakes->loadedGeneration = generation.load();
                 loaded = true;
                 loadedName = Mod::GetGameInterface()->GetDemoInfo().name;
                 loadedFilm = DemoFile::GetFilm();
@@ -534,23 +1301,23 @@ namespace IWXMVM::Components::Actors
             ReplanMeasuredPaths();
             if ((generation != savedGeneration &&
                  std::chrono::steady_clock::now() - changedAt > std::chrono::milliseconds(500)) ||
-                GetPlayerGeneration() != savedPlayerGeneration)
+                GetSceneSettingsGeneration() != savedSceneSettingsGeneration)
             {
-                savedGeneration = generation;
-                savedPlayerGeneration = GetPlayerGeneration();
-                Save();
+                static std::chrono::steady_clock::time_point retryAfter{};
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= retryAfter)
+                    retryAfter = Save() ? std::chrono::steady_clock::time_point{} : now + std::chrono::seconds(2);
             }
         });
     }
 
-    void SaveIfChanged()
+    SessionDiagnostics::Attempt SaveIfChanged()
     {
-        if ((generation == savedGeneration && GetPlayerGeneration() == savedPlayerGeneration) || loadPending ||
-            Mod::GetGameInterface()->GetGameState() != Types::GameState::InDemo)
-            return;
-        savedGeneration = generation;
-        savedPlayerGeneration = GetPlayerGeneration();
-        Save();
+        if (loadPending || Mod::GetGameInterface()->GetGameState() != Types::GameState::InDemo)
+            return SessionDiagnostics::Attempt::Waiting;
+        if (generation == savedGeneration && GetSceneSettingsGeneration() == savedSceneSettingsGeneration)
+            return SessionDiagnostics::Attempt::Unchanged;
+        return Save() ? SessionDiagnostics::Attempt::Saved : SessionDiagnostics::Attempt::Failed;
     }
 
     void SetCatalog(std::shared_ptr<const Types::ActorCatalog> newCatalog)
@@ -711,6 +1478,7 @@ namespace IWXMVM::Components::Actors
             if (copy.placedProp)
             {
                 copy.placedProp->id = PropLogic::MakeId(actors, *Props::GetKeyed());
+                copy.placedProp->replacesMapProp.reset();
                 UndoHistory::Get().BeginGroup("duplicate " + it->name);
             }
             Record("duplicate " + it->name);
@@ -737,14 +1505,197 @@ namespace IWXMVM::Components::Actors
         return copy->id;
     }
 
+    // Only the existing public picker and checked native original-pose interface are used.
+    static bool LiveStock(GameInterface& game, const Types::BakedPropSource& s)
+    {
+        if (!s.originalPose) return false;
+        const auto native = game.GetOriginalMapPropPose(s);
+        return native && RushPinLinks::Matches(RushStockGroup::Pose(s.position,native->angles,native->scale),
+                                                RushStockGroup::Rest(s));
+    }
+
+    // Read-only measurements are taken outside the scene lock. Both stock picking and edits
+    // begun from a scene row use the same authenticated body and pin identities.
+    static std::optional<ArmedStockGroup> InspectRushStockGroup(
+        std::uint32_t id, const Types::BakedPropSource& source, const std::vector<Types::Actor>& scene,
+        void (*notify)(const char*))
+    {
+        auto* game=Mod::GetGameInterface();
+        if (!game || game->GetGameState()!=Types::GameState::InDemo || game->IsDemoSeeking()) return {};
+        const auto film=game->GetDemoInfo().path;
+        if (film.empty()) return {};
+        const auto probe=[&](const RushPinLinks::Pose& rest)->std::optional<Types::BakedPropSource> {
+            const auto& p=rest.position; const auto& a=rest.angles;
+            const auto axes=MathUtils::AnglesToAxis({a[0],a[1],a[2]});
+            // Centroid and outward normal of a measured LOD0 strap triangle (in game units).
+            // The ray starts 0.5 units above that face, never at the center of some nearby model.
+            const auto center=glm::vec3(p[0],p[1],p[2])+axes*(glm::vec3(16.6093f,.5396f,.0703f)*rest.scale);
+            const auto n=axes*glm::vec3(0,.70710678f,.70710678f);
+            const auto hit=game->PickMapProp(center+n*.5f,-n);
+            if (!hit || !std::isfinite(hit->distance) || hit->distance<.05f || hit->distance>1.f)
+                return {};
+            return hit->source;
+        };
+        auto evidence=RushStockGroup::Gather(scene,source,probe,[&](const auto& s){return LiveStock(*game,s);});
+        ArmedStockGroup group{id,film,std::move(evidence),notify};
+        // A missed face on a transient render frame must not poison this selection forever.
+        if (group.evidence.error)
+            group.retryAfter=std::chrono::steady_clock::now()+std::chrono::milliseconds(750);
+        return group;
+    }
+
+    void ArmRushStockGroup(std::uint32_t id, void (*notify)(const char*))
+    {
+        const auto version=generation.load();
+        const auto body=GetActor(id);
+        if (!body || !body->placedProp || !body->placedProp->replacesMapProp ||
+            !RushStockGroup::Pattern(*body->placedProp->replacesMapProp)) return;
+        auto result=InspectRushStockGroup(id,*body->placedProp->replacesMapProp,GetActors(),notify);
+        std::lock_guard lock(mutex);
+        if (result && generation.load()==version && !loadPending && selected==id)
+            armedStockGroup=std::move(result);
+    }
+
     void Update(const Types::Actor& actor, bool sameStep, std::string_view label)
     {
-        std::lock_guard lock(mutex);
-        const auto it = std::ranges::find(actors, actor.id, &Types::Actor::id);
+        std::unique_lock lock(mutex);
+        auto it = std::ranges::find(actors, actor.id, &Types::Actor::id);
         auto sorted = actor;
         SortClips(sorted);
         if (it == actors.end() || *it == sorted)
             return;
+
+        // A parent edit converts the authored pose to another coordinate space; it is
+        // not a world-space move. Recheck the prerequisite under the scene lock, then
+        // use the ordinary single native undo rather than re-running the pin picker.
+        const auto rushParentChanged = [&] {
+            if (!it->placedProp || !it->placedProp->replacesMapProp ||
+                !sorted.placedProp || !sorted.placedProp->replacesMapProp) return false;
+            const auto& before = *it->placedProp->replacesMapProp;
+            const auto& after = *sorted.placedProp->replacesMapProp;
+            return before.Matches(after) && before.parentIndex != after.parentIndex &&
+                   RushStockGroup::Pattern(before);
+        }();
+        if (rushParentChanged) {
+            if (loadPending) return;
+            if (const auto reason=RushStockGroup::ReparentUnavailable(
+                    *it,actors,sorted.placedProp->replacesMapProp->parentIndex)) {
+                LOG_WARN("{}",reason); return;
+            }
+        }
+
+        // The eye, row menu and gizmo can edit an existing actor without a viewport pick.
+        // Authenticate a measured body on its first placement edit from any of those routes.
+        // Never steal selection or discard another selected body's prepared group.
+        std::optional<ArmedStockGroup> rowGroup;
+        const bool changed=!rushParentChanged && RushStockGroup::Changed(*it,sorted);
+        const bool hasTicket=armedStockGroup && armedStockGroup->id==actor.id;
+        const bool retry=changed && hasTicket && armedStockGroup->evidence.error &&
+                         std::chrono::steady_clock::now()>=armedStockGroup->retryAfter;
+        if (changed && (!hasTicket || retry) && it->placedProp && it->placedProp->replacesMapProp) {
+            const auto source=*it->placedProp->replacesMapProp;
+            if (!source.parentIndex && RushStockGroup::Pattern(source)) {
+                if (loadPending) return;
+                auto notify=retry ? armedStockGroup->notify : nullptr;
+                std::string retryFilm;
+                const char* reported=nullptr;
+                if (retry) {
+                    auto* game=Mod::GetGameInterface();
+                    if (!Playback::IsPaused() || CaptureManager::Get().IsCapturing() || !game ||
+                        game->GetGameState()!=Types::GameState::InDemo || game->IsDemoSeeking() ||
+                        game->GetDemoInfo().path!=armedStockGroup->film) return;
+                    retryFilm=armedStockGroup->film;
+                    if (armedStockGroup->notified) reported=armedStockGroup->evidence.error;
+                    armedStockGroup->retryAfter=std::chrono::steady_clock::now()+std::chrono::milliseconds(750);
+                }
+                const auto version=generation.load();
+                const auto snapshot=actors;
+                const auto selectionBefore=selected;
+                lock.unlock();
+                rowGroup=InspectRushStockGroup(sorted.id,source,snapshot,notify);
+                lock.lock();
+                if (!rowGroup || loadPending || generation.load()!=version || selected!=selectionBefore ||
+                    (retry && retryFilm!=rowGroup->film)) return;
+                if (reported && rowGroup->evidence.error && std::string_view(reported)==rowGroup->evidence.error)
+                    rowGroup->notified=true;
+                it=std::ranges::find(actors,sorted.id,&Types::Actor::id);
+                if (it==actors.end()) return;
+                if (selected==sorted.id) {
+                    armedStockGroup=std::move(rowGroup);
+                    rowGroup.reset();
+                }
+            }
+        }
+
+        auto* group=rowGroup ? &*rowGroup :
+            (armedStockGroup && armedStockGroup->id==sorted.id ? &*armedStockGroup : nullptr);
+        if (group && changed) {
+            auto& arm=*group;
+            const auto stop=[&](const char* why){
+                if (!arm.notified) {
+                    if (arm.notify) arm.notify(why);
+                    else LOG_WARN("{}",why);
+                }
+                arm.notified=true;
+            };
+            auto* game=Mod::GetGameInterface();
+            if (loadPending || !game || game->GetGameState()!=Types::GameState::InDemo ||
+                game->IsDemoSeeking() || game->GetDemoInfo().path!=arm.film) {
+                stop("Replay changed. No group edit applied."); return;
+            }
+            if (arm.evidence.error) {stop(arm.evidence.error);return;}
+            bool linked=arm.evidence.count>0;
+            for (std::size_t i=0; i<arm.evidence.count && linked; ++i) {
+                const auto& required=arm.evidence.pins[i];
+                std::size_t matches=0;
+                for (const auto& row:actors)
+                    if (row.placedProp && row.placedProp->replacesMapProp) {
+                        const auto& s=*row.placedProp->replacesMapProp;
+                        if (s.world==required.world && s.index==required.index) {
+                            if (!s.Matches(required) || s.parentIndex!=arm.evidence.body.index) linked=false;
+                            ++matches;
+                        }
+                    }
+                linked=linked && matches==1;
+            }
+            if (linked) {
+                // Restored rows can point at the same native instance. A linked pin's
+                // transform is undefined with two owners; do not hide only one body.
+                const auto& original=arm.evidence.body;
+                const auto* pattern=RushStockGroup::Pattern(original);
+                const auto bodyRows=std::ranges::count_if(actors,[&](const Types::Actor& row) {
+                    if (!row.placedProp || !row.placedProp->replacesMapProp) return false;
+                    const auto& s=*row.placedProp->replacesMapProp;
+                    return s.world==original.world && (s.index==original.index ||
+                        (RushPinLinks::Name(s.model)==pattern->model && RushStockGroup::Pattern(s)==pattern));
+                });
+                if (bodyRows!=1 || !it->placedProp || !it->placedProp->replacesMapProp ||
+                    !it->placedProp->replacesMapProp->Matches(original)) {
+                    stop("Ambiguous stock body. Nothing moved.");return;
+                }
+            } else {
+                if (!Playback::IsPaused() || CaptureManager::Get().IsCapturing())
+                    {stop("Pause this replay before moving the group.");return;}
+                const auto tick=Playback::TimelineToActorTick(Playback::GetTimelineTick());
+                const auto keys=Props::GetKeyed();
+                if (!keys) {stop("Prop tracks are unavailable. Nothing moved.");return;}
+                const auto make=[](const auto& s, std::uint32_t start, std::uint32_t end) {
+                    const auto pose=*s.originalPose;
+                    auto a=ActorLogic::MakeProp(s.model,s.position,pose.angles.y,0,end);
+                    auto& p=*a.placedProp;
+                    p.start=start;p.end=end;p.pitch=pose.angles.x;p.roll=pose.angles.z;p.scale=pose.scale;
+                    return a;
+                };
+                auto batch=RushStockGroup::Plan(arm.evidence,sorted,actors,nextId,*keys,tick,make,
+                                                [&](const auto& s){return LiveStock(*game,s);});
+                if (batch.error) {stop(batch.error);return;}
+                Record(label.empty()?"change "+it->name:std::string(label),sameStep);
+                actors.swap(batch.scene); nextId=batch.next;
+                arm.notified=false;
+                Changed();
+                return;
+            }
+        }
         // (paths with gaits: one from before them walks as it did, fitted only as it was, until a gait is picked; and
         // after edits of its clips, its one-offs going on to be where their anchors are)
         if (sorted.movement == Types::ActorMovement::Path && !sorted.stretches.empty())
@@ -813,8 +1764,29 @@ namespace IWXMVM::Components::Actors
         if (!sameStep)
             std::erase_if(notes, [&](const Note& note) { return note.actor == sorted.id; });
         Record(label.empty() ? "change " + it->name : std::string(label), sameStep);
+        if (rushParentChanged && armedStockGroup && armedStockGroup->id==sorted.id)
+            armedStockGroup.reset();
         *it = std::move(sorted);
         Changed();
+    }
+
+    bool CommitClipTimingBatch(std::uint32_t expectedGeneration, std::uint32_t endTick,
+                               std::span<const ActorClipTimingBatch::Edit> edits)
+    {
+        std::lock_guard lock(mutex);
+        if (loadPending) return false;
+        const auto applied = ActorClipTimingBatch::Apply(actors, expectedGeneration, generation.load(), endTick, edits,
+            [&](const auto& rows) {
+                history.EndStep();
+                Record("ripple selected tracks");
+                std::erase_if(notes, [&](const Note& note) {
+                    return rows.contains({note.actor, false}) || rows.contains({note.actor, true});
+                });
+            });
+        if (!applied) return false;
+        history.EndStep();
+        Changed();
+        return true;
     }
 
     void Remove(std::uint32_t id)
@@ -857,6 +1829,23 @@ namespace IWXMVM::Components::Actors
             Props::ClearKeys(*prop);
             UndoHistory::Get().EndGroup();
         }
+    }
+
+    bool SetTimelineFolder(std::uint32_t actor, std::string_view folder)
+    {
+        auto name = Types::TrackFolderMembership::Name(folder);
+        if (!name) return false;
+        std::lock_guard lock(mutex);
+        if (loadPending) return false;
+        const auto it = std::ranges::find(actors, actor, &Types::Actor::id);
+        if (it == actors.end()) return false;
+        if (it->timelineFolder == *name) return true;
+        history.EndStep();
+        Record(std::format("move {} to a timeline folder", it->name));
+        it->timelineFolder = std::move(*name);
+        Changed();
+        history.EndStep();
+        return true;
     }
 
     void Reorder(std::span<const std::uint32_t> order)
@@ -972,6 +1961,7 @@ namespace IWXMVM::Components::Actors
         std::lock_guard lock(mutex);
         if (selected != id)
         {
+            armedStockGroup.reset();
             selectedClip.reset();
             selectedFaceClip.reset();
             selectedWaypoint.reset();
@@ -1922,6 +2912,21 @@ namespace IWXMVM::Components::Actors
                                                 (actor->effect || actor->light || actor->placedProp || actor->mortar)});
     }
 
+    void RequestPropSurfaceAlignment(std::uint32_t id, glm::vec3 origin, glm::vec3 direction)
+    {
+        const auto tick = Playback::GetActorTick();
+        std::lock_guard lock(mutex);
+        std::erase_if(placementRequests, [&](const PlacementRequest& request) {
+            return request.id == id && !request.waypoint;
+        });
+        placementRequests.push_back({.id = id,
+                                     .origin = origin,
+                                     .direction = direction,
+                                     .tick = tick,
+                                     .surface = true,
+                                     .alignPropToSurface = true});
+    }
+
     void RequestClipToGround(std::uint32_t id, glm::vec3 position, std::optional<std::size_t> waypoint)
     {
         const auto tick = Components::Playback::GetActorTick();
@@ -2206,7 +3211,27 @@ namespace IWXMVM::Components::Actors
                 if (std::abs(out.z) < 0.999f)
                     placed.yaw = glm::degrees(std::atan2(out.y, out.x));
             }
-            if (Props::MoveTo(*actor, placed, "move " + actor->name))
+            else if (request.alignPropToSurface)
+            {
+                const auto& prop = *placed.placedProp;
+                // An attached stock part's transform comes from its parent; don't edit a hidden base pose.
+                if (prop.replacesMapProp && prop.replacesMapProp->parentIndex)
+                    return;
+                const glm::vec3 previous{prop.pitch, placed.yaw, prop.roll};
+                const auto f = MathUtils::ForwardVectorFromAngles(previous);
+                const auto aligned = PropSurfaceBasis::Align({normal.x, normal.y, normal.z}, {f.x, f.y, f.z});
+                if (!aligned)
+                    return;  // no usable normal, no change
+                const auto& [forward, left, up] = *aligned;
+                const auto angles = MathUtils::NearestAngles(
+                    {{forward[0], forward[1], forward[2]}, {left[0], left[1], left[2]}, {up[0], up[1], up[2]}},
+                    previous);
+                placed.placedProp->pitch = angles.x;
+                placed.yaw = angles.y;
+                placed.placedProp->roll = angles.z;
+            }
+            const auto label = request.alignPropToSurface ? "align " : "move ";
+            if (Props::MoveTo(*actor, placed, label + actor->name))
                 Update(*actor, true);
             return;
         }

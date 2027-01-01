@@ -1,6 +1,7 @@
 #include "StdInclude.hpp"
 #include "KeyframeManager.hpp"
 #include "DollyAim.hpp"
+#include "Nexifly/Components/DollyAimFollow.hpp"
 
 #include "Resources.hpp"
 #include "Utilities/MathUtils.hpp"
@@ -449,8 +450,6 @@ namespace IWXMVM::Components
         });
 
         Events::RegisterListener(EventType::OnFrame, [&]() {
-            Components::KeyframeSerializer::WriteRecentIfChanged();
-
             if (IWXMVM::Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo && justLoadedDemo)
             {
                 Components::KeyframeSerializer::ReadRecent();
@@ -460,6 +459,9 @@ namespace IWXMVM::Components
             // (those the demo's file carries, for a file found after the demo started)
             else if (!justLoadedDemo && Components::KeyframeSerializer::LookAtFilm())
                 UI::TimelineGraph::Refit();
+
+            if (!justLoadedDemo)
+                Components::KeyframeSerializer::WriteRecentIfChanged();
         });
     }
 
@@ -683,6 +685,15 @@ namespace IWXMVM::Components
 
     void KeyframeManager::ApplyDollyAim(Types::CameraData& pose, std::uint32_t tick) const
     {
+        // A local preview constraint can temporarily override the authored lane, never rewrite it.
+        if (DollyAimFollow::GetActorId())
+            if (const auto live = DollyAimFollow::Point(tick, GetCameraCount());
+                live && DollyAimFollow::HasDirection(pose.position, *live))
+            {
+                AimDollyAt(double(live->x) - pose.position.x, double(live->y) - pose.position.y,
+                          double(live->z) - pose.position.z, pose.rotation.x, pose.rotation.y);
+                return;
+            }
         // Playback holds a stable snapshot while the editor adds, drags or removes target keys.
         const auto points = dollyAimKeys.load();
         if (!points)

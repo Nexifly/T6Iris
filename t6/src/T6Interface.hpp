@@ -18,6 +18,7 @@
 #include "Camera.hpp"
 #include "Bones.hpp"
 #include "Props.hpp"
+#include "Nexifly/MapPropPicker.hpp"
 #include "Components/DvarControls.hpp"
 
 // Black Ops II multiplayer (t6mp) on the Redacted LAN client.
@@ -366,6 +367,43 @@ namespace IWXMVM::T6
             return Types::GameState::InGame;
         }
 
+        bool CanSpawnPrivateMatchBots() override
+        {
+            return !Props::LocalMatchStageMap().empty() && GetModuleHandleW(L"ExtendedBots.Red32n");
+        }
+
+        bool SpawnPrivateMatchBots(int count) override
+        {
+            if (count < 1 || count > 12 || !CanSpawnPrivateMatchBots())
+                return false;
+            Functions::Cbuf_AddText(std::format("spawnBot {}", count));
+            return true;
+        }
+
+        std::optional<int> GetPrivateMatchBotDifficulty() override
+        {
+            if (Props::LocalMatchStageMap().empty())
+                return std::nullopt;
+            const auto value = Functions::GetDvarNumber("bot_difficulty");
+            return value && *value >= 0.0f && *value <= 3.0f ? std::optional(static_cast<int>(*value)) : std::nullopt;
+        }
+
+        bool SetPrivateMatchBotDifficulty(int level) override
+        {
+            if (level < 0 || level > 3 || !GetPrivateMatchBotDifficulty())
+                return false;
+            Functions::Cbuf_AddText(std::format("set bot_difficulty {}", level));
+            return true;
+        }
+
+        bool OpenPrivateMatchPauseMenu() override
+        {
+            if (Props::LocalMatchStageMap().empty())
+                return false;
+            Functions::Cbuf_AddText("togglemenu");
+            return true;
+        }
+
         bool IsPlayingDemo() override
         {
             return Theater::IsFilmPlaying();
@@ -606,6 +644,11 @@ namespace IWXMVM::T6
             playDemoError = Theater::PlayFilmFromLobby(demoPath);
             if (!playDemoError.empty())
                 LOG_WARN("T6: not playing {}: {}", demoPath.filename().string(), playDemoError);
+        }
+
+        std::string_view GetAcceptedReplayMap(const std::filesystem::path& file) override
+        {
+            return Theater::GetAcceptedReplayMap(file);
         }
 
         std::string GetPlayDemoError() override
@@ -1454,6 +1497,30 @@ namespace IWXMVM::T6
             return Props::GetModelMesh(model);
         }
 
+        std::optional<MapPropHit> PickMapProp(glm::vec3 origin, glm::vec3 direction) override
+        {
+            return GetGameState() == Types::GameState::InDemo ? MapPropPicker::Pick(origin, direction) : std::nullopt;
+        }
+
+        std::optional<MapPropHit> PickVisibleMapProp(glm::vec3 origin, glm::vec3 direction,
+                                                   std::span<const std::uint32_t> excluded) override
+        {
+            return GetGameState() == Types::GameState::InDemo ? MapPropPicker::Pick(origin, direction, excluded, true)
+                                                              : std::nullopt;
+        }
+
+        std::optional<Types::BakedPropPose> GetOriginalMapPropPose(const Types::BakedPropSource& source) override
+        {
+            return GetGameState() == Types::GameState::InDemo ? MapPropPicker::GetOriginalPose(source) : std::nullopt;
+        }
+
+        std::optional<MapSurfaceHit> InspectMapSurface(glm::vec3 origin, glm::vec3 direction,
+                                                      std::span<const std::uint32_t> excluded = {}) override
+        {
+            return GetGameState() == Types::GameState::InDemo ? MapPropPicker::InspectSurface(origin, direction, excluded)
+                                                              : std::nullopt;
+        }
+
         std::vector<std::string> GetTargetBones(const Types::BoneCameraTarget& target) override
         {
             // (a prop's own, as its model has them)
@@ -1461,9 +1528,20 @@ namespace IWXMVM::T6
                 if (auto own = Props::GetPropBoneNames(static_cast<std::uint32_t>(target.id)); !own.empty())
                     return own;
             auto bones = GetSupportedBoneNames();
-            // (an actor's chest and neck, and the gun on its back, too)
+            if (target.kind == Types::BoneCameraTargetKind::Player)
+            {
+                const auto actual = Bones::GetPlayerBoneNames(target.id);
+                bones.insert(bones.end(), actual.begin(), actual.end());
+            }
             if (target.kind == Types::BoneCameraTargetKind::Actor)
+            {
                 bones.insert(bones.end(), {"j_spine4", "j_neck", "tag_stowed_back"});
+                if (target.id > 0)
+                {
+                    const auto actual = Props::GetActorBoneNames(static_cast<std::uint32_t>(target.id));
+                    bones.insert(bones.end(), actual.begin(), actual.end());
+                }
+            }
             return bones;
         }
 

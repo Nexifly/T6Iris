@@ -170,10 +170,16 @@ namespace IWXMVM::T6::LeftHand
         const auto find = [&](std::uint16_t name) -> std::optional<std::uint8_t> {
             if (name == 0)
                 return std::nullopt;
+            std::optional<std::uint8_t> found;
             for (std::uint32_t b = 0; b < count; ++b)
-                if (body.names[b] == name)
-                    return static_cast<std::uint8_t>(b);
-            return std::nullopt;
+            {
+                if (body.names[b] != name)
+                    continue;
+                if (found)
+                    return std::nullopt; // An ambiguous joint cannot define the grip.
+                found = static_cast<std::uint8_t>(b);
+            }
+            return found;
         };
         const auto spine = find(names.spine), gun = find(names.gun);
         const auto left = std::array{find(names.clavicleLeft), find(names.shoulderLeft), find(names.elbowLeft),
@@ -200,6 +206,7 @@ namespace IWXMVM::T6::LeftHand
         rig.leftParents = {*spine, *left[0], *left[1], *left[2]};
         rig.rightParents = {*spine, *right[0], *right[1], *right[2]};
 
+        const auto twist = find(names.twistLeft); // Optional: otherwise inherit the forearm as animated.
         // the parts of the arm: each bone is of its parent's part, but the ones that start a part
         std::vector<Part> parts(count, Part::None);
         for (std::uint32_t b = 0; b < count; ++b)
@@ -211,14 +218,18 @@ namespace IWXMVM::T6::LeftHand
                 if (parent >= 0 && parent < static_cast<std::int32_t>(b))
                     part = parts[parent];
             }
-            const auto name = body.names[b];
-            part = name == names.shoulderLeft ? Part::Upper
-                   : name == names.elbowLeft  ? Part::Forearm
-                   : name == names.wristLeft  ? Part::Hand
-                   : name == names.twistLeft  ? Part::Twist
-                                              : part;
-            // (what hangs from the twist bone goes with the forearm)
-            parts[b] = part == Part::Twist && name != names.twistLeft ? Part::Forearm : part;
+            // The twist belongs to the support forearm only, even if another branch uses its name.
+            if (part == Part::Twist)
+                part = Part::Forearm;
+            if (b == rig.shoulder)
+                part = Part::Upper;
+            else if (b == rig.elbow)
+                part = Part::Forearm;
+            else if (b == rig.wrist)
+                part = Part::Hand;
+            else if (part == Part::Forearm && twist && b == *twist)
+                part = Part::Twist;
+            parts[b] = part;
         }
         for (std::uint32_t b = 0; b < count; ++b)
             if (parts[b] != Part::None)

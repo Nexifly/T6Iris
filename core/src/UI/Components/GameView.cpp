@@ -3,9 +3,12 @@
 #include "UI/Components/CaptureMenu.hpp"
 
 #include "UI/Theme.hpp"
+#include "Nexifly/UI/ScatterGuide.hpp"
+#include "Graphics/GizmoState.hpp"
 
 #include "UI/ImGuiEx/ImGuiExtensions.hpp"
 #include "Mod.hpp"
+#include "Nexifly/UI/ShotReview.hpp"
 #include "D3D9.hpp"
 #ifdef IRIS_RT
 #include "D3D11.hpp"
@@ -141,6 +144,20 @@ namespace IWXMVM::UI
         auto& graphicsManager = GFX::GraphicsManager::Get();
         const bool gizmoShown = graphicsManager.IsGizmoShown();
         const auto subject = GetGizmoSubject();
+        const bool canClick = viewHovered && !UIManager::Get().IsFlying();
+        const bool onPath = subject.onPath;
+        const bool isProp = subject.isProp;
+        const bool tilts = subject.tilts;
+        bool pointLight = false;
+        bool waypoint = false;
+        if (graphicsManager.GetGizmoTarget() == GFX::GizmoTarget::Actor)
+        {
+            const auto selected = Components::Actors::GetSelected();
+            const auto actor = selected ? Components::Actors::GetActor(*selected) : std::nullopt;
+            pointLight = actor && actor->light && actor->light->kind != Types::LightKind::Spot;
+            const auto point = Components::Actors::GetSelectedWaypoint();
+            waypoint = onPath && !isProp && point && *point < actor->path.size();
+        }
 
         struct Button
         {
@@ -151,10 +168,16 @@ namespace IWXMVM::UI
             bool disabled = false;
         };
         const std::array<Button, 3> buttons = {{
-            {ICON_FA_MAXIMIZE, GFX::GizmoMode::TranslateLocal, "Move along its own axes", "view.gizmo.local"},
-            {ICON_FA_ARROWS_UP_DOWN_LEFT_RIGHT, GFX::GizmoMode::TranslateGlobal, "Move along the world's axes",
+            {ICON_FA_MAXIMIZE, GFX::GizmoMode::TranslateLocal,
+             pointLight ? "Point lights use World axes" : "Move along its own axes", "view.gizmo.local", pointLight},
+            {ICON_FA_ARROWS_UP_DOWN_LEFT_RIGHT, GFX::GizmoMode::TranslateGlobal,
+             pointLight ? "Move the light: drag a colored arrow in the view" : "Move along the world's axes",
              "view.gizmo.world"},
-            {ICON_FA_ROTATE, GFX::GizmoMode::Rotate, GetTurnName(subject), "view.gizmo.rotate"},
+            {ICON_FA_ROTATE, GFX::GizmoMode::Rotate,
+             pointLight ? "Point lights shine in every direction and do not rotate"
+             : waypoint  ? "Select the actor instead of a waypoint to turn its path"
+                         : GetTurnName(subject),
+             "view.gizmo.rotate", pointLight || waypoint},
         }};
 
         const auto& style = ImGui::GetStyle();
@@ -163,13 +186,20 @@ namespace IWXMVM::UI
         const auto offset = ImGui::GetFontSize() * 0.833f;
         auto drawList = ImGui::GetWindowDrawList();
         auto min = viewportPosition + ImVec2(offset, offset);
+        const auto mode = graphicsManager.GetGizmoMode();
+        // The renderer already draws translation when Rotate does not apply; show that effective mode.
+        const auto effectiveMode = pointLight || (waypoint && mode == GFX::GizmoMode::Rotate)
+                                       ? GFX::GizmoMode::TranslateGlobal
+                                       : mode;
         for (const auto& button : buttons)
         {
             if (!gizmoShown)
                 break;
             const auto max = min + ImVec2(size, size);
-            const bool hovered = viewHovered && ImGui::IsMouseHoveringRect(min, max);
-            const bool current = graphicsManager.GetGizmoMode() == button.mode;
+            const bool hovered = canClick && ImGui::IsMouseHoveringRect(min, max);
+            const bool current = effectiveMode == button.mode;
+            if (hovered && !button.disabled)
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
             if (hovered && !button.disabled && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
             {
                 graphicsManager.SetGizmoMode(button.mode);
@@ -177,7 +207,11 @@ namespace IWXMVM::UI
             }
             const bool actorRotation = button.mode == GFX::GizmoMode::Rotate &&
                                        graphicsManager.GetGizmoTarget() == GFX::GizmoTarget::Actor;
-            if (hovered && actorRotation && subject.isProp && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+            auto buttonBounds = ImRect(min, max);
+            buttonBounds.ClipWith(ImGui::GetCurrentWindow()->ClipRect);
+            const auto rightAt = ImGui::GetIO().MouseClickedPos[ImGuiMouseButton_Right];
+            if (canClick && !button.disabled && actorRotation && isProp && buttonBounds.Contains(rightAt) &&
+                ImGui::IsMouseClicked(ImGuiMouseButton_Right))
             {
                 graphicsManager.SetWorldRotation(!graphicsManager.UsesWorldRotation());
                 wasGizmoButtonClickedThisFrame = true;
@@ -213,6 +247,7 @@ namespace IWXMVM::UI
         auto& graphicsManager = GFX::GraphicsManager::Get();
         const auto& style = ImGui::GetStyle();
         const auto size = ImGui::GetFontSize() * 2;
+        const bool canClick = viewHovered && !UIManager::Get().IsFlying();
         const auto spacing = size / 10;
         auto drawList = ImGui::GetWindowDrawList();
 
@@ -275,7 +310,7 @@ namespace IWXMVM::UI
         for (const auto& button : pointButtons)
         {
             const auto max = min + ImVec2(size, size);
-            const bool hovered = viewHovered && ImGui::IsMouseHoveringRect(min, max);
+            const bool hovered = canClick && ImGui::IsMouseHoveringRect(min, max);
             if (hovered && !button.disabled && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
             {
                 button.run();
@@ -697,7 +732,7 @@ namespace IWXMVM::UI
     void GameView::PutGizmoAwayOnClick()
     {
         auto& graphicsManager = GFX::GraphicsManager::Get();
-        if (graphicsManager.IsGizmoShown() && Input::KeyUp(ImGuiKey_MouseLeft) &&
+        if (!UIManager::Get().IsFlying() && graphicsManager.IsGizmoShown() && Input::KeyUp(ImGuiKey_MouseLeft) &&
             !graphicsManager.WasObjectHoveredThisFrame() && !graphicsManager.WasObjectDraggedThisFrame() &&
             !wasGizmoButtonClickedThisFrame && ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows) &&
             !IsMouseOverOverlay() && !IsOverOverlay(ImGui::GetIO().MouseClickedPos[ImGuiMouseButton_Left]))
@@ -879,6 +914,7 @@ namespace IWXMVM::UI
 
     void GameView::Initialize()
     {
+        Events::RegisterListener(EventType::PreDemoLoad, [] { ++ScatterGuide::demoEpoch; });
         // (Layout places it)
         Events::RegisterListener(EventType::OnCameraChanged, [&]() {
             if (UIManager::Get().IsControllableCameraModeSelected())
@@ -1301,14 +1337,23 @@ namespace IWXMVM::UI
         constexpr double TAP_SECONDS = 0.3;
         constexpr float TAP_PIXELS = 6.0f;
         const auto mode = Components::CameraManager::Get().GetActiveCamera()->GetMode();
-        const auto mouse = ImGui::GetIO().MousePos;
         if (pressed)
         {
-            const bool overPicture = mouse.x >= viewportPosition.x && mouse.y >= viewportPosition.y &&
-                                     mouse.x < viewportPosition.x + viewportSize.x &&
-                                     mouse.y < viewportPosition.y + viewportSize.y && !IsMouseOverOverlay();
+            const auto mouse = ImGui::GetIO().MouseClickedPos[ImGuiMouseButton_Right];
+            const bool flying = UIManager::Get().IsFlying();
+            const bool onPicture = mouse.x >= viewportPosition.x && mouse.y >= viewportPosition.y &&
+                                   mouse.x < viewportPosition.x + viewportSize.x &&
+                                   mouse.y < viewportPosition.y + viewportSize.y;
+            const bool overOverlay = onPicture && IsOverOverlay(mouse);
+            if (overOverlay && !flying)
+            {
+                // A right click on a viewport control belongs to the overlay (for example a prop's
+                // rotation space). Never also turn it into a camera hold or a deferred world menu.
+                rightPress.reset();
+                return false;
+            }
             // (not while flying already, which has the mouse)
-            const bool menu = overPicture && !UIManager::Get().IsFlying() &&
+            const bool menu = onPicture && !overOverlay && !flying &&
                               ((mode == Components::Camera::Mode::Free || mode == Components::Camera::Mode::Orbit) &&
                                    Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo ||
                                Mod::GetGameInterface()->IsHostingLiveGame());
@@ -1329,6 +1374,40 @@ namespace IWXMVM::UI
                 Components::LiveActors::AddNew(
                     std::array{(rightPress->position.x - viewportPosition.x) / viewportSize.x * 2.0f - 1.0f,
                                1.0f - (rightPress->position.y - viewportPosition.y) / viewportSize.y * 2.0f});
+            else if (rightPress->menu && !rightPress->held && ScatterGuide::draft.drawing &&
+                     ScatterGuide::draft.Visible(Components::Actors::GetSelected(), ScatterGuide::demoEpoch.load(), ImGui::GetFrameCount()))
+            {
+                const auto game = Mod::GetGameInterface();
+                if (game->GetGame() != Types::Game::T6 || game->GetGameState() != Types::GameState::InDemo ||
+                    !Components::Playback::IsPaused() || game->IsDemoSeeking() || Components::CaptureManager::Get().IsCapturing())
+                    ScatterGuide::draft.drawing = false;
+                else
+                {
+                    const auto eye = rightPress->origin, ray = rightPress->direction;
+                    std::optional<glm::vec3> hit;
+                    if (!rightPress->actor && ScatterGuide::Finite(eye) && ScatterGuide::Finite(ray) && glm::length(ray) > 1e-5f)
+                    {
+                        const auto dir = glm::normalize(ray);
+                        const auto surface = game->InspectMapSurface(eye, dir);
+                        if (surface && surface->triangleHit)
+                        {
+                            const auto model = game->PickMapProp(eye, dir);
+                            hit = ScatterGuide::FloorPoint(eye, dir, true, surface->distance, surface->faceNormal,
+                                                         model ? std::optional(model->distance) : std::nullopt);
+                        }
+                    }
+                    if (!hit) Toasts::Show("Pick visible ground, not a model or wall.");
+                    else
+                    {
+                        const auto result = ScatterGuide::draft.Add(*hit);
+                        if (result == ScatterGuide::Append::TooClose)
+                            Toasts::Show(ScatterGuide::draft.foliage ? "Choose a point farther from the other marks."
+                                                                     : "Choose a point farther from the last one.");
+                        if (ScatterGuide::draft.knots.size() >= ScatterGuide::draft.Capacity())
+                            ScatterGuide::draft.drawing = false;
+                    }
+                }
+            }
             else if (rightPress->menu && !rightPress->held)
                 ViewMenu::Open(rightPress->actor, {rightPress->position.x, rightPress->position.y}, rightPress->origin,
                                rightPress->direction, rightPress->point, rightPress->line);
@@ -1481,13 +1560,19 @@ namespace IWXMVM::UI
                                static_cast<LONG>(viewportPosition.x + textureSize.x),
                                static_cast<LONG>(viewportPosition.y + textureSize.y)});
 
-        const auto loadingFilm = [&]() -> std::optional<std::string> {
+        const auto loadingFilm = [&]() -> std::optional<DemoLoader::LoadingNotice> {
             const auto game = Mod::GetGameInterface();
             if (game->GetGame() != Types::Game::T6 || game->GetGameState() == Types::GameState::InDemo)
                 return std::nullopt;
             const auto loader = UIManager::Get().GetUIComponent<DemoLoader>(Component::DemoLoader);
             return loader ? loader->GetLoadingDemo() : std::nullopt;
         }();
+        const auto reviewGame = Mod::GetGameInterface();
+        const bool reviewSession = reviewGame->GetGame() == Types::Game::T6 &&
+                                   reviewGame->GetGameState() == Types::GameState::InDemo;
+        if (!reviewSession && ShotReview::NeedsGameView())
+            ShotReview::Clear();
+
         if (switchingRenderSize)
         {
             DrawRenderSizeSwitch();
@@ -1499,15 +1584,16 @@ namespace IWXMVM::UI
             ImGui::GetWindowDrawList()->AddRectFilled(at, at + textureSize, IM_COL32(18, 18, 18, 255));
             ImGui::Dummy(textureSize);
 
-            constexpr auto title = "Loading film";
+            const auto title = loadingFilm->map.empty() ? std::string("Loading film")
+                                                        : std::format("Loading {}", loadingFilm->map);
             const auto line = ImGui::GetTextLineHeightWithSpacing();
             const auto x = [&](const char* label) {
                 return std::max(0.0f, (textureSize.x - ImGui::CalcTextSize(label).x) / 2.0f);
             };
-            ImGui::SetCursorPos(ImVec2(x(title), textureSize.y / 2.0f - line));
-            ImGui::TextUnformatted(title);
-            ImGui::SetCursorPos(ImVec2(x(loadingFilm->c_str()), textureSize.y / 2.0f));
-            ImGui::TextUnformatted(loadingFilm->c_str());
+            ImGui::SetCursorPos(ImVec2(x(title.c_str()), textureSize.y / 2.0f - line));
+            ImGui::TextUnformatted(title.c_str());
+            ImGui::SetCursorPos(ImVec2(x(loadingFilm->name.c_str()), textureSize.y / 2.0f));
+            ImGui::TextUnformatted(loadingFilm->name.c_str());
         }
         else if (captureManager.IsCapturing() && captureManager.MultiPassEnabled())
         {
@@ -1525,9 +1611,24 @@ namespace IWXMVM::UI
         else
         {
             texture.Draw(textureSize);
-            // (a pass looked at, without recording: said, as it stays on in the other tabs)
             const auto captureMenu = UIManager::Get().GetUIComponent<CaptureMenu>(Component::CaptureMenu);
-            if (const auto pass = captureMenu ? captureMenu->GetDisplayPassIndex() : std::nullopt)
+            const auto pass = captureMenu ? captureMenu->GetDisplayPassIndex() : std::nullopt;
+            if (reviewSession)
+            {
+                const auto demo = reviewGame->GetDemoInfo();
+                const bool frameReady = !captureManager.IsCapturing() && !reviewGame->IsDemoSeeking() &&
+                                        !Components::Rewinding::IsRewinding();
+                ShotReview::MarkGameViewSource(demo.path, frameReady, pass.has_value());
+                if (ShotReview::NeedsGameView())
+                {
+                    if (demo.path.empty())
+                        ShotReview::Clear();
+                    else
+                        ShotReview::Overlay(demo.path, viewportPosition, textureSize, frameReady && !pass.has_value());
+                }
+            }
+            // (a pass looked at, without recording: said, as it stays on in the other tabs)
+            if (pass)
             {
                 const auto& passes = Components::CaptureManager::Get().GetCaptureSettings().passes;
                 const auto name = *pass >= 0 && static_cast<std::size_t>(*pass) < passes.size()
@@ -1549,10 +1650,31 @@ namespace IWXMVM::UI
 
         Events::Invoke(EventType::OnRenderGameView);
 
-        // a D3D11 game's view lines, over the picture (a D3D9 game's are in it)
-        if (Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo && !switchingRenderSize)
+        const bool inDemo = Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo;
+        if (inDemo && !switchingRenderSize)
             GFX::GraphicsManager::Get().DrawOverlay(ImGui::GetWindowDrawList());
 
+        if (inDemo && !switchingRenderSize && !captureManager.IsCapturing() &&
+            ScatterGuide::draft.Visible(Components::Actors::GetSelected(), ScatterGuide::demoEpoch.load(), ImGui::GetFrameCount()))
+        {
+            // Editor-only guide; no new viewport controls and no marks in ordinary capture.
+            auto* draw = ImGui::GetWindowDrawList();
+            draw->PushClipRect(viewportPosition, viewportPosition + this->viewportSize, true);
+            std::optional<glm::vec2> previous;
+            const auto color = ImGui::GetColorU32(ImGuiCol_CheckMark);
+            for (const auto knot : ScatterGuide::draft.knots)
+            {
+                const auto current = GFX::WorldToScreen(knot);
+                if (current)
+                {
+                    const ImVec2 p(current->x, current->y);
+                    if (previous && !ScatterGuide::draft.foliage) draw->AddLine({previous->x, previous->y}, p, color, 1.5f);
+                    draw->AddCircleFilled(p, 3.f, color);
+                }
+                previous = current;
+            }
+            draw->PopClipRect();
+        }
         // Over the image, so in its window, which takes no mouse input: the mouse over it is this window's, so what
         // can be clicked there (the gizmo's buttons, the messages' Undo, "? all shortcuts") is hit-tested by hand
         overlay.clear();
@@ -1674,6 +1796,7 @@ namespace IWXMVM::UI
     void GameView::Release()
     {
         textureSize = ImVec2(0, 0);
+        ShotReview::Clear();
         texture.Release();
     }
 }  // namespace IWXMVM::UI

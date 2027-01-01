@@ -69,23 +69,36 @@ namespace IWXMVM::UI::TimelineGroups
         if (row == actors.end() || before == moved)
             return order;
         const auto group = GetGroup(*row);
+        const auto matches = [&](const Types::Actor& actor) {
+            return GetGroup(actor) == group && actor.timelineFolder == row->timelineFolder;
+        };
+        if (before)
+        {
+            const auto target = std::ranges::find(actors, *before, &Types::Actor::id);
+            // Named folders don't accept a drop into a different folder. Keep the original
+            // fallback-to-end semantics of an unfiled row when another native group was hit.
+            if ((target == actors.end() || !matches(*target)) &&
+                (!row->timelineFolder.empty() || (target != actors.end() && !target->timelineFolder.empty())))
+                return order;
+        }
+        if (std::ranges::none_of(actors, [&](const auto& actor) { return actor.id != moved && matches(actor); }))
+            return order;
         std::erase(order, moved);
         // (before another row of its group, or after the last of them)
         if (before)
         {
             const auto target = std::ranges::find(actors, *before, &Types::Actor::id);
-            if (target != actors.end() && GetGroup(*target) == group)
+            if (target != actors.end() && matches(*target))
             {
                 order.insert(std::ranges::find(order, *before), moved);
                 return order;
             }
         }
-        auto after = order.begin();
+        auto after = order.end();
         for (auto id = order.begin(); id != order.end(); ++id)
         {
             const auto actor = std::ranges::find(actors, *id, &Types::Actor::id);
-            if (GetGroup(*actor) == group)
-                after = id + 1;
+            if (matches(*actor)) after = id + 1;
         }
         order.insert(after, moved);
         return order;
