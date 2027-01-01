@@ -13,19 +13,19 @@ $version = (Select-String -Path "$root\core\src\Version.hpp" -Pattern 'IWXMVM_VE
 if (-not $version) { throw "core\src\Version.hpp has no IWXMVM_VERSION" }
 
 function Get-Sha256([string]$Path) {
-  return (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+  return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
 function Copy-Tree([string]$From, [string]$To) {
-  if (-not (Test-Path $From)) { throw "missing $From" }
-  New-Item -ItemType Directory -Force $To | Out-Null
-  Get-ChildItem -Path $From -Recurse -File -Force | Where-Object {
+  if (-not (Test-Path -LiteralPath $From)) { throw "missing $From" }
+  New-Item -ItemType Directory -Force -Path $To | Out-Null
+  Get-ChildItem -LiteralPath $From -Recurse -File -Force | Where-Object {
     $_.FullName -notmatch '[\\/]\.git([\\/]|$)'
   } | ForEach-Object {
     $rel = $_.FullName.Substring($From.Length).TrimStart('\', '/')
     $dest = Join-Path $To $rel
-    New-Item -ItemType Directory -Force (Split-Path $dest -Parent) | Out-Null
-    Copy-Item $_.FullName $dest -Force
+    New-Item -ItemType Directory -Force -Path (Split-Path $dest -Parent) | Out-Null
+    Copy-Item -LiteralPath $_.FullName -Destination $dest -Force
   }
 }
 
@@ -61,10 +61,10 @@ try {
   $pluginPath = $Plugin
   if (-not $pluginPath) { $pluginPath = "$root\t6\bin\Win32\Release\T6iris.Red32n" }
   $pluginHash = ""
-  if (Test-Path $pluginPath) { $pluginHash = Get-Sha256 $pluginPath }
+  if (Test-Path -LiteralPath $pluginPath) { $pluginHash = Get-Sha256 $pluginPath }
 
   $files = [ordered]@{}
-  Get-ChildItem $stage -Recurse -File | Sort-Object FullName | ForEach-Object {
+  Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName | ForEach-Object {
     $rel = $_.FullName.Substring($stage.Length + 1).Replace("\", "/")
     if ($rel -eq "BUILD-MANIFEST.json") { return }
     $files[$rel] = Get-Sha256 $_.FullName
@@ -80,7 +80,7 @@ try {
   Write-Utf8 $manifestPath (($manifest | ConvertTo-Json -Depth 5) + "`n")
 
   $sourceZip = Join-Path $Out "T6Iris-$version-Source.zip"
-  if (Test-Path $sourceZip) { Remove-Item $sourceZip -Force }
+  if (Test-Path -LiteralPath $sourceZip) { Remove-Item -LiteralPath $sourceZip -Force }
   Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $sourceZip -Force
   # Compress-Archive skips dotfiles. Add .clang-format and .gitmodules if they were left out.
   Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -96,7 +96,7 @@ try {
   "wrote $sourceZip"
   "SHA-256 $sourceHash"
 
-  if (-not (Test-Path $pluginPath)) {
+  if (-not (Test-Path -LiteralPath $pluginPath)) {
     "no Release|Win32 plugin at $pluginPath; skipped T6Iris-$version-Update.zip"
     return
   }
@@ -104,7 +104,7 @@ try {
   $update = Join-Path ([IO.Path]::GetTempPath()) "T6Iris-nexifly-update-$([Guid]::NewGuid().ToString('N'))"
   New-Item -ItemType Directory -Force "$update\Plugins", "$update\licenses" | Out-Null
   try {
-    Copy-Item $pluginPath "$update\Plugins\T6iris.Red32n"
+    Copy-Item -LiteralPath $pluginPath -Destination "$update\Plugins\T6iris.Red32n"
     Copy-Item "$root\LICENSE" "$update\LICENSE.txt"
     Copy-Item "$root\THIRD-PARTY.txt" "$update\THIRD-PARTY.txt"
     Copy-Tree "$root\licenses" "$update\licenses"
@@ -132,7 +132,7 @@ The Source ZIP is not needed to install the update.
     }
     Write-Utf8 "$update\BUILD-MANIFEST.json" (($updateManifest | ConvertTo-Json -Depth 3) + "`n")
     $updateZip = Join-Path $Out "T6Iris-$version-Update.zip"
-    if (Test-Path $updateZip) { Remove-Item $updateZip -Force }
+    if (Test-Path -LiteralPath $updateZip) { Remove-Item -LiteralPath $updateZip -Force }
     Compress-Archive -Path (Join-Path $update "*") -DestinationPath $updateZip -Force
     "wrote $updateZip"
     "SHA-256 $(Get-Sha256 $updateZip)"
