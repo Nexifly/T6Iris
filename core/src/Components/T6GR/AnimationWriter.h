@@ -104,7 +104,7 @@ namespace workbench::capture
             }
         }
 
-        void Finish()
+        void Finish(bool publishOutput = true)
         {
             if (!spool_.is_open()) return;
             // A failed write can leave an incomplete sample at the end. Keep
@@ -117,6 +117,9 @@ namespace workbench::capture
                 std::filesystem::remove(directory_ / "animation.frames.partial");
                 return;
             }
+            // If native playback closed unexpectedly, preserve only the partial spool for recovery.
+            if (!publishOutput)
+                return;
             const auto temporary = directory_ / "animation.t6gr.partial";
             std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
             output.exceptions(std::ios::badbit | std::ios::failbit);

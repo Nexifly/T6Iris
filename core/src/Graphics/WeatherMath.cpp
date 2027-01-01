@@ -245,7 +245,7 @@ namespace IWXMVM::D3D11::WeatherMath
         constants.grade[1] = std::clamp(weather.shelter, 0.0f, 1.0f);
         constants.grade[2] = weather.round ? 0.0f : 1.0f;
         constants.grade[3] = std::clamp(weather.dim, 0.0f, 1.0f);
-        constants.cover[0] = 150.0f;
+        constants.cover[0] = std::clamp(weather.shelterHeight, 25.0f, 1200.0f);
         constants.cover[1] = std::clamp(weather.lift, 0.0f, 1.0f);
         for (int i = 0; i < 3; ++i)
             constants.camPos[i] = camera.position[i];
@@ -319,6 +319,15 @@ namespace IWXMVM::D3D11::WeatherMath
         for (std::size_t i = 0; i < nearest.size(); ++i)
             for (int k = 0; k < 3; ++k)
                 constants.people[i][k] = nearest[i][k];
+        if (!weather.dryZone.map.empty())
+        {
+            constants.dryCenter[3] = 1.0f;
+            for (int i = 0; i < 3; ++i)
+            {
+                constants.dryCenter[i] = weather.dryZone.center[i] - camera.position[i];
+                constants.dryHalfSize[i] = std::clamp(weather.dryZone.size[i], 32.0f, 10000.0f) * 0.5f;
+            }
+        }
         return constants;
     }
 }  // namespace IWXMVM::D3D11::WeatherMath

@@ -1,22 +1,14 @@
 #include "StdInclude.hpp"
 #include "Components/ExternalPropRenderer.hpp"
+#include "Components/ImportedPropSolo.hpp"
+#include <set>
 #include "Components/ExternalMesh.hpp"
 #include "Components/ExternalClipPose.hpp"
 #include "Components/ExternalPropShaders.hpp"
+#include "Components/ImportedNormalDds.hpp"
 
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
-#ifdef _MSC_VER
-// The same stop as D3D11.cpp's (see the note there): the DirectX SDK (June 2010) has an older dcommon.h, found
-// first, without D2D1_PIXEL_FORMAT and with the same include guard as the Windows SDK's, so wincodec.h stops at
-// "wincodec.h(1173): 'PixelFormat': unknown override specifier". The type is declared here with the members the
-// Windows SDK gives it. Nothing else of this file uses it.
-struct D2D1_PIXEL_FORMAT
-{
-    DXGI_FORMAT format;
-    UINT alphaMode;  // (a D2D1_ALPHA_MODE there)
-};
-#endif
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -46,7 +38,17 @@ namespace IWXMVM::Components::ExternalPropRenderer
             std::shared_ptr<const ExternalMesh::Mesh> mesh;
             std::string status;
             std::vector<std::string> materialNames;
+            std::optional<PropFloor::Box> bounds;
+            std::set<std::string, std::less<>> authoredNormals;
         };
+        std::optional<PropFloor::Box> BoundsOf(const std::shared_ptr<const ExternalMesh::Mesh>& mesh)
+        {
+            if (!mesh) return {};
+            PropFloor::BoundsBuilder bounds;
+            for (const auto& surface : mesh->surfaces)
+                for (const auto& vertex : surface.vertices) bounds.Add(vertex.position);
+            return bounds.Get();
+        }
         std::mutex sceneMutex;
         std::map<std::filesystem::path, Asset> assets;
         std::shared_ptr<const std::vector<Instance>> placements;
@@ -61,12 +63,21 @@ namespace IWXMVM::Components::ExternalPropRenderer
             std::size_t sourceIndex{};
             UINT count{};
             std::size_t material{};
+            glm::vec3 center{};
+        };
+        // Values correspond to normalOptions.y in the prop's native shader.
+        enum class NormalEncoding { Rgb, Bc5Unorm, Bc5Snorm };
+        struct SampledTexture
+        {
+            ComPtr<ID3D11ShaderResourceView> view;
+            NormalEncoding encoding = NormalEncoding::Rgb;
         };
         struct Material
         {
             std::string name;
             glm::vec4 tint;
             ComPtr<ID3D11ShaderResourceView> texture;
+            SampledTexture authoredNormal;
         };
         struct Resident
         {
@@ -91,10 +102,12 @@ namespace IWXMVM::Components::ExternalPropRenderer
             ComPtr<ID3D11DeviceContext1> immediate1;
             ComPtr<ID3DDeviceContextState> privateState;
             ComPtr<ID3D11VertexShader> seedVS, meshVS;
-            ComPtr<ID3D11PixelShader> seedPS, seedMS, resolveMS, meshPS;
+            ComPtr<ID3D11PixelShader> seedPS, seedMS, resolveMS, meshPS, transparentMeshPS;
             ComPtr<ID3D11InputLayout> layout;
             ComPtr<ID3D11Buffer> constants;
             ComPtr<ID3D11DepthStencilState> always, forward, reversed;
+            ComPtr<ID3D11DepthStencilState> transparentForward, transparentReversed;
+            ComPtr<ID3D11BlendState> alphaBlend;
             ComPtr<ID3D11RasterizerState> raster;
             ComPtr<ID3D11SamplerState> sampler;
             ComPtr<ID3D11ShaderResourceView> white;
@@ -102,10 +115,19 @@ namespace IWXMVM::Components::ExternalPropRenderer
         std::map<std::filesystem::path, Resident> resident;
         struct Replacement
         {
-            ComPtr<ID3D11ShaderResourceView> image;
-            std::uint64_t lastUsed{};
+            SampledTexture texture;
+            std::uint64_t lastUsed{}, bytes{}, retryFrame{};
         };
-        std::map<std::filesystem::path,Replacement> replacementTextures;
+        // Render-thread-owned: bound texture storage and cold I/O during a frame.
+        constexpr std::uint64_t ReplacementBudget = 96ull << 20;
+        constexpr std::size_t MaxReplacementEntries = 256;
+        constexpr std::uint64_t ReplacementIdleFrames = 120;
+        constexpr unsigned MaxColdReplacementsPerFrame = 2;
+        // A DDS selected as a color cannot reuse its normal-channel binding, or vice versa.
+        using ReplacementKey = std::pair<std::filesystem::path, bool>;
+        std::map<ReplacementKey, Replacement> replacementTextures;
+        std::uint64_t replacementBytes{};
+        unsigned coldReplacementAttempts{};
         Pipeline pipeline;
         Depth depth;
         std::uint64_t residentEpoch{}, frame{};
@@ -114,9 +136,9 @@ namespace IWXMVM::Components::ExternalPropRenderer
         struct Constants
         {
             glm::vec4 modelX{}, modelY{}, modelZ{}, modelOrigin{};
-            glm::vec4 eye{}, forward{}, left{}, up{}, tint{}, depth{};
+            glm::vec4 eye{}, forward{}, left{}, up{}, tint{}, depth{}, normalOptions{}, uvMapping{1,1,0,0};
         };
-        static_assert(sizeof(Constants) == 10 * 16);
+        static_assert(sizeof(Constants) == 12 * 16);
 
         void Check(HRESULT result, const char* action)
         {
@@ -150,7 +172,14 @@ namespace IWXMVM::Components::ExternalPropRenderer
             Check(device->CreateShaderResourceView(image.Get(), nullptr, &srv), "Creating prop texture view");
             return srv;
         }
-        ComPtr<ID3D11ShaderResourceView> LoadTexture(ID3D11Device* device, const std::filesystem::path& path)
+        struct TextureBudgetExceeded : std::runtime_error
+        {
+            TextureBudgetExceeded()
+                : std::runtime_error("Model normal-map preview budget exhausted; choose a smaller local texture") {}
+        };
+
+        ComPtr<ID3D11ShaderResourceView> LoadTexture(ID3D11Device* device, const std::filesystem::path& path,
+                                                      std::uint64_t* remainingBytes = nullptr)
         {
             struct Apartment
             {
@@ -164,22 +193,116 @@ namespace IWXMVM::Components::ExternalPropRenderer
                   "Creating image decoder");
             ComPtr<IWICBitmapDecoder> decoder;
             Check(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand,
-                                                 &decoder), "Opening diffuse texture");
+                                                 &decoder), "Opening texture");
             ComPtr<IWICBitmapFrameDecode> bitmap;
-            Check(decoder->GetFrame(0, &bitmap), "Reading diffuse texture");
+            Check(decoder->GetFrame(0, &bitmap), "Reading texture");
             UINT w = 0, h = 0;
             Check(bitmap->GetSize(&w, &h), "Reading texture size");
             // T6 is 32-bit; never allocate an unbounded decoded image in its address space.
             if (w == 0 || h == 0 || w > 16384 || h > 16384 || std::uint64_t(w) * h > 16777216)
                 throw std::runtime_error("Texture exceeds the 16-megapixel import limit");
+            const std::uint64_t decodedBytes = std::uint64_t(w) * h * 4;
+            if (remainingBytes && decodedBytes > *remainingBytes)
+                throw TextureBudgetExceeded{};
             ComPtr<IWICFormatConverter> converter;
             Check(wic->CreateFormatConverter(&converter), "Creating texture converter");
             Check(converter->Initialize(bitmap.Get(), GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr,
-                                        0, WICBitmapPaletteTypeCustom), "Decoding diffuse texture");
+                                        0, WICBitmapPaletteTypeCustom), "Decoding texture");
             std::vector<BYTE> pixels(static_cast<std::size_t>(w) * h * 4);
             Check(converter->CopyPixels(nullptr, w * 4, static_cast<UINT>(pixels.size()), pixels.data()),
                   "Reading texture pixels");
-            return Texture(device, w, h, pixels.data());
+            auto result = Texture(device, w, h, pixels.data());
+            if (remainingBytes) *remainingBytes -= decodedBytes;
+            return result;
+        }
+
+        SampledTexture LoadNormalTexture(ID3D11Device* device, const std::filesystem::path& file,
+                                         std::uint64_t* remainingBytes, bool authored = false)
+        {
+            if (!ImportedNormalDds::HasExtension(file))
+                return {LoadTexture(device, file, remainingBytes)};
+            std::ifstream input(file, std::ios::binary);
+            const auto layout = ImportedNormalDds::ReadLayout(input);
+            if (!layout)
+            {
+                // Older MTL-authored RGB normals could be decoded by WIC. Keep that behavior,
+                // without offering ambiguous DXT packing as a new per-copy Normal map override.
+                if (authored) return {LoadTexture(device, file, remainingBytes)};
+                throw std::runtime_error("Unsupported or incomplete BC5 normal DDS");
+            }
+            if (remainingBytes && layout->topBytes > *remainingBytes) throw TextureBudgetExceeded{};
+            std::vector<std::uint8_t> bytes(layout->topBytes);
+            input.seekg(layout->offset);
+            if (!input.read(reinterpret_cast<char*>(bytes.data()), bytes.size()))
+                throw std::runtime_error("Reading normal DDS pixels");
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = layout->width;
+            desc.Height = layout->height;
+            desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+            desc.Format = layout->format;
+            desc.Usage = D3D11_USAGE_IMMUTABLE;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            const D3D11_SUBRESOURCE_DATA data{bytes.data(), layout->rowBytes, layout->topBytes};
+            ComPtr<ID3D11Texture2D> image;
+            Check(device->CreateTexture2D(&desc, &data, &image), "Uploading BC5 normal DDS");
+            SampledTexture result;
+            Check(device->CreateShaderResourceView(image.Get(), nullptr, &result.view), "Creating BC5 normal view");
+            result.encoding = layout->format == DXGI_FORMAT_BC5_SNORM ? NormalEncoding::Bc5Snorm : NormalEncoding::Bc5Unorm;
+            if (remainingBytes) *remainingBytes -= layout->topBytes;
+            return result;
+        }
+
+        void ClearReplacementTextures()
+        {
+            replacementTextures.clear();
+            replacementBytes = 0;
+            coldReplacementAttempts = 0;
+        }
+
+        const SampledTexture* ReplacementTexture(ID3D11Device* device, const std::filesystem::path& file, bool normal = false)
+        {
+            if (file.empty()) return nullptr;
+            const bool dds = ImportedNormalDds::HasExtension(file);
+            const ReplacementKey key{file, normal && dds};
+            auto found = replacementTextures.find(key);
+            if (found != replacementTextures.end())
+            {
+                auto& entry = found->second;
+                entry.lastUsed = frame;
+                if (entry.texture.view || frame < entry.retryFrame)
+                    return entry.texture.view ? &entry.texture : nullptr;
+            }
+            if (coldReplacementAttempts >= MaxColdReplacementsPerFrame || ReplacementBudget - replacementBytes < 4 ||
+                (found == replacementTextures.end() && replacementTextures.size() >= MaxReplacementEntries))
+                return nullptr;
+
+            if (found == replacementTextures.end()) found = replacementTextures.try_emplace(key).first;
+            ++coldReplacementAttempts;
+            auto& entry = found->second;
+            entry.lastUsed = frame;
+            const auto available = ReplacementBudget - replacementBytes;
+            auto remaining = available;
+            try
+            {
+                if (dds && !normal && ImportedNormalDds::IsSupported(file))
+                    throw std::runtime_error("BC5 DDS belongs in the Normal map channel");
+                entry.texture = normal ? LoadNormalTexture(device, file, &remaining)
+                                       : SampledTexture{LoadTexture(device, file, &remaining)};
+                entry.bytes = available - remaining;
+                replacementBytes += entry.bytes;
+                entry.retryFrame = 0;
+            }
+            catch (const TextureBudgetExceeded&)
+            {
+                // Keep the authored material. After a quiet interval, recalculate the budget.
+                entry.retryFrame = frame + ReplacementIdleFrames;
+            }
+            catch (const std::exception& e)
+            {
+                entry.retryFrame = frame + ReplacementIdleFrames;
+                LOG_WARN("Prop texture: {}", e.what());
+            }
+            return entry.texture.view ? &entry.texture : nullptr;
         }
 
         Pipeline MakePipeline(ID3D11Device* device)
@@ -213,6 +336,7 @@ namespace IWXMVM::Components::ExternalPropRenderer
             };
             pixel("SeedPS", "ps_4_0", p.seedPS.GetAddressOf());
             pixel("MeshPS", "ps_4_0", p.meshPS.GetAddressOf());
+            pixel("TransparentMeshPS", "ps_4_0", p.transparentMeshPS.GetAddressOf());
             if (device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_10_1)
             {
                 pixel("SeedMS", "ps_4_1", p.seedMS.GetAddressOf());
@@ -231,17 +355,31 @@ namespace IWXMVM::Components::ExternalPropRenderer
             cb.Usage = D3D11_USAGE_DYNAMIC;
             cb.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
             Check(device->CreateBuffer(&cb, nullptr, &p.constants), "Creating prop constants");
-            const auto comparison = [&](D3D11_COMPARISON_FUNC func, ID3D11DepthStencilState** out)
+            const auto comparison = [&](D3D11_COMPARISON_FUNC func, D3D11_DEPTH_WRITE_MASK write,
+                                        ID3D11DepthStencilState** out)
             {
                 D3D11_DEPTH_STENCIL_DESC ds{};
                 ds.DepthEnable = TRUE;
-                ds.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+                ds.DepthWriteMask = write;
                 ds.DepthFunc = func;
                 Check(device->CreateDepthStencilState(&ds, out), "Creating prop depth state");
             };
-            comparison(D3D11_COMPARISON_ALWAYS, p.always.GetAddressOf());
-            comparison(D3D11_COMPARISON_LESS_EQUAL, p.forward.GetAddressOf());
-            comparison(D3D11_COMPARISON_GREATER_EQUAL, p.reversed.GetAddressOf());
+            comparison(D3D11_COMPARISON_ALWAYS, D3D11_DEPTH_WRITE_MASK_ALL, p.always.GetAddressOf());
+            comparison(D3D11_COMPARISON_LESS_EQUAL, D3D11_DEPTH_WRITE_MASK_ALL, p.forward.GetAddressOf());
+            comparison(D3D11_COMPARISON_GREATER_EQUAL, D3D11_DEPTH_WRITE_MASK_ALL, p.reversed.GetAddressOf());
+            comparison(D3D11_COMPARISON_LESS_EQUAL, D3D11_DEPTH_WRITE_MASK_ZERO, p.transparentForward.GetAddressOf());
+            comparison(D3D11_COMPARISON_GREATER_EQUAL, D3D11_DEPTH_WRITE_MASK_ZERO, p.transparentReversed.GetAddressOf());
+            D3D11_BLEND_DESC blend{};
+            auto& targetBlend = blend.RenderTarget[0];
+            targetBlend.BlendEnable = TRUE;
+            targetBlend.SrcBlend = D3D11_BLEND_SRC_ALPHA;
+            targetBlend.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+            targetBlend.BlendOp = D3D11_BLEND_OP_ADD;
+            targetBlend.SrcBlendAlpha = D3D11_BLEND_ONE;
+            targetBlend.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+            targetBlend.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+            targetBlend.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+            Check(device->CreateBlendState(&blend, &p.alphaBlend), "Creating transparent prop blend state");
             D3D11_RASTERIZER_DESC raster{};
             raster.FillMode = D3D11_FILL_SOLID;
             raster.CullMode = D3D11_CULL_NONE;
@@ -320,12 +458,32 @@ namespace IWXMVM::Components::ExternalPropRenderer
                 }
                 gpu.materials.push_back({source.name, glm::vec4(source.diffuse, source.opacity), std::move(texture)});
             }
+            // Only visible material slots can add an authored normal, and duplicate slots share the upload.
+            // Protect the Win32 host without modifying source textures or downgrading the diffuse channel.
+            std::uint64_t normalBytes = 64ull << 20;
+            std::map<std::filesystem::path, SampledTexture> normalImages;
             for (const auto& surface : mesh.surfaces)
             {
                 if (surface.vertices.empty()) continue;
                 if (surface.material >= gpu.materials.size() ||
                     surface.vertices.size() > (std::numeric_limits<UINT>::max)() / sizeof(ExternalMesh::Vertex))
                     throw std::runtime_error("Invalid prop surface range");
+                const auto& normalPath = mesh.materials[surface.material].normalTexture;
+                if (!normalPath.empty())
+                {
+                    auto [entry, added] = normalImages.try_emplace(normalPath);
+                    if (added)
+                    {
+                        try { entry->second = LoadNormalTexture(device, normalPath, &normalBytes, true); }
+                        catch (const std::exception& e)
+                        {
+                            if (!status.empty()) status += "\n";
+                            const auto name = normalPath.filename().u8string();
+                            status += std::string(name.begin(),name.end()) + ": " + e.what() + ". Using geometry normals.";
+                        }
+                    }
+                    gpu.materials[surface.material].authoredNormal = entry->second;
+                }
                 D3D11_BUFFER_DESC b{};
                 b.ByteWidth = static_cast<UINT>(surface.vertices.size() * sizeof(ExternalMesh::Vertex));
                 b.Usage = D3D11_USAGE_IMMUTABLE;
@@ -335,6 +493,14 @@ namespace IWXMVM::Components::ExternalPropRenderer
                 item.sourceIndex = static_cast<std::size_t>(&surface - mesh.surfaces.data());
                 item.material = surface.material;
                 item.count = static_cast<UINT>(surface.vertices.size());
+                auto low = surface.vertices.front().position;
+                auto high = low;
+                for (const auto& vertex : surface.vertices)
+                {
+                    low = (glm::min)(low, vertex.position);
+                    high = (glm::max)(high, vertex.position);
+                }
+                item.center = (low + high) * 0.5f;
                 Check(device->CreateBuffer(&b, &init, &item.buffer), "Uploading prop geometry");
                 if (!surface.weights.empty())
                 {
@@ -360,6 +526,7 @@ namespace IWXMVM::Components::ExternalPropRenderer
                 }
                 requested.version = current.version;
                 requested.mesh = current.mesh;
+                requested.bounds = current.bounds;
             }
             Resident loaded;
             std::string status;
@@ -367,13 +534,14 @@ namespace IWXMVM::Components::ExternalPropRenderer
             {
                 if (!requested.mesh)
                     requested.mesh = std::make_shared<ExternalMesh::Mesh>(ExternalMesh::Load(source));
+                if (!requested.bounds) requested.bounds = BoundsOf(requested.mesh);
                 if (!requested.mesh->warnings.empty()) status = requested.mesh->warnings.front();
                 loaded = Upload(device, *requested.mesh, status);
                 if (!requested.mesh->bones.empty())
                 {
                     loaded.rig = ExternalMesh::Skin::Prepare(requested.mesh->bones);
                     loaded.sourceMesh = requested.mesh;
-                    status = std::to_string(requested.mesh->bones.size()) + " bones loaded";
+                    if (status.empty()) status = std::to_string(requested.mesh->bones.size()) + " bones loaded";
                 }
             }
             catch (const std::exception& e) { status = e.what(); }
@@ -386,8 +554,14 @@ namespace IWXMVM::Components::ExternalPropRenderer
                 {
                     found->second.status = std::move(status);
                     found->second.materialNames.clear();
+                    found->second.authoredNormals.clear();
                     for (const auto& material : loaded.materials)
+                    {
                         found->second.materialNames.push_back(material.name);
+                        if (material.authoredNormal.view)
+                            found->second.authoredNormals.insert(material.name);
+                    }
+                    found->second.bounds = requested.bounds;
                     found->second.mesh.reset(); // geometry is resident on the GPU; reload from disk on device reset
                 }
             }
@@ -431,8 +605,16 @@ namespace IWXMVM::Components::ExternalPropRenderer
 
     void SetAsset(const std::filesystem::path& path, std::shared_ptr<const ExternalMesh::Mesh> mesh)
     {
+        const auto bounds = BoundsOf(mesh);  // scan once, outside the scene lock
         std::lock_guard lock(sceneMutex);
-        assets[path.lexically_normal()] = {++revision, std::move(mesh), {}};
+        assets[path.lexically_normal()] = {++revision, std::move(mesh), {}, {}, bounds};
+    }
+
+    std::optional<PropFloor::Box> LocalBounds(const std::filesystem::path& path)
+    {
+        std::lock_guard lock(sceneMutex);
+        const auto it = assets.find(path.lexically_normal());
+        return it == assets.end() ? std::nullopt : it->second.bounds;
     }
 
     std::vector<std::string> MaterialNames(const std::filesystem::path& path)
@@ -440,6 +622,13 @@ namespace IWXMVM::Components::ExternalPropRenderer
         std::lock_guard lock(sceneMutex);
         const auto it = assets.find(path.lexically_normal());
         return it == assets.end() ? std::vector<std::string>{} : it->second.materialNames;
+    }
+
+    bool HasAuthoredNormal(const std::filesystem::path& source, std::string_view material)
+    {
+        std::lock_guard lock(sceneMutex);
+        const auto it = assets.find(source.lexically_normal());
+        return it != assets.end() && it->second.authoredNormals.contains(material);
     }
 
     std::string Status(const std::filesystem::path& path)
@@ -453,14 +642,21 @@ namespace IWXMVM::Components::ExternalPropRenderer
     void NewFrame()
     {
         ++frame;
+        coldReplacementAttempts = 0;
         if (const auto epoch = sceneEpoch.load(); residentEpoch != epoch)
         {
             resident.clear();
-            replacementTextures.clear();
+            ClearReplacementTextures();
             depth = {};
             residentEpoch = epoch;
         }
-        if (resident.empty() || frame % 60 != 0) return;
+        if (frame % 60 != 0) return;
+        std::erase_if(replacementTextures, [](const auto& item) {
+            if (frame - item.second.lastUsed <= ReplacementIdleFrames) return false;
+            replacementBytes -= item.second.bytes;
+            return true;
+        });
+        if (resident.empty()) return;
         std::erase_if(resident, [](const auto& item) { return frame - item.second.lastUsed > 300; });
         if (resident.empty() && !HasInstances()) depth = {};
     }
@@ -468,14 +664,15 @@ namespace IWXMVM::Components::ExternalPropRenderer
     void ReleaseDevice()
     {
         resident.clear();
-            replacementTextures.clear();
+        ClearReplacementTextures();
         depth = {};
         pipeline = {};
         pipelineFailure.clear();
     }
 
     ID3D11ShaderResourceView* Draw(ID3D11Device* device, ID3D11DeviceContext* immediate,
-                                  ID3D11RenderTargetView* target, ID3D11ShaderResourceView* worldDepth, const View& view)
+                                  ID3D11RenderTargetView* target, ID3D11ShaderResourceView* worldDepth, const View& view,
+                                  std::uint64_t previewSoloTrack)
     {
         std::shared_ptr<const std::vector<Instance>> draws;
         {
@@ -525,8 +722,24 @@ namespace IWXMVM::Components::ExternalPropRenderer
                 const auto age = frame - item.second.lastUsed;
                 return age > 300 || (age > 0 && resident.size() > 32);
             });
-            const bool visibleMesh = std::any_of(draws->begin(), draws->end(), [](const Instance& i)
-                                                 { return !resident.at(i.source).surfaces.empty(); });
+            const auto opacityOf = [](const Instance& instance, const auto& material) {
+                float opacity = material.tint.a;
+                if (const auto it = instance.materialOpacity.find(material.name);
+                    it != instance.materialOpacity.end() && std::isfinite(it->second))
+                    opacity *= std::clamp(it->second, 0.0f, 1.0f);
+                return opacity;
+            };
+            const auto isolated = ImportedPropSolo::OnScreen(previewSoloTrack, *draws, [](const Instance& instance) { return instance.previewSoloTrack; },
+                [&](const Instance& instance) {
+                    const auto& mesh = resident.at(instance.source);
+                    return std::ranges::any_of(mesh.surfaces, [&](const auto& surface) {
+                        return opacityOf(instance, mesh.materials[surface.material]) > 0.0f;
+                    });
+                });
+            const bool visibleMesh = std::ranges::any_of(*draws, [&](const Instance& instance) {
+                return ImportedPropSolo::Draws(isolated, instance.previewSoloTrack) &&
+                       !resident.at(instance.source).surfaces.empty();
+            });
             Report({});
             if (!visibleMesh) return nullptr;
 
@@ -576,56 +789,116 @@ namespace IWXMVM::Components::ExternalPropRenderer
             dc->PSSetShader(pipeline.meshPS.Get(), nullptr, 0);
             dc->PSSetSamplers(0, 1, pipeline.sampler.GetAddressOf());
             const UINT stride = sizeof(ExternalMesh::Vertex), offset = 0;
-            for (const auto& instance : *draws)
+            using Pose = std::optional<ExternalMesh::Skin::Palette>;
+            struct TransparentSurface
             {
-                const auto& mesh = resident.at(instance.source);
+                std::size_t instanceIndex;
+                const Surface* surface;
+                float opacity;
+                float distance;
+            };
+            std::vector<Pose> poses(draws->size());
+            std::vector<TransparentSurface> transparent;
+            const auto setTransform = [&](const Instance& instance)
+            {
                 c.modelX = glm::vec4(instance.axes[0] * instance.scale, 0);
                 c.modelY = glm::vec4(instance.axes[1] * instance.scale, 0);
                 c.modelZ = glm::vec4(instance.axes[2] * instance.scale, 0);
                 c.modelOrigin = glm::vec4(instance.origin, 0);
-                std::optional<ExternalMesh::Skin::Palette> pose;
+            };
+            const auto drawSurface = [&](const Instance& instance, const Resident& mesh, const Pose& pose,
+                                         const Surface& surface, float opacity)
+            {
+                auto* buffer = surface.buffer.Get();
+                if (pose && surface.animated)
+                {
+                    auto vertices = ExternalMesh::Skin::Deform(mesh.sourceMesh->surfaces[surface.sourceIndex], *pose);
+                    D3D11_MAPPED_SUBRESOURCE mapped{};
+                    Check(dc->Map(surface.animated.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped), "Updating animated model");
+                    std::memcpy(mapped.pData, vertices.data(), vertices.size() * sizeof(ExternalMesh::Vertex));
+                    dc->Unmap(surface.animated.Get(), 0);
+                    buffer = surface.animated.Get();
+                }
+                const auto& material = mesh.materials[surface.material];
+                const auto uv = instance.materialUv.find(material.name);
+                const auto& map = uv != instance.materialUv.end() && Types::MaterialUv::Valid(uv->second)
+                                  ? uv->second : Types::MaterialUv::identity;
+                c.uvMapping = {map[0], map[1], map[2], map[3]};
+                c.tint = glm::vec4(glm::vec3(material.tint), opacity);
+                if (auto it = instance.materialTints.find(material.name); it != instance.materialTints.end())
+                {
+                    const auto& rgb = it->second;
+                    c.tint *= glm::vec4(rgb[0], rgb[1], rgb[2], 1.0f);
+                }
+                auto* color = material.texture.Get();
+                if (const auto replacement = instance.materialTextures.find(material.name);
+                    replacement != instance.materialTextures.end())
+                    if (const auto* image = ReplacementTexture(device, replacement->second))
+                        color = image->view.Get();
+                const auto* normal = &material.authoredNormal;
+                c.normalOptions.x = normal->view ? 1.0f : 0.0f;
+                if (const auto replacement = instance.materialNormals.find(material.name);
+                    replacement != instance.materialNormals.end() && std::isfinite(replacement->second.second))
+                {
+                    const float strength = std::clamp(replacement->second.second, 0.0f, 2.0f);
+                    if (strength == 0.f)
+                        c.normalOptions.x = 0.f;
+                    else if (replacement->second.first.empty())
+                        c.normalOptions.x = normal->view ? strength : 0.f; // strength of the source texture, without relinking
+                    else if (const auto* overrideImage = ReplacementTexture(device, replacement->second.first, true))
+                    {
+                        normal = overrideImage;
+                        c.normalOptions.x = strength;
+                    }
+                    // Missing replacement: keep the imported normal, not a stale texture from another copy.
+                }
+                c.normalOptions.y = static_cast<float>(normal->encoding);
+                UpdateConstants(c);
+                ID3D11ShaderResourceView* textures[] = {color, normal->view.Get()};
+                dc->PSSetShaderResources(2, 2, textures);
+                dc->IASetVertexBuffers(0, 1, &buffer, &stride, &offset);
+                dc->Draw(surface.count, 0);
+            };
+            for (std::size_t index = 0; index < draws->size(); ++index)
+            {
+                const auto& instance = (*draws)[index];
+                if (!ImportedPropSolo::Draws(isolated, instance.previewSoloTrack)) continue;
+                const auto& mesh = resident.at(instance.source);
+                setTransform(instance);
                 if (mesh.rig && (instance.basePose || instance.upperPose))
-                    pose = ExternalMesh::Skin::ClipPose(*mesh.sourceMesh, *mesh.rig, instance.basePose.get(),
-                                                       instance.upperPose.get());
+                    poses[index] = ExternalMesh::Skin::ClipPose(*mesh.sourceMesh, *mesh.rig, instance.basePose.get(),
+                                                                instance.upperPose.get());
                 for (const auto& surface : mesh.surfaces)
                 {
-                    auto* buffer = surface.buffer.Get();
-                    if (pose && surface.animated)
+                    const float opacity = opacityOf(instance, mesh.materials[surface.material]);
+                    if (opacity >= 1.0f)
                     {
-                        auto vertices = ExternalMesh::Skin::Deform(mesh.sourceMesh->surfaces[surface.sourceIndex], *pose);
-                        D3D11_MAPPED_SUBRESOURCE mapped{};
-                        Check(dc->Map(surface.animated.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped), "Updating animated model");
-                        std::memcpy(mapped.pData, vertices.data(), vertices.size() * sizeof(ExternalMesh::Vertex));
-                        dc->Unmap(surface.animated.Get(), 0);
-                        buffer = surface.animated.Get();
+                        drawSurface(instance, mesh, poses[index], surface, opacity);
                     }
-                    const auto& material = mesh.materials[surface.material];
-                    c.tint = material.tint;
-                    if (auto it = instance.materialTints.find(material.name); it != instance.materialTints.end())
+                    else if (opacity > 0.0f)
                     {
-                        const auto& rgb = it->second;
-                        c.tint *= glm::vec4(rgb[0], rgb[1], rgb[2], 1.0f);
+                        const auto center = instance.origin + instance.axes * (surface.center * instance.scale);
+                        const float distance = glm::dot(center - view.origin, view.axes[0]);
+                        transparent.push_back({index, &surface, opacity, std::isfinite(distance) ? distance : 0.0f});
                     }
-                    UpdateConstants(c);
-                    auto* image = material.texture.Get();
-                    if (auto replacement = instance.materialTextures.find(material.name);
-                        replacement != instance.materialTextures.end())
-                    {
-                        auto [entry, added] = replacementTextures.try_emplace(replacement->second);
-                        if (added)
-                        {
-                            try { entry->second.image = LoadTexture(device, replacement->second); }
-                            catch (const std::exception& e) { LOG_WARN("Prop texture: {}", e.what()); }
-                        }
-                        entry->second.lastUsed = frame;
-                        if (entry->second.image) image = entry->second.image.Get();
-                    }
-                    dc->PSSetShaderResources(2, 1, &image);
-                    dc->IASetVertexBuffers(0, 1, &buffer, &stride, &offset);
-                    dc->Draw(surface.count, 0);
                 }
             }
-            std::erase_if(replacementTextures, [](const auto& item) { return frame - item.second.lastUsed > 120; });
+            if (!transparent.empty())
+            {
+                std::ranges::stable_sort(transparent, std::greater{}, &TransparentSurface::distance);
+                dc->OMSetBlendState(pipeline.alphaBlend.Get(), nullptr, UINT_MAX);
+                dc->OMSetDepthStencilState(
+                    view.reversed ? pipeline.transparentReversed.Get() : pipeline.transparentForward.Get(), 0);
+                dc->PSSetShader(pipeline.transparentMeshPS.Get(), nullptr, 0);
+                for (const auto& entry : transparent)
+                {
+                    const auto& instance = (*draws)[entry.instanceIndex];
+                    setTransform(instance);
+                    drawSurface(instance, resident.at(instance.source), poses[entry.instanceIndex], *entry.surface,
+                                entry.opacity);
+                }
+                dc->OMSetBlendState(nullptr, nullptr, UINT_MAX);
+            }
             if (depth.resolvedTarget)
             {
                 dc->OMSetRenderTargets(1, depth.resolvedTarget.GetAddressOf(), nullptr);

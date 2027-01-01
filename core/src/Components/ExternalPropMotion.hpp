@@ -26,6 +26,7 @@ namespace IWXMVM::Components::ExternalPropMotion
         decltype(Types::ActorPlacedProp::materialTints) materialTints;
         decltype(Types::ActorPlacedProp::materialTextures) materialTextures;
         std::filesystem::path film;
+        bool separatePosition = false;
     };
 
     inline std::vector<Track> Tracks(const std::vector<Types::Actor>& actors, const std::filesystem::path& film,
@@ -35,6 +36,8 @@ namespace IWXMVM::Components::ExternalPropMotion
         // ordinary Vector3 property for the worker; path curves are reserved for CampathCamera.
         static const Types::KeyframeableProperty property(Types::KeyframeablePropertyType::ReShade, "OBJ motion",
                                                           Types::KeyframeValueType::Vector3, 0, 0);
+        static const Types::KeyframeableProperty axisProperty(Types::KeyframeablePropertyType::ReShade, "OBJ axis",
+                                                               Types::KeyframeValueType::FloatingPoint, 0, 0);
         std::vector<Track> result;
         std::set<Tick> ids;
         for (const auto& actor : actors)
@@ -44,12 +47,14 @@ namespace IWXMVM::Components::ExternalPropMotion
             if (!p->id || !ids.insert(p->id).second) throw std::runtime_error("Duplicate or missing external prop ID.");
             auto& track = result.emplace_back(Track{p->id, p->start, p->end, actor.name,
                   ExternalPropPath::Resolve(film, p->externalObj), actor.position, {p->pitch, actor.yaw, p->roll}, p->scale, {}, p->materialTints, p->materialTextures, film});
+            track.separatePosition = p->UsesSeparatePosition();
             if (track.asset.empty()) throw std::runtime_error("Cannot resolve the OBJ reference for " + actor.name);
             if (auto it = keyed.find(p->id); it != keyed.end())
             {
                 track.keys = it->second;
-                for (auto& channel : track.keys)
-                    for (auto& key : channel) key.property = std::cref(property);
+                for (const auto channel : PropLogic::ALL_CHANNELS)
+                    for (auto& key : track.keys[static_cast<std::size_t>(channel)])
+                        key.property = std::cref(PropLogic::PositionAxis(channel) ? axisProperty : property);
                 track.keys[1] = PropLogic::UnwrapTurn(std::move(track.keys[1]));
             }
         }
@@ -93,14 +98,18 @@ namespace IWXMVM::Components::ExternalPropMotion
         {
             using Axes = std::array<std::vector<float>, 3>;
             std::array<Axes, 2> values;
+            PropLogic::AxisSamples separate;
             explicit Curves(const Track& track)
             {
+                if (track.separatePosition) separate = PropLogic::PreparePositionSamples(track.keys);
                 for (unsigned channel = 0; channel < 2; ++channel)
                     for (unsigned axis = 0; axis < 3; ++axis)
                         values[channel][axis] = KeyframeLogic::GetValues(track.keys[channel], axis, false);
             }
             glm::vec3 At(const Track& track, unsigned channel, Tick time) const
             {
+                if (channel == 0 && track.separatePosition)
+                    return PropLogic::EvaluateSeparatePosition(track.position, track.keys, time, &separate);
                 if (track.keys[channel].empty()) return channel == 0 ? track.position : track.angles;
                 glm::vec3 v;
                 for (unsigned axis = 0; axis < 3; ++axis)

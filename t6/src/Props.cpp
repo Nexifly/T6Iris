@@ -1,4 +1,5 @@
 #include "StdInclude.hpp"
+#include "Components/LegacyScoreboardOverlay.hpp"
 #include "Configuration/PreferencesConfiguration.hpp"
 #ifdef IRIS_RT
 #include "D3D11.hpp"
@@ -13,6 +14,8 @@
 #include "CampaignModels.hpp"
 #include "LeftHand.hpp"
 #include "MapCharacters.hpp"
+#include "MapPropPicker.hpp"
+#include "NativeDualVisual.hpp"
 
 #include <intrin.h>
 #include <mutex>
@@ -28,7 +31,13 @@
 #include "Theater.hpp"
 #include "Components/ExternalPropPath.hpp"
 #include "Components/ExternalPropRenderer.hpp"
+#include "Components/ImportedPropSolo.hpp"
+#include "Components/StockSurfaceTextures.hpp"
+#include "Components/SurfaceTextureSuggestions.hpp"
+#include "Components/PropImages.hpp"
 #include "Components/Actors.hpp"
+#include "Components/CaptureManager.hpp"
+#include "Components/ForeignAnimations.hpp"
 #include "Components/ReloadProfiles.hpp"
 #include "Components/Playback.hpp"
 #include "Components/Props.hpp"
@@ -48,6 +57,7 @@
 #include "Mod.hpp"
 #include "Components/Tracking.hpp"
 #include "D3D11.hpp"
+#include "Utilities/PathUtils.hpp"
 #include "Lights.hpp"
 #include "Utilities/HookManager.hpp"
 
@@ -154,6 +164,8 @@ namespace IWXMVM::T6::Props
             void* tree = nullptr;
             std::vector<float> lastWeights;
             std::shared_ptr<const MaskedAnimation> overlay;
+            // Metadata belongs to this actual drawn object, not just an actor ID or the previous head.
+            std::vector<std::string> faceRigBones;
             // its guns' camos: a WeaponCamo, its set, and the DObj's models (bits) it's on
             struct Camo
             {
@@ -167,6 +179,7 @@ namespace IWXMVM::T6::Props
             bool gripLooked = false;
             std::optional<LeftHand::Rig> grip;
             bool gripHeld = false, gripTold = false;
+            bool nativeDualVisible = false;
         };
         std::map<std::uint64_t, Drawn> drawnModels;  // by actor id
         // (ownHandles as drawnModels has them now, after some went)
@@ -701,6 +714,8 @@ namespace IWXMVM::T6::Props
             std::uint16_t numFrames = 0;
             float duration = 0.0f;
             std::vector<std::string> boneNames;
+            std::shared_ptr<const Types::AnimationRestPose> rest; // lifetime follows this decoded clip/model and catalog
+            std::shared_ptr<const std::vector<std::uint8_t>> authored;
             std::vector<std::optional<Track>> rotations, translations;  // by bone of the body
         };
         std::map<std::pair<std::string, std::string>, std::optional<DecodedPose>> decodedPoses;  // under poseMutex
@@ -970,9 +985,10 @@ namespace IWXMVM::T6::Props
 
         // the body's bones at a frame of a decoded animation, composed into the model's space
         Types::AnimationPose PoseAt(const DecodedPose& decoded, const ModelView& body, float frame,
-                                    const DecodedPose* under = nullptr)
+                                    const DecodedPose* under = nullptr,
+                                    const std::vector<PoseLogic::LocalBone>* rest = nullptr)
         {
-            auto bones = GetRestBones(body);
+            auto bones = rest ? *rest : GetRestBones(body);
             // (an upper body one over the first frame of a stance's, which gives the bones it hasn't)
             for (std::uint32_t b = 0; under && b < body.numBones; ++b)
             {
@@ -995,18 +1011,18 @@ namespace IWXMVM::T6::Props
             return pose;
         }
 
-        // Why an animation can't be one a person plays (none for one that can): its data doesn't decode, it moves
-        // few of a body's bones (another skeleton's, as the vehicles' and turrets'), the body it poses is broken
-        // up or thrown far off (an animation of another rig, or one the game only blends into others), or it has
-        // the body up off the floor from start to end (one made for a seat on a vehicle, or a scene's own place)
-        std::optional<std::string_view> WhyUnusable(const std::uint8_t* parts, const ModelView& body)
+        struct AnimationCatalogRig
         {
-            const auto decoded = Decode(parts, body);
-            if (!decoded)
-                return "its data doesn't decode";
-            const auto moved = std::ranges::count_if(decoded->rotations, [](const auto& track) { return track.has_value(); });
-            if (moved < 20)
-                return "it moves few of a body's bones";
+            std::vector<PoseLogic::LocalBone> rest;
+            std::int32_t root = -1;
+            std::int32_t head = -1;
+            std::vector<std::int32_t> limbs;
+        };
+
+        // A catalog checks many clips on one reference body. Resolve names and decode its
+        // rest transform once for this build, never across a film or a changed reference model.
+        AnimationCatalogRig PrepareAnimationCatalogRig(const ModelView& body)
+        {
             // (the bones that say how the body is held: by their script strings, none for one the game hasn't named)
             typedef std::uint32_t(__cdecl * SL_FindString_t)(const char* text);
             const auto SL_FindString = reinterpret_cast<SL_FindString_t>(GetGameAddresses().SL_FindString());
@@ -1017,17 +1033,38 @@ namespace IWXMVM::T6::Props
                         return static_cast<std::int32_t>(b);
                 return -1;
             };
-            const auto root = boneOf("j_mainroot"), head = boneOf("j_head");
-            std::vector<std::int32_t> limbs;
+
+            AnimationCatalogRig rig;
+            rig.rest = GetRestBones(body);
+            rig.root = boneOf("j_mainroot");
+            rig.head = boneOf("j_head");
             for (const auto name : {"j_ankle_le", "j_ankle_ri", "j_ball_le", "j_ball_ri", "j_knee_le", "j_knee_ri",
                                     "j_wrist_le", "j_wrist_ri", "j_elbow_le", "j_elbow_ri", "j_head", "j_mainroot",
                                     "j_spine4"})
                 if (const auto bone = boneOf(name); bone >= 0)
-                    limbs.push_back(bone);
+                    rig.limbs.push_back(bone);
+            return rig;
+        }
+
+        // Why an animation can't be one a person plays (none for one that can): its data doesn't decode, it moves
+        // few of a body's bones (another skeleton's, as the vehicles' and turrets'), the body it poses is broken
+        // up or thrown far off (an animation of another rig, or one the game only blends into others), or it has
+        // the body up off the floor from start to end (one made for a seat on a vehicle, or a scene's own place)
+        std::optional<std::string_view> WhyUnusable(const std::uint8_t* parts, const ModelView& body,
+                                                    const AnimationCatalogRig& rig)
+        {
+            const auto decoded = Decode(parts, body);
+            if (!decoded)
+                return "its data doesn't decode";
+            const auto moved = std::ranges::count_if(decoded->rotations, [](const auto& track) { return track.has_value(); });
+            if (moved < 20)
+                return "it moves few of a body's bones";
+            const auto root = rig.root, head = rig.head;
+            const auto& limbs = rig.limbs;
             int offFloor = 0, lyingInAir = 0;
             for (const float time : {0.0f, 0.5f, 1.0f})
             {
-                const auto pose = PoseAt(*decoded, body, time * decoded->numFrames);
+                const auto pose = PoseAt(*decoded, body, time * decoded->numFrames, nullptr, &rig.rest);
                 // (where it is over the floor it stands on: an animation made for a seat on a boat or a vehicle, or
                 // for a scene's own place, has the body up in the air, often lying there, all the way through)
                 if (root >= 0 && head >= 0 && limbs.size() >= 8 && pose.positions.size() == body.numBones)
@@ -1077,6 +1114,8 @@ namespace IWXMVM::T6::Props
             bool gunDropped = false;   // its gun dropped (in a death), drawn as it falls and lies
             std::vector<std::string> models;
             std::vector<std::string> heldModels;  // its gun as drawn on its own, held
+            bool nativeDualWanted = false;
+            std::optional<NativeDualVisual::Entries> nativeDual;
         };
         std::map<std::uint32_t, ActorModels> actorModels;
         std::vector<Types::Actor> scene;
@@ -1119,9 +1158,126 @@ namespace IWXMVM::T6::Props
             return name && !IsBadReadPtr(name, 1) ? name : nullptr;
         }
 
+        struct ForeignCharacterGame
+        {
+            std::string_view prefix;
+            const char* id;
+            const char* display;
+            const char* file;
+        };
+
+        constexpr std::array FOREIGN_CHARACTER_GAMES{
+            ForeignCharacterGame{"iris_cod4_", "cod4", "Call of Duty 4", "T6iris-cod4-characters.bin"},
+            ForeignCharacterGame{"iris_mw2_", "mw2", "Modern Warfare 2", "T6iris-mw2-characters.bin"},
+            ForeignCharacterGame{"iris_mw3_", "mw3", "Modern Warfare 3", "T6iris-mw3-characters.bin"},
+            ForeignCharacterGame{"iris_bo1_", "bo1", "Black Ops", "T6iris-bo1-characters.bin"},
+        };
+
+        const ForeignCharacterGame* FindForeignCharacterGame(std::string_view model)
+        {
+            const auto game = std::ranges::find_if(FOREIGN_CHARACTER_GAMES, [model](const auto& candidate) {
+                return model.size() > candidate.prefix.size() && model.starts_with(candidate.prefix);
+            });
+            return game != FOREIGN_CHARACTER_GAMES.end() ? &*game : nullptr;
+        }
+
+        enum class ForeignCharacterMode { Multiplayer, Campaign, Zombies };
+
+        constexpr std::array FOREIGN_CHARACTER_MODES{
+            std::pair{ForeignCharacterMode::Multiplayer, "Multiplayer"},
+            std::pair{ForeignCharacterMode::Campaign, "Campaign"},
+            std::pair{ForeignCharacterMode::Zombies, "Zombies"},
+        };
+
+        struct ForeignCharacterInfo
+        {
+            ForeignCharacterMode mode;
+            std::string_view label;
+            std::string_view map;
+            bool undead = false;
+        };
+
+        ForeignCharacterInfo ForeignCharacterLabel(const ForeignCharacterGame& game, std::string_view model)
+        {
+            auto name = model.substr(game.prefix.size());
+            if (name.starts_with("mp_") && name.size() > 3)
+                return {ForeignCharacterMode::Multiplayer, name.substr(3), {}};
+            const auto zombie = [](std::string_view text) {
+                return text == "zombie" || text.starts_with("zombie_") || text.starts_with("undead_");
+            };
+            const bool explicitZombies = (name.starts_with("zm_") && name.size() > 3) ||
+                                         (name.starts_with("zombies_") && name.size() > 8);
+            auto zombieName = explicitZombies ? name.substr(name.starts_with("zm_") ? 3 : 8) : name;
+            if (game.prefix == "iris_bo1_")
+            {
+                constexpr std::array maps{
+                    std::pair{"kino_", "Kino der Toten"}, std::pair{"five_", "Five"}, std::pair{"der_riese_", "Der Riese"},
+                    std::pair{"shi_no_numa_", "Shi No Numa"}, std::pair{"call_of_the_dead_", "Call of the Dead"},
+                    std::pair{"ascension_", "Ascension"}, std::pair{"shangri_la_", "Shangri-La"},
+                    std::pair{"moon_", "Moon"}, std::pair{"dead_ops_", "Dead Ops Arcade"},
+                    std::pair{"nacht_der_untoten_", "Nacht der Untoten"}, std::pair{"verruckt_", "Verrückt"},
+                };
+                for (const auto& [tag, map] : maps)
+                    if (zombieName.starts_with(tag))
+                    {
+                        zombieName.remove_prefix(std::string_view(tag).size());
+                        const bool undead = zombie(zombieName);
+                        if (zombieName.starts_with("human_"))
+                            zombieName.remove_prefix(6);
+                        else if (zombieName.starts_with("zombie_"))
+                            zombieName.remove_prefix(7);
+                        else if (zombieName.starts_with("undead_"))
+                            zombieName.remove_prefix(7);
+                        return {ForeignCharacterMode::Zombies, zombieName, map, undead};
+                    }
+            }
+            if (explicitZombies)
+                return {ForeignCharacterMode::Zombies, zombieName, {}, zombie(zombieName)};
+            if (name.starts_with("campaign_") && name.size() > 9)
+                return {ForeignCharacterMode::Campaign, name.substr(9), {}};
+            return {game.prefix == "iris_bo1_" ? ForeignCharacterMode::Campaign : ForeignCharacterMode::Multiplayer,
+                    name, {}};
+        }
+
+        std::string ForeignCharacterName(const ForeignCharacterGame& game, std::string_view model, std::string_view words)
+        {
+            if (words.ends_with("_fb"))
+                words.remove_suffix(3);
+            const bool cuba = game.prefix == "iris_bo1_" && words.ends_with("_cuba");
+            if (cuba)
+                words.remove_suffix(5);
+            constexpr std::array<std::string_view, 10> acronyms{
+                "sas", "lmg", "smg", "usa", "usmc", "cia", "fbi", "pmc", "rpg", "seal"};
+            std::string label;
+            for (const auto word : words | std::views::split('_'))
+            {
+                const std::string_view part(word.begin(), word.end());
+                if (part.empty())
+                    continue;
+                if (!label.empty())
+                    label += ' ';
+                const auto start = label.size();
+                label += part;
+                const auto upper = [](char ch) {
+                    return static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                };
+                if (std::ranges::find(acronyms, part) != acronyms.end())
+                    std::transform(label.begin() + start, label.end(), label.begin() + start, upper);
+                else
+                    label[start] = upper(label[start]);
+            }
+            if (label.empty())
+                return std::string(model);
+            if (cuba)
+                label += " (Cuba)";
+            return label;
+        }
+
         // A character's model: c_..., not the pieces a body falls apart into, view models or arms (as T5's)
         bool IsCharacterModel(std::string_view name)
         {
+            if (FindForeignCharacterGame(name))
+                return true;
             constexpr std::array SKIP{"_g_", "gib", "viewmodel", "viewhands", "_vm_", "_arms", "_viewarms"};
             return name.starts_with("c_") && std::ranges::none_of(SKIP, [&](const char* part) {
                        return name.find(part) != std::string_view::npos;
@@ -1131,6 +1287,8 @@ namespace IWXMVM::T6::Props
         Types::ActorCatalog::ModelKind Classify(std::string_view name)
         {
             using Kind = Types::ActorCatalog::ModelKind;
+            if (FindForeignCharacterGame(name))
+                return Kind::FullBody;
             constexpr std::array GEAR{"headgear", "headwear", "hat",    "helmet", "beret", "cap",  "gasmask",
                                       "goggle",   "hood",     "bandana", "glasses", "gear", "mask", "beanie"};
             if (std::ranges::any_of(GEAR, [&](const char* part) { return name.find(part) != std::string_view::npos; }))
@@ -1505,24 +1663,6 @@ namespace IWXMVM::T6::Props
             return std::nullopt;
         }
 
-        // How shut an actor's lids are at a tick, 0 to 1: a blink of LENGTH ms somewhere in each BLOCK ms, where a hash
-        // of the actor's key and the block puts it, so a film seeks to the same blinks
-        float BlinkAmount(std::uint32_t key, std::uint32_t tick)
-        {
-            constexpr std::uint32_t BLOCK = 4500, LENGTH = 240, LEAD = 300;
-            const std::uint32_t block = tick / BLOCK;
-            std::uint32_t h = block * 2654435761u ^ (key + 1) * 40503u;
-            h ^= h >> 15;
-            h *= 2246822519u;
-            h ^= h >> 13;
-            const std::uint32_t start = block * BLOCK + LEAD + h % (BLOCK - LEAD - LENGTH);
-            if (tick < start || tick >= start + LENGTH)
-                return 0.0f;
-            const float p = static_cast<float>(tick - start) / LENGTH;
-            const float shut = p < 0.3f ? p / 0.3f : 1.0f - (p - 0.3f) / 0.7f;
-            return shut * shut * (3.0f - 2.0f * shut);
-        }
-
         // The names (script strings) of the bones an animation moves, by the animation: read once from its parts
         const std::vector<std::uint16_t>& AnimationBones(const std::string& animation)
         {
@@ -1547,7 +1687,8 @@ namespace IWXMVM::T6::Props
         // blink. A bone's pose is a DObjAnimMat in the DObj's skeleton (at +0x54): a quaternion, then where it is,
         // in the model's own space. The bones are asked for first, so the game has worked them out and leaves what
         // is put here (as HidePlayerGun's are).
-        void PoseFace(std::uint32_t key, void* obj, void* pose, const ActorLogic::TreeWeights* shown)
+        void PoseFace(std::uint32_t key, void* obj, void* pose, const ActorLogic::TreeWeights* shown,
+                      const ActorBlink::Settings& blink)
         {
             constexpr std::size_t DOBJ_NUM_MODELS = 9, DOBJ_SKEL = 0x54, DOBJ_MODELS = 0x78, MODEL_BASE_MATS = 0x1C;
             struct SkelBone
@@ -1574,22 +1715,35 @@ namespace IWXMVM::T6::Props
             // the bones the tree's animations move now (by name): a face's while it shows, and a clip's with the face
             // in it (the campaign's scenes), left as the game worked them out
             const bool faces = PreferencesConfiguration::Get().movingFaces;
+            const float shut = ActorBlink::Amount(key, Components::Playback::GetActorTick(), blink);
+            const std::array lids{rig->lidTop[0], rig->lidTop[1], rig->lidBottom[0], rig->lidBottom[1]};
+            ActorBlink::AuthoredLids lidWeights;
             std::vector<std::uint16_t> moved;
             if (shown && faces)
             {
-                constexpr float SHOWING = 1e-4f;
+                if (shut > 0.0f)
+                    for (std::size_t i = 0; i < lids.size(); ++i)
+                        if (lids[i] >= 0)
+                        {
+                            const auto bone = std::ranges::find_if(rig->bones,
+                                [&](const auto& b) { return b.index == lids[i]; });
+                            if (bone != rig->bones.end())
+                                lidWeights.names[i] = bone->name;
+                        }
+
+                const auto include = [&](const std::string& animation, float weight) {
+                    constexpr float SHOWING = 1e-4f;
+                    if (weight <= SHOWING || !std::isfinite(weight))
+                        return;
+                    const auto& names = AnimationBones(animation);
+                    moved.insert(moved.end(), names.begin(), names.end());
+                    if (shut > 0.0f)
+                        lidWeights.Add(names, weight);
+                };
                 for (const auto& entry : shown->faces)
-                    if (entry.weight > SHOWING)
-                    {
-                        const auto& names = AnimationBones(entry.animation);
-                        moved.insert(moved.end(), names.begin(), names.end());
-                    }
+                    include(entry.animation, entry.weight);
                 for (const auto& entry : shown->animations)
-                    if (entry.weight > SHOWING)
-                    {
-                        const auto& names = AnimationBones(entry.clip ? entry.clip->animation : entry.animation);
-                        moved.insert(moved.end(), names.begin(), names.end());
-                    }
+                    include(entry.clip ? entry.clip->animation : entry.animation, entry.weight);
                 std::ranges::sort(moved);
             }
             const auto isMoved = [&](std::uint16_t name) { return std::ranges::binary_search(moved, name); };
@@ -1706,17 +1860,29 @@ namespace IWXMVM::T6::Props
             for (const auto bone : carried)
                 if (!isEyeOrLid(bone) && !isHelper[bone])
                     put(bone, carriedQuat(bone), carriedAt(bone));
-            const float shut = BlinkAmount(key, Components::Playback::GetActorTick());
             const glm::vec3 sideways = carry * glm::vec3(0.0f, 1.0f, 0.0f);
             for (int side = 0; side < 2; ++side)
             {
                 // (the eyes look straight ahead, along the head: as the model is made)
                 if (const int bone = rig->eye[side]; isCarried(bone))
                     put(bone, carriedQuat(bone), carriedAt(bone));
-                if (const int bone = rig->lidTop[side]; isCarried(bone))
-                    put(bone, glm::angleAxis(shut * glm::radians(48.0f), sideways) * carriedQuat(bone), carriedAt(bone));
-                if (const int bone = rig->lidBottom[side]; isCarried(bone))
-                    put(bone, glm::angleAxis(-shut * glm::radians(12.0f), sideways) * carriedQuat(bone), carriedAt(bone));
+            }
+            for (std::size_t i = 0; i < lids.size(); ++i)
+            {
+                const int bone = lids[i];
+                if (bone < 0 || bone >= static_cast<int>(asked.size()) || !asked[bone])
+                    continue;
+                const auto step = ActorBlink::PlanLid(isCarried(bone), shut, lidWeights.weights[i]);
+                if (step.base == ActorBlink::LidBase::Unchanged)
+                    continue;
+                const auto rotation = glm::angleAxis(step.shut * glm::radians(i < 2 ? 48.0f : -12.0f), sideways);
+                if (step.base == ActorBlink::LidBase::Authored)
+                {
+                    const auto& native = skel[bone];
+                    put(bone, rotation * quatOf(native.quat), {native.trans[0], native.trans[1], native.trans[2]});
+                }
+                else
+                    put(bone, rotation * carriedQuat(bone), carriedAt(bone));
             }
             // The helpers, after the bones they go with: how far each of those has moved from its base pose (a turn and
             // a shift), averaged by how much each counts, put on the helper's base pose
@@ -1868,11 +2034,23 @@ namespace IWXMVM::T6::Props
             });
         }
 
+        struct InstanceImages
+        {
+            const Types::ActorPlacedProp* prop;
+            bool requireOverride;
+            bool submitted = false;
+        };
+        bool BindInstanceImages(const Types::ActorPlacedProp& prop, std::int32_t& overrides);
+
         void Draw(std::uint64_t key, const std::vector<std::string>& names, glm::vec3 origin, glm::vec3 angles,
                   float scale, glm::vec3 lightingOffset = glm::vec3(0.0f, 0.0f, 32.0f),
                   const ActorLogic::TreeWeights* shown = nullptr, const std::vector<std::string>* upcoming = nullptr,
                   Components::SceneObject kind = Components::SceneObject::Props,
-                  const OverlayPlayback& overlay = {}, const LeftHand::Input* grip = nullptr)
+                  const OverlayPlayback& overlay = {}, const LeftHand::Input* grip = nullptr,
+                  InstanceImages* instanceImages = nullptr,
+                  const FaceChannelLogic::ClipRigIndex* faceRigIndex = nullptr,
+                  const ActorBlink::Settings& blink = {},
+                  std::optional<NativeDualVisual::Entries> nativeDual = std::nullopt)
         {
             // the animations it shows: those its tree has, else the tree made again with them too
             std::vector<std::string> animations;
@@ -2012,6 +2190,19 @@ namespace IWXMVM::T6::Props
                                  names.front(), bones + CountBones(model), MAX_DOBJ_BONES);
                         continue;
                     }
+                    if (nativeDual && i == nativeDual->left)
+                    {
+                        if (!NativeDualVisual::IncludesRight(made, *nativeDual))
+                            continue;
+                        const auto body = static_cast<const std::uint8_t*>(models[0].model);
+                        const auto tags = Read<const std::uint16_t*>(body, 8);
+                        const auto total = CountBones(body);
+                        if (!tags || IsBadReadPtr(tags, total * sizeof(*tags)) ||
+                            !NativeDualVisual::HasUniqueSocket({tags, total},
+                                static_cast<std::uint16_t>(SL_GetString("tag_weapon_left") & 0xFFFF)))
+                            continue;
+                    }
+
                     models[count] = {};
                     models[count].model = model;
                     if (at != std::string::npos && i > 0)
@@ -2079,6 +2270,13 @@ namespace IWXMVM::T6::Props
                 else
                     animations.clear();
 
+                if (!tree && nativeDual && NativeDualVisual::IncludesPair(made, *nativeDual) &&
+                    made[nativeDual->left] == count - 1)
+                {
+                    // Without the evaluated animation tree the optional, last mesh has no authored socket pose.
+                    made[nativeDual->left] = -1;
+                    --count;
+                }
                 typedef void*(__cdecl * Com_ClientDObjCreate_t)(DObjModel * models, std::uint16_t numModels, void* tree,
                                                                int handle, int localClientNum);
                 const auto obj = reinterpret_cast<Com_ClientDObjCreate_t>(GetGameAddresses().Com_ClientDObjCreate())(
@@ -2113,6 +2311,7 @@ namespace IWXMVM::T6::Props
                 found = drawnModels.emplace(key, Drawn{names, *handle, obj}).first;
                 MarkOwnHandle(*handle);
                 found->second.overlay = overlay.mask;
+                found->second.nativeDualVisible = nativeDual && NativeDualVisual::IncludesPair(made, *nativeDual);
                 // (the camos, a mask of the DObj's models each)
                 for (const auto& camo : camos)
                 {
@@ -2189,6 +2388,26 @@ namespace IWXMVM::T6::Props
             }
             std::memcpy(entity->pose.origin, &origin.x, sizeof(float) * 3);
             std::memcpy(entity->pose.angles, &angles.x, sizeof(float) * 3);
+            std::optional<ActorLogic::TreeWeights> matchingFace;
+            if (shown && drawn.tree && faceRigIndex && std::ranges::any_of(shown->faces, [&](const auto& face) {
+                    return faceRigIndex->KnowsChannels(face.animation);
+                }))
+            {
+                // Validate saved/edited Face rows with the same object actually used for both
+                // animation weights and the campaign face pose. This also covers the first frame
+                // after a model swap and ignores stale metadata from a previously drawn head.
+                if (drawn.faceRigBones.empty())
+                    drawn.faceRigBones = Bones::ReadDObjBoneNames(drawn.obj);
+                const auto mismatch = [&](const auto& face) {
+                    return !faceRigIndex->AllowsPlayback(face.animation, drawn.faceRigBones);
+                };
+                if (std::ranges::any_of(shown->faces, mismatch))
+                {
+                    matchingFace = *shown;
+                    std::erase_if(matchingFace->faces, mismatch);
+                    shown = &*matchingFace;
+                }
+            }
             if (shown && drawn.tree)
                 Animate(drawn, *shown, overlay);
 
@@ -2201,6 +2420,9 @@ namespace IWXMVM::T6::Props
             // (its camos, for this frame: the images where a camo goes replaced by the set's, and the pattern's offset
             // and scale, as the client does a player's gun's)
             std::int32_t overrides = -1;
+            if (instanceImages && !BindInstanceImages(*instanceImages->prop, overrides) &&
+                instanceImages->requireOverride)
+                return;
             for (const auto& camo : drawn.camos)
             {
                 // (a camo that is materials of its own: each of the gun's materials it covers drawn as the camo's,
@@ -2341,9 +2563,9 @@ namespace IWXMVM::T6::Props
                 constOverride(camo.mask, 0xB5, values[0], values[1], values[2], 1.0f, &overrides);
             }
             // (what the tree's animations move is only left to the game where there is a tree to move it)
-            PoseFace(key, drawn.obj, entity, drawn.tree ? shown : nullptr);
+            PoseFace(static_cast<std::uint32_t>(key), drawn.obj, entity, drawn.tree ? shown : nullptr, blink);
             // (the left hand on the gun's grip, for a person with a gun in hand: where a tree has the arm)
-            if (grip && drawn.tree)
+            if (grip && drawn.tree && !drawn.nativeDualVisible)
                 PoseGrip(key, drawn, entity, *grip);
             if (key != PREVIEW_KEY && Components::SceneExport::Get().Active())
             {
@@ -2357,6 +2579,7 @@ namespace IWXMVM::T6::Props
                 drawn.obj, entity, drawn.handle, 0, &lighting.x, &zeros[0], &zeros[1], -1, overrides, nullptr, 0.0f,
                 std::max(scale, 0.01f), 0);
             drawn.drawn = true;
+            if (instanceImages) instanceImages->submitted = true;
 
             if (!loggedFirst)
             {
@@ -2974,6 +3197,7 @@ namespace IWXMVM::T6::Props
         // farther away, and its simplest from where that would be too far to draw it at all up to where the game
         // itself stops drawing it (so nothing goes out of the picture sooner). 1: as the game picks.
         std::atomic<float> modelSimplicity = 1.0f;
+        std::atomic<bool> coarsestModels = false;
         // Preferences' best model detail, while a film plays: every model drawn in its best version wherever it is drawn
         // at all (the game's r_forceLod does nothing as released, so the version is picked here)
         std::atomic<bool> bestDetail = false;
@@ -3040,6 +3264,16 @@ namespace IWXMVM::T6::Props
 
         int __cdecl XModelGetLodForDist_Hook(const std::uint8_t* model, float dist, float otherDist, int flag)
         {
+            if (MapPropPicker::IsHidden(reinterpret_cast<std::uintptr_t>(_ReturnAddress()), _AddressOfReturnAddress(),
+                                        model))
+                return -1;
+            if (model && coarsestModels.load(std::memory_order_relaxed))
+            {
+                const auto own = XModelGetLodForDist_Trampoline(model, dist, otherDist, flag);
+                constexpr std::size_t XMODEL_NUM_LODS = 0xC4;
+                const auto count = *reinterpret_cast<const std::int16_t*>(model + XMODEL_NUM_LODS);
+                return own >= 0 && count >= 1 && count <= 4 ? count - 1 : own;
+            }
             const auto simpler = modelSimplicity.load(std::memory_order_relaxed);
             if (simpler <= 1.0f || !model)
             {
@@ -3501,6 +3735,7 @@ namespace IWXMVM::T6::Props
         // (Developer tools: the campaign's people, built from the model pack in the game's folder)
         std::atomic<bool> campaignModelsAsked = false;
         std::atomic<bool> campaignTexturesAsked = false;
+        std::atomic<bool> campaignTextureDumpAsked = false;
         int characterDemoFrames = 0;
         std::atomic<bool> materialTableAsked = false;
 
@@ -3685,6 +3920,10 @@ namespace IWXMVM::T6::Props
         bool CivilianCharactersWanted()
         {
             return PreferencesConfiguration::Get().civilianCharacters;
+        bool OptionalCharactersWanted()
+        {
+            // Installing an optional pack opts in without changing the native character preferences.
+            return true;
         }
         struct CharacterPack
         {
@@ -3695,19 +3934,27 @@ namespace IWXMVM::T6::Props
             bool gaveUp = false;  // its file isn't there, or the game still had no materials to give it after five tries
             int tries = 0;
         };
-        std::array<CharacterPack, 5> characterPacks{{
+        std::array<CharacterPack, 11> characterPacks{{
             {"T6iris-mp-characters.bin", ExtraCharactersWanted, 180},
             {"T6iris-campaign-models.bin", CampaignCharactersWanted, 300},
             {"T6iris-zombie-models.bin", ZombieCharactersWanted, 420},
             {"T6iris-civilian-models.bin", CivilianCharactersWanted, 540},
             {"T6iris-civilian-models-2.bin", CivilianCharactersWanted, 660},
+            {FOREIGN_CHARACTER_GAMES[0].file, OptionalCharactersWanted, 495},
+            {FOREIGN_CHARACTER_GAMES[1].file, OptionalCharactersWanted, 525},
+            {FOREIGN_CHARACTER_GAMES[2].file, OptionalCharactersWanted, 555},
+            {FOREIGN_CHARACTER_GAMES[3].file, OptionalCharactersWanted, 585},
+            {"T6iris-bo1-mp-characters.bin", OptionalCharactersWanted, 615},
+            {"T6iris-bo1-zombies-characters.bin", OptionalCharactersWanted, 645},
         }};
         // (a pack that couldn't be built is tried again three seconds on)
         constexpr int CHARACTER_PACK_RETRY_FRAMES = 180;
 
         bool AnyCharacterPackWanted()
         {
-            return std::ranges::any_of(characterPacks, [](const CharacterPack& pack) { return pack.wanted(); });
+            return std::ranges::any_of(characterPacks, [](const CharacterPack& pack) {
+                return !pack.built && !pack.gaveUp && pack.wanted();
+            });
         }
         bool AnyCharacterPackBuilt()
         {
@@ -3732,20 +3979,22 @@ namespace IWXMVM::T6::Props
         // Every pack Preferences asks for that isn't built yet, now (the Developer tools' test)
         void BuildCampaignModels()
         {
+            std::error_code error;
             for (auto& pack : characterPacks)
-                if (pack.wanted() && !pack.built && BuildCharacterPack(pack))
+                if (pack.wanted() && !pack.built && std::filesystem::is_regular_file(PackFile(pack.file), error) &&
+                    BuildCharacterPack(pack))
                     pack.built = true;
         }
 
         // The campaign models' textures from the game's archives (in zone/all), and their materials made with them
-        void GiveCampaignTextures()
+        void GiveCampaignTextures(bool dumpImages)
         {
             // (a refresh after a new film gives the built models' textures again whether or not it is still asked for)
             if (!AnyCharacterPackWanted() && !AnyCharacterPackBuilt())
                 return;
             const auto donors = CollectDonors();
             LOG_INFO("T6: campaign textures: {}",
-                     CampaignModels::GiveTextures(donors, GameFolder() / "zone" / "all"));
+                     CampaignModels::GiveTextures(donors, GameFolder() / "zone" / "all", dumpImages));
         }
 
         // (Developer tools: how the renderer finds a material from a draw surface's sorted index, to make a material
@@ -3880,7 +4129,7 @@ namespace IWXMVM::T6::Props
         }
         if (zone == "test:textures")
         {
-            campaignTexturesAsked = true;
+            campaignTextureDumpAsked = true;
             return;
         }
         if (zone == "test:materials")
@@ -3940,12 +4189,46 @@ namespace IWXMVM::T6::Props
 #ifdef IRIS_RT
         HideLensFlares(Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo && D3D11::RtHidesGameFlares());
 #endif
+    std::string LocalMatchStageMap()
+    {
+        if (Mod::GetGameInterface()->GetGameState() != Types::GameState::InGame)
+            return {};
+        const auto enabled = [](std::string_view name) {
+            const auto dvar = Functions::FindDvar(name);
+            return dvar && dvar->type == Structures::DVAR_TYPE_BOOL && dvar->current.enabled;
+        };
+        if (!enabled("sv_running"))
+            return {};
+        constexpr auto ONLINE_SESSION = 1u << 2;  // see Theater's SessionModeSetOnlineGame
+        const auto modes = *reinterpret_cast<const std::uint32_t*>(GetGameAddresses().sessionModes());
+        if ((modes & ONLINE_SESSION) != 0 && !enabled("xblive_privatematch"))
+            return {};
+
+        const auto map = Functions::FindDvar("mapname");
+        return map && map->type == Structures::DVAR_TYPE_STRING && map->current.string ? map->current.string : "";
+    }
+
+    void Update()
+    {
+        if (Components::Props::SetMatchStage(LocalMatchStageMap()))
+            BuildCatalog();
         if (probeBuffersAsked.exchange(false))
             ProbeBuffers();
         if (campaignModelsAsked.exchange(false))
             BuildCampaignModels();
-        if (campaignTexturesAsked.exchange(false))
-            GiveCampaignTextures();
+        // Building an optional character pack or its textures while Rush is near the commit limit
+        // can starve the game's own texture allocations. Keep automatic work pending until it fits.
+        const auto enoughCommit = [] {
+            MEMORYSTATUSEX memory{sizeof(MEMORYSTATUSEX)};
+            constexpr std::uint64_t PACK_COMMIT_RESERVE = 512ull * 1024 * 1024;
+            return !GlobalMemoryStatusEx(&memory) || memory.ullAvailPageFile >= PACK_COMMIT_RESERVE;
+        };
+        const bool dumpImages = campaignTextureDumpAsked.exchange(false);
+        if (dumpImages || (campaignTexturesAsked.load() && enoughCommit()))
+        {
+            if (campaignTexturesAsked.exchange(false) || dumpImages)
+                GiveCampaignTextures(dumpImages);
+        }
         // (the other factions' characters: built a few seconds into a film, when the game's materials are there; again
         // a few times if they weren't, and their textures in the frame after. A film loaded again has new script strings
         // and materials: the built models are given theirs again, a few seconds in and then now and then)
@@ -3966,7 +4249,7 @@ namespace IWXMVM::T6::Props
                     due = &pack;
                     break;
                 }
-            if (due)
+            if (due && enoughCommit())
             {
                 std::error_code error;
                 if (!std::filesystem::is_regular_file(PackFile(due->file), error) || ++due->tries > 5)
@@ -3992,15 +4275,66 @@ namespace IWXMVM::T6::Props
             }
             else if (packsBuilt && characterDemoFrames >= 60 && characterDemoFrames % 120 == 60)
                 CampaignModels::LogSurfaceDraws();
+
+            namespace Foreign = Components::ForeignAnimations;
+            const auto game = Mod::GetGameInterface();
+            const auto& capture = Components::CaptureManager::Get();
+            if (!due && characterDemoFrames >= 120 && game->GetGameState() == Types::GameState::InDemo &&
+                !game->IsDemoSeeking() && !capture.IsCapturing() && !capture.IsRestarting())
+            {
+                if (characterDemoFrames % 120 == 75)
+                    for (const auto& actor : Components::Actors::GetActors())
+                        for (const auto& model : actor.models)
+                            if (FindForeignCharacterGame(model) && !modelPointers.contains(model))
+                                Foreign::RequestCharacterModelPart(model);
+                if (const auto part = Foreign::TakeCharacterPart(Components::Playback::IsPaused()))
+                {
+                    try
+                    {
+                        MEMORYSTATUSEX space{sizeof(space)};
+                        constexpr std::uint64_t reserve = 512ull * 1024 * 1024;
+                        if (!part->requestedModel.empty() && modelPointers.contains(part->requestedModel))
+                        {
+                            Foreign::FinishCharacterPart(*part, "Character already loaded.", true);
+                        }
+                        else if (!GlobalMemoryStatusEx(&space) || space.ullAvailVirtual < reserve || !enoughCommit())
+                        {
+                            Foreign::FinishCharacterPart(*part, "Not enough game memory to load the character part.", false);
+                        }
+                        else
+                        {
+                            const auto before = CampaignModels::GetAll().size();
+                            const auto result = CampaignModels::Load(part->file, CollectDonors(), GameFolder());
+                            const bool loaded = CampaignModels::GetAll().size() > before;
+                            LOG_INFO("T6: optional character part {}: {}", part->number, result);
+                            if (loaded)
+                            {
+                                if (part->number == 1)
+                                    for (auto& pack : characterPacks)
+                                        if (part->file.filename() == pack.file)
+                                            pack.built = true;
+                                BuildCatalog();
+                                failedModels.clear();
+                                campaignTexturesAsked = true;
+                            }
+                            Foreign::FinishCharacterPart(*part, result, loaded);
+                        }
+                    }
+                    catch (const std::exception& error)
+                    {
+                        Foreign::FinishCharacterPart(*part, error.what(), false);
+                    }
+                }
+            }
         }
         if (materialTableAsked.exchange(false))
             ProbeMaterialTable();
         // (the Retro look's simple models, for the game's threads that pick each model's version)
         {
             const auto& retro = Components::DvarControls::GetRetro();
-            modelSimplicity = retro.on && Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo
-                                  ? std::clamp(retro.modelSimplicity, 1.0f, 8.0f)
-                                  : 1.0f;
+            const bool active = retro.on && Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo;
+            coarsestModels = active && retro.coarsestModels;
+            modelSimplicity = active ? std::clamp(retro.modelSimplicity, 1.0f, 8.0f) : 1.0f;
         }
         // Models at their best detail while a film plays (Preferences): the game's r_forceLod at "high", put back as
         // it was after. The game draws a model simpler the farther it is, and some simpler ones are a few boxes: the
@@ -4049,7 +4383,10 @@ namespace IWXMVM::T6::Props
             }
         }
         if (Mod::GetGameInterface()->GetGameState() != Types::GameState::InDemo)
+        {
+            MapPropPicker::ClearHidden();
             return;
+        }
         // a pack asked for: the one the next film loads with its map (this film's, if it's loaded already)
         std::string wanted;
         bool asked = false;
@@ -4112,10 +4449,13 @@ namespace IWXMVM::T6::Props
             viewGunOf.clear();
         }
 #endif
+        MapPropPicker::ClearHidden();
+        Components::StockSurfaceTextures::Suspend();
         // (another map's floors)
         walkedHeights.clear();
         groundCells.clear();
         sampler.Reset();
+        Components::PropImages::Clear();
         Components::ExternalPropRenderer::ResetScene();
         Components::Props::PublishHeldPoses({});
         ForgetSceneEffects();
@@ -4214,6 +4554,7 @@ namespace IWXMVM::T6::Props
             AnimationPack{"T6iris-mw2-animations.bin", "Modern Warfare 2"},
             AnimationPack{"T6iris-mw3-animations.bin", "Modern Warfare 3"},
             AnimationPack{"T6iris-zombie-animations.bin", "Zombies", "BO2 Zombies"},
+            AnimationPack{"T6iris-bo1-animations.bin", "Black Ops"},
         };
         // each pack's file as it was read: its size and when it was written (none: not there), so one built or
         // taken away since is read again with the next film
@@ -5326,6 +5667,40 @@ namespace IWXMVM::T6::Props
         constexpr std::int32_t WEAPCLASS_ROCKETLAUNCHER = 6;
         // every weapon's definition by its variant's name (the killstreaks' too, which have no world model)
         std::map<std::string, const std::uint8_t*, std::less<>> weaponDefs;
+        NativeDualVisual::PairModels nativeDualModels;
+
+        // T6 WeaponDef's x86 layout (OpenAssetTools T6_Assets.h, WeaponDef; worldModel at 0x394 above).
+        constexpr std::size_t WEAPDEF_DUAL_WIELD = 0x64F, WEAPDEF_DUAL_COMPANION = 0x678;
+
+        std::string NativeAssetName(const char* name)
+        {
+            // Asset names here are small and come from the resident game catalog. A malformed one doesn't create a pair.
+            constexpr std::size_t NAME_LIMIT = 128;
+            if (!name)
+                return {};
+            for (std::size_t i = 0; i < NAME_LIMIT; ++i)
+            {
+                if (!Readable(name + i, 1) || name[i] == ',' || name[i] == '@' || name[i] == '^')
+                    break;
+                if (!name[i])
+                    return std::string(name, i);
+            }
+            return {};
+        }
+
+        std::optional<NativeDualVisual::Variant> ReadNativeDual(const std::uint8_t* def)
+        {
+            if (!Readable(def, WEAPDEF_DUAL_COMPANION + sizeof(void*)) || def[WEAPDEF_DUAL_WIELD] != 1)
+                return std::nullopt;
+            auto companion = NativeAssetName(Read<const char*>(def, WEAPDEF_DUAL_COMPANION));
+            const auto worldModels = Read<const void* const*>(def, WEAPDEF_WORLD_MODEL);
+            if (companion.empty() || !Readable(worldModels, sizeof(void*)) || !Readable(worldModels[0], sizeof(void*)))
+                return std::nullopt;
+            auto world = NativeAssetName(Read<const char*>(static_cast<const std::uint8_t*>(worldModels[0]), 0));
+            if (world.empty())
+                return std::nullopt;
+            return NativeDualVisual::Variant{std::move(world), std::move(companion)};
+        }
 
         // How much a weapon variant is the gun's own (lower is more): its multiplayer one, dsr50_mp, before its
         // alternate modes' (sf_, dualoptic_, gl_; a pistol's two in hand, fiveseven_dw_mp, and its left hand's,
@@ -5348,6 +5723,7 @@ namespace IWXMVM::T6::Props
         {
             weaponInfo.clear();
             weaponDefs.clear();
+            NativeDualVisual::NativeVariants residentDual;
             ForEachAsset([&](const XAssetEntry& entry) {
                 if (entry.type != ASSET_TYPE_WEAPON)
                     return;
@@ -5358,6 +5734,8 @@ namespace IWXMVM::T6::Props
                 const auto def = *reinterpret_cast<const std::uint8_t* const*>(variant + VARIANT_WEAPDEF);
                 if (def)
                     weaponDefs.emplace(name, def);
+                if (auto native = ReadNativeDual(def))
+                    NativeDualVisual::ObserveVariant(residentDual, name, std::move(*native));
                 const auto attachments = *reinterpret_cast<const std::uint8_t* const* const*>(variant + VARIANT_ATTACHMENTS);
                 const auto uniques = *reinterpret_cast<const std::uint8_t* const* const*>(variant + VARIANT_UNIQUES);
                 if (!def || !attachments || !uniques)
@@ -5420,19 +5798,21 @@ namespace IWXMVM::T6::Props
                                                 .type = static_cast<std::uint32_t>(type)});
                 }
             });
+            nativeDualModels = NativeDualVisual::BuildPairs(residentDual);
             std::erase_if(weaponInfo, [](const auto& entry) { return entry.second.attachments.empty(); });
             LOG_INFO("T6: {} guns' attachments read", weaponInfo.size());
             // (where each has its magazine is measured again, as actors with them are drawn: see MeasureRig)
             ForgetRigs();
         }
 
-        constexpr std::array<std::pair<std::string_view, std::string_view>, 30> ATTACHMENT_NAMES{{
+        constexpr std::array<std::pair<std::string_view, std::string_view>, 31> ATTACHMENT_NAMES{{
             {"acog", "ACOG"}, {"acog_sniper", "ACOG"}, {"reflex", "Reflex"}, {"holo", "EOTech"},
             {"dualoptic", "Hybrid Optic"}, {"mms", "Millimeter Scanner"}, {"rangefinder", "Target Finder"},
             {"ir", "Dual Band"}, {"vzoom", "Variable Zoom"}, {"is", "Iron Sights"},
             {"silencer", "Suppressor"}, {"silencer_smg", "Suppressor"}, {"extbarrel", "Long Barrel"},
             {"grip", "Foregrip"}, {"gl", "Grenade Launcher"}, {"tacknife", "Tactical Knife"},
             {"extclip", "Extended Clip"}, {"extclip_sniper", "Extended Clip"}, {"dualclip", "Fast Mag"},
+            {"dw", "Dual Wield"},
             {"fmj", "FMJ"}, {"steadyaim", "Laser Sight"}, {"steadyaim_smg", "Laser Sight"},
             {"steadyaim_sniper", "Laser Sight"}, {"fastads", "Quickdraw"}, {"fastads_smg", "Quickdraw"},
             {"stalker", "Stock"}, {"stalker_smg", "Stock"}, {"sf", "Select Fire"}, {"rf", "Rapid Fire"},
@@ -6682,6 +7062,7 @@ namespace IWXMVM::T6::Props
         }
         std::set<std::string> names, mapNames;
         std::map<std::string, std::uint32_t> bonesOf;
+        Components::PropImages::Clear();
         modelPointers.clear();
         decodedPoses.clear();
         animationMasks.clear();
@@ -6704,7 +7085,8 @@ namespace IWXMVM::T6::Props
         for (const auto& built : CampaignModels::GetAll())
         {
             // (a model the game has loaded itself stays the game's own)
-            if (names.contains(built.name))
+            if (names.contains(built.name) ||
+                (FindForeignCharacterGame(built.name) && (built.bones == 0 || built.bones > MAX_DOBJ_BONES)))
                 continue;
             names.emplace(built.name);
             bonesOf[built.name] = built.bones;
@@ -6746,8 +7128,14 @@ namespace IWXMVM::T6::Props
         // same set: the names before "_body" or "_fb" alike)
         for (const auto& name : names)
             if (IsCharacterModel(name))
-                catalog->models.push_back({.name = name, .kind = Classify(name), .source = "Multiplayer",
-                                           .bones = bonesOf[name]});
+            {
+                const auto foreign = FindForeignCharacterGame(name);
+                catalog->models.push_back({.name = name, .kind = Classify(name),
+                                           .source = foreign ? foreign->display : "Multiplayer",
+                                           .bones = bonesOf[name],
+                                           .proceduralBlink = ActorBlink::HasProceduralLids(
+                                               CampaignModels::GetFaceRig(modelPointers.at(name)))});
+            }
         const auto setOf = [](std::string_view name) {
             for (const auto marker : {"_body", "_fb", "_head"})
                 if (const auto at = name.find(marker); at != std::string_view::npos)
@@ -6777,12 +7165,12 @@ namespace IWXMVM::T6::Props
         // The characters by their maps (MapCharacters::Arrange): the film's map's own first, those the game has loaded
         // itself tagged original, then the other maps', which the game hasn't loaded unless it shares their factions
         // (the pack's models, built a few seconds into a film)
-        std::vector<Types::Character> ofMap, ofOthers, ofKillstreaks, ofDogs;
+        std::vector<Types::Character> ofMap, ofOthers, ofKillstreaks, ofDogs, ofForeignGames;
         {
             using Kind = Types::ActorCatalog::ModelKind;
             std::vector<std::string> bodies;
             for (const auto& model : catalog->models)
-                if (model.kind == Kind::Body || model.kind == Kind::FullBody)
+                if ((model.kind == Kind::Body || model.kind == Kind::FullBody) && !FindForeignCharacterGame(model.name))
                     bodies.push_back(model.name);
             const auto arranged = MapCharacters::Arrange(
                 bodies, [&](std::string_view model) { return gameNames.contains(model); }, currentMap);
@@ -6793,12 +7181,24 @@ namespace IWXMVM::T6::Props
                 if (!model)
                     continue;
                 auto character = makeCharacter(*model);
+                if (const auto person = CampaignPeople::Find(model->name))
+                {
+                    if (!person->head.empty())
+                    {
+                        if (!catalog->FindModel(person->head))
+                            continue;
+                        character.head = person->head;
+                        character.heads = {character.head};
+                    }
+                    if (person->zombie)
+                        character.kind = Types::Character::Kind::Zombie;
+                }
                 character.id = entry.id;
                 character.name = entry.name;
                 character.level = entry.level;
                 character.original = entry.original;
                 character.note = entry.original   ? "The game's own model, loaded in this film"
-                                 : entry.campaign ? "A campaign model, built from T6iris-campaign-models.bin "
+                                 : entry.campaign ? "Model from T6iris-campaign-models.bin "
                                                     "(Preferences: Campaign characters)"
                                  : entry.zombie   ? "A zombies model, built from T6iris-zombie-models.bin "
                                                     "(Preferences: Zombie characters)"
@@ -6832,6 +7232,48 @@ namespace IWXMVM::T6::Props
                      currentMap.empty() ? "an unknown map" : currentMap,
                      clipMapNames.empty() ? std::string("none") : clipMapNames.front(), mapNameDvar, own, originals,
                      ofOthers.size(), arranged.maps.size());
+        }
+        std::set<std::string, std::less<>> foreignModels;
+        for (const auto& model : catalog->models)
+            if (FindForeignCharacterGame(model.name))
+                foreignModels.insert(model.name);
+        for (auto& model : Components::ForeignAnimations::GetIndexedCharacterModels())
+            if (FindForeignCharacterGame(model))
+                foreignModels.insert(std::move(model));
+        for (const auto& game : FOREIGN_CHARACTER_GAMES)
+        {
+            const auto gameId = std::format("foreign/{}", game.id);
+            for (const auto& [mode, modeName] : FOREIGN_CHARACTER_MODES)
+            {
+                const auto level = std::format("{}/{}", gameId, modeName);
+                bool found = false;
+                for (const auto& model : foreignModels)
+                {
+                    if (FindForeignCharacterGame(model) != &game)
+                        continue;
+                    const auto [modelMode, label, map, undead] = ForeignCharacterLabel(game, model);
+                    if (modelMode != mode)
+                        continue;
+                    Types::Character character;
+                    character.body = model;
+                    character.bodies = {model};
+                    character.id = gameId + "/" + model;
+                    character.name = ForeignCharacterName(game, model, label);
+                    character.level = level;
+                    character.note = std::format("From the optional {} pack", game.display);
+                    if (!map.empty())
+                        character.note += std::format("\nMap: {}", map);
+                    else if (const auto maps = Components::ForeignAnimations::GetCharacterModelMaps(model); !maps.empty())
+                        character.note += std::format("\nUsed on: {}", maps);
+                    if (undead)
+                        character.kind = Types::Character::Kind::Zombie;
+                    ofForeignGames.push_back(std::move(character));
+                    found = true;
+                }
+                if (found)
+                    catalog->levels.push_back(
+                        {.name = level, .displayName = game.display, .group = modeName, .collapsible = true});
+            }
         }
         // the killstreaks and dogs it has loaded: their models, and a character of each (its looks its bodies)
         {
@@ -6877,7 +7319,7 @@ namespace IWXMVM::T6::Props
         }
         // (the map's own people and dogs under one heading, the killstreaks, then the other maps': the picker
         // starts a heading wherever the section changes)
-        for (auto* list : {&ofMap, &ofDogs, &ofKillstreaks, &ofOthers})
+        for (auto* list : {&ofMap, &ofDogs, &ofKillstreaks, &ofOthers, &ofForeignGames})
             for (auto& character : *list)
                 catalog->characters.push_back(std::move(character));
         catalog->mapProps.assign(mapNames.begin(), mapNames.end());
@@ -6973,11 +7415,16 @@ namespace IWXMVM::T6::Props
             if (!animationParts.emplace(packed.name, packed.parts).second)
                 continue;
             const char* source = ANIMATION_PACKS[packed.pack].source;
+            // Only the BO2 campaign pack preserves these face tracks. A brow in a body/weapon
+            // animation does not make the whole thing safe to put over another actor's face.
+            const bool faceOnly = packed.pack == 0 && FaceChannelLogic::ExclusivelyFace(packed.bones);
+            if (faceOnly)
+                catalog->faceRigIndex.Record(packed.name, packed.bones);
             catalog->animations.push_back({.name = packed.name,
                                            .duration = GetDuration(packed.parts),
                                            .loop = *(packed.parts + PARTS_LOOP) != 0,
-                                           .kind = Types::AnimationKind::FullBody,
-                                           .family = Types::AnimationFamily::SpHuman,
+                                           .kind = faceOnly ? Types::AnimationKind::Face : Types::AnimationKind::FullBody,
+                                           .family = faceOnly ? Types::AnimationFamily::Human : Types::AnimationFamily::SpHuman,
                                            .source = source ? source : ""});
         }
         std::ranges::sort(catalog->animations, {}, &Types::ActorCatalog::Animation::name);
@@ -6997,6 +7444,7 @@ namespace IWXMVM::T6::Props
             const auto body = pointer != modelPointers.end() ? ViewModel(pointer->second) : std::nullopt;
             if (body)
             {
+                const auto rig = PrepareAnimationCatalogRig(*body);
                 std::map<std::string, std::string_view> unusable;
                 std::size_t tried = 0;
                 for (const auto& animation : catalog->animations)
@@ -7008,7 +7456,7 @@ namespace IWXMVM::T6::Props
                     // (an upper body pt_ one poses only the upper body: the legs are the clips' under it)
                     if (IsUpperBodyLayer(animation.name))
                         continue;
-                    if (const auto why = WhyUnusable(animationParts.at(animation.name), *body))
+                    if (const auto why = WhyUnusable(animationParts.at(animation.name), *body, rig))
                         unusable.emplace(animation.name, *why);
                 }
                 // (most of them failing would be the check's fault, not theirs: then all are kept)
@@ -8581,7 +9029,7 @@ namespace IWXMVM::T6::Props
                     }))
                     continue;
                 const bool adrift = clip.animation.starts_with("cod4_") || clip.animation.starts_with("mw2_") ||
-                                    clip.animation.starts_with("mw3_");
+                                    clip.animation.starts_with("mw3_") || clip.animation.starts_with("bo1_");
                 if (clip.deathGun == 1)
                 {
                     state.gunHeld = true;
@@ -10431,38 +10879,28 @@ namespace IWXMVM::T6::Props
         // bones' count at +4 and their names' script strings at +8), on the game's thread; none while it isn't drawn
         std::vector<std::string> ReadBoneNames(std::uint32_t actorId)
         {
-            std::vector<std::string> names;
             const auto found = drawnModels.find(actorId);
-            if (found == drawnModels.end() || !found->second.obj)
-                return names;
-            const auto obj = static_cast<const std::uint8_t*>(found->second.obj);
-            const auto models = *reinterpret_cast<const std::uint8_t* const* const*>(obj + 0x78);
-            const std::uint32_t count = obj[9];
-            for (std::uint32_t m = 0; models && m < count && m < 32; ++m)
-            {
-                const auto model = models[m];
-                if (!model)
-                    continue;
-                const auto boneNames = *reinterpret_cast<const std::uint16_t* const*>(model + 8);
-                const std::uint32_t bones = model[4];
-                for (std::uint32_t b = 0; boneNames && b < bones; ++b)
-                    if (const auto text = ScriptStringText(boneNames[b]); text && *text)
-                        if (std::ranges::find(names, text) == names.end())
-                            names.emplace_back(text);
-            }
-            return names;
+            return Bones::ReadDObjBoneNames(found != drawnModels.end() ? found->second.obj : nullptr);
         }
         std::mutex propBonesMutex;
         std::map<std::uint32_t, std::pair<std::string, std::vector<std::string>>> propBones;  // by actor id
 
-        // at the end of the frame, the ones asked for off the game's thread
+        std::set<std::uint32_t> actorBoneNameRequests;
+        std::map<std::uint32_t, std::vector<std::string>> actorBoneNames;
+
+        // At the end of the frame, resolve reads requested by the editor.
         void LookUpRequestedActorBones()
         {
             std::set<ActorBoneKey> asked;
+            std::set<std::uint32_t> nameRequests;
             {
                 std::lock_guard lock(actorBoneMutex);
                 asked.swap(actorBoneRequests);
+                nameRequests.swap(actorBoneNameRequests);
             }
+            std::map<std::uint32_t, std::vector<std::string>> names;
+            for (const auto id : nameRequests)
+                names.emplace(id, ReadBoneNames(id));
             std::map<ActorBoneKey, Types::TargetBone> found;
             for (const auto& key : asked)
                 if (const auto bone = LookUpActorBone(key.first, key.second))
@@ -10471,8 +10909,18 @@ namespace IWXMVM::T6::Props
             for (const auto& key : asked)
                 actorBones.erase(key);
             actorBones.merge(found);
+            for (auto& [id, tags] : names)
+                actorBoneNames.insert_or_assign(id, std::move(tags));
         }
     }  // namespace
+
+    std::optional<Types::ModelMesh> ReadStaticModelMesh(const std::uint8_t* model)
+    {
+        Types::ModelMesh mesh;
+        if (!model || !ReadMeshGuarded(model, &mesh))
+            return std::nullopt;
+        return mesh;
+    }
 
     std::optional<Types::ModelMesh> GetModelMesh(const std::string& model)
     {
@@ -10513,6 +10961,14 @@ namespace IWXMVM::T6::Props
         return found != propBones.end() ? found->second.second : std::vector<std::string>{};
     }
 
+    std::vector<std::string> GetActorBoneNames(std::uint32_t actorId)
+    {
+        std::lock_guard lock(actorBoneMutex);
+        actorBoneNameRequests.insert(actorId);
+        const auto found = actorBoneNames.find(actorId);
+        return found != actorBoneNames.end() ? found->second : std::vector<std::string>{};
+    }
+
     std::optional<Types::TargetBone> GetActorBone(std::uint32_t actorId, const std::string& name)
     {
         const ActorBoneKey key{actorId, name};
@@ -10522,6 +10978,166 @@ namespace IWXMVM::T6::Props
         actorBoneRequests.insert(key);
         const auto found = actorBones.find(key);
         return found != actorBones.end() ? std::optional(found->second) : std::nullopt;
+    }
+
+    void DrawMatchStage()
+    {
+        if (!Components::Props::HasMatchStage() || LocalMatchStageMap().empty())
+            return;
+        for (auto object : Components::Props::GetMatchObjects())
+        {
+            if (object.placeAtCrosshair)
+            {
+                const auto cg = *reinterpret_cast<const std::uintptr_t*>(GetGameAddresses().cgViewPointer());
+                if (!cg)
+                    continue;
+                const auto& view = *reinterpret_cast<const Structures::refdef_t*>(cg + Structures::CG_REFDEF);
+                const auto origin = glm::make_vec3(view.vieworg);
+                const auto direction = glm::make_vec3(view.viewaxis[0]);
+                if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z) ||
+                    std::abs(glm::length(direction) - 1.0f) > 0.01f)
+                    continue;
+                object.position = Functions::FindPlace(origin, direction, PLACE_AHEAD);
+                Components::Props::PositionMatchObject(object.id, object.position);
+            }
+            ActorLogic::TreeWeights pose;
+            if (!object.idle.empty())
+                pose.animations.push_back({.animation = object.idle, .weight = 1.0f});
+            drawing = Drawing::Prop;
+            constexpr std::uint64_t MATCH_OBJECT_KEY = 0x200000000ull;
+            Draw(MATCH_OBJECT_KEY | object.id, object.models, object.position, object.angles, object.scale,
+                 glm::vec3(0.0f, 0.0f, 32.0f), pose.animations.empty() ? nullptr : &pose);
+            drawing = Drawing::Game;
+        }
+    }
+
+    namespace
+    {
+        namespace Images = Components::PropImages;
+        namespace StockTex = Components::StockSurfaceTextures;
+        ID3D11ShaderResourceView* TakeLaserView(const void* image);
+
+        const std::uint8_t* ChannelImage(const std::uint8_t* material, unsigned channel)
+        {
+            if (!Readable(material, MATERIAL_TEXTURES + sizeof(void*))) return nullptr;
+            const auto count = material[MATERIAL_TEXTURE_COUNT];
+            const auto table = *reinterpret_cast<const std::uint8_t* const*>(material + MATERIAL_TEXTURES);
+            if (!count || !Readable(table, count * TEXTURE_DEF_SIZE)) return nullptr;
+            for (unsigned i = 0; i < count; ++i)
+            {
+                const auto def = table + i * TEXTURE_DEF_SIZE;
+                if (def[TEXTURE_DEF_SEMANTIC] != channel) continue;
+                const auto image = *reinterpret_cast<const std::uint8_t* const*>(def + TEXTURE_DEF_IMAGE);
+                if (Readable(image, IMAGE_NAME + sizeof(void*)) && image[4] == 3) return image;
+            }
+            return nullptr;
+        }
+
+        // Resolve source channels from this XModel's own LOD, never from the surface behind it.
+        void PrepareInstanceImages(const std::string& model)
+        {
+            if (model.empty()) return;
+            const auto scan = Images::BeginScan(model);
+            if (!scan) return;
+            const auto found = modelPointers.find(model);
+            if (found == modelPointers.end() || !GetGameAddresses().R_AddImageOverride()) return;
+            const auto pointer = found->second;
+            if (!Readable(pointer, XMODEL_LOD0_SURF_INDEX + 2)) return;
+            const auto count = *reinterpret_cast<const std::uint16_t*>(pointer + XMODEL_LOD0_SURF_COUNT);
+            const auto first = *reinterpret_cast<const std::uint16_t*>(pointer + XMODEL_LOD0_SURF_INDEX);
+            const auto mats = *reinterpret_cast<const std::uint8_t* const* const*>(pointer + XMODEL_MATERIALS);
+            if (!count || count > 64 || !Readable(mats, (first + count) * sizeof(void*))) return;
+            auto result = std::make_shared<Images::Catalog>();
+            result->model = model;
+            std::set<const void*> seen;
+            std::vector<std::pair<std::string, unsigned>> families;
+            for (unsigned i = 0; i < count && result->slots.size() < 32; ++i)
+            {
+                const auto mat = mats[first+i];
+                if (!Readable(mat, sizeof(void*))) continue;
+                const auto name = *reinterpret_cast<const char* const*>(mat);
+                if (!name || IsBadStringPtrA(name, 256) || strnlen(name, 256) == 256) continue;
+                const auto family = Images::Family(name);
+                if (family.empty()) continue;
+                for (unsigned s = 0; s < StockTex::SEMANTICS.size(); ++s)
+                {
+                    const auto image = ChannelImage(mat, StockTex::SEMANTICS[s]);
+                    if (!image || !seen.insert(image).second) continue;
+                    const auto imageName = *reinterpret_cast<const char* const*>(image + IMAGE_NAME);
+                    if (!imageName || IsBadStringPtrA(imageName, 256) || !*imageName || *imageName == '$' ||
+                        *imageName == '*' || strnlen(imageName, 256) == 256) continue;
+                    Images::Choice source{name, {}, image};
+                    source.preview.Attach(TakeLaserView(image));
+                    if (!source.preview) continue;
+                    result->slots.push_back({std::format("{}:{}", s, imageName),
+                        std::format("{} / {} {}", StockTex::CHANNELS[s], family, i+1), std::move(source), {}});
+                    families.emplace_back(family, s);
+                }
+            }
+            if (!result->slots.empty())
+                ForEachAsset([&](const XAssetEntry& entry) {
+                    if (entry.type != ASSET_TYPE_MATERIAL || !Readable(entry.header, sizeof(void*))) return;
+                    const auto name = GetAssetName(entry);
+                    if (!name || IsBadStringPtrA(name, 256) || strnlen(name,256) == 256 ||
+                        !StockTex::IsEditableWorldMaterial(name)) return;
+                    const auto family = Images::Family(name);
+                    for (std::size_t i = 0; i < result->slots.size(); ++i)
+                    {
+                        auto& slot = result->slots[i];
+                        if (slot.choices.size() >= 32 || family != families[i].first) continue;
+                        const auto image = ChannelImage(static_cast<const std::uint8_t*>(entry.header),
+                                                        StockTex::SEMANTICS[families[i].second]);
+                        if (!image || image == slot.original.image ||
+                            std::ranges::any_of(slot.choices, [&](const auto& c){ return c.image == image || c.name == name; }))
+                            continue;
+                        Images::Choice choice{name, {}, image};
+                        choice.preview.Attach(TakeLaserView(image));
+                        if (choice.preview && choice.preview.Get() != slot.original.preview.Get() &&
+                            StockTex::Compatible(slot.original.preview.Get(), choice.preview.Get()))
+                            slot.choices.push_back(std::move(choice));
+                    }
+                });
+            std::erase_if(result->slots, [](const auto& slot){ return slot.choices.empty(); });
+            Images::Publish(*scan, std::move(result));
+        }
+
+        bool BindInstanceImages(const Types::ActorPlacedProp& prop, std::int32_t& overrides)
+        {
+            using Override = bool(__cdecl*)(std::uint32_t, const void*, const void*, std::int32_t*);
+            const auto bind = reinterpret_cast<Override>(GetGameAddresses().R_AddImageOverride());
+            const auto catalog = Images::Read(prop.model);
+            std::array<std::pair<const void*, const void*>, 32> planned{};
+            if (!bind || !catalog || overrides != -1 || prop.stockImages.empty() ||
+                prop.stockImages.size() > planned.size())
+                return false;
+            std::size_t count = 0;
+            for (const auto& [key, name] : prop.stockImages)
+            {
+                const auto slot = std::ranges::find(catalog->slots, key, &Images::Slot::key);
+                if (slot == catalog->slots.end())
+                    return false;
+                const auto donor = std::ranges::find(slot->choices, name, &Images::Choice::name);
+                if (donor == slot->choices.end())
+                    return false;
+                // Recheck residency before submission. Streamed-out images must never be queued.
+                StockTex::View from, to;
+                from.Attach(TakeLaserView(slot->original.image));
+                to.Attach(TakeLaserView(donor->image));
+                if (from.Get() != slot->original.preview.Get() || to.Get() != donor->preview.Get())
+                    return false;
+                planned[count++] = {slot->original.image, donor->image};
+            }
+            // The renderer accumulates overrides in a frame-local chain. Submit its index only if the
+            // complete plan succeeds; if allocation fails, the partial chain never reaches a draw.
+            std::int32_t staged = -1;
+            for (const auto& [from, to] : std::span(planned).first(count))
+                if (!bind(1u, from, to, &staged))
+                    return false;
+            if (staged < 0)
+                return false;
+            overrides = staged;
+            return true;
+        }
     }
 
     void AddToScene()
@@ -10561,6 +11177,7 @@ namespace IWXMVM::T6::Props
         // (none while a pack loads: the models and animations of the one before go)
         if (!loadingPack.empty())
         {
+            MapPropPicker::ClearHidden();
             Components::ExternalPropRenderer::Publish({});
             Components::Props::PublishHeldPoses({});
             return;
@@ -10571,10 +11188,31 @@ namespace IWXMVM::T6::Props
         {
             sceneGeneration = generation;
             scene = Components::Actors::GetActors();
+            Components::ImportedPropSolo::Preview.RetainValid(scene);
+            std::lock_guard lock(actorBoneMutex);
+            actorBoneNames.clear();
         }
 
         const auto tick = Components::Playback::GetActorTick();
         const auto keysTick = Components::Playback::GetTimelineTick();
+        std::set<std::uint32_t> materialDraws;
+        if (Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo)
+        {
+            static auto reset = D3D11::GetResetCount();
+            if (const auto current = D3D11::GetResetCount(); current != reset)
+            {
+                Components::PropImages::Clear();
+                reset = current;
+            }
+            std::string requested;
+            {
+                std::lock_guard lock(Images::gate);
+                requested.swap(Images::requested);
+            }
+            if (!requested.empty()) PrepareInstanceImages(requested);
+        }
+        else
+            MapPropPicker::ClearHidden();
         // (the events passed since the frame before, as the timeline plays on)
         const bool playEvents = eventTick && tick > *eventTick && tick - *eventTick <= MAX_EVENT_STEP;
         const auto eventsFrom = eventTick.value_or(tick);
@@ -10589,10 +11227,18 @@ namespace IWXMVM::T6::Props
             // The Record tab's World only stream omits editor-placed props of either source.
             if (Components::Rendering::GetRenderingFlags() == Types::RenderingFlags_DrawWorld)
                 continue;
-            const auto keyed = Components::Props::WithKeyedPlacement(actor, keysTick);
+            const auto keyed = MapPropPicker::EvaluatePart(actor, scene, tick, keysTick);
+            if (keyed.hidden)
+                continue;
             const auto& prop = *keyed.placedProp;
+            const bool originalPose = !Components::PropLogic::NeedsStockReplacement(keyed);
+            if (originalPose && prop.stockImages.empty())
+                continue;
             if (prop.IsImage())
             {
+                // Retire Iris-generated scoreboard planes without writing to scenes or textures.
+                if (Components::LegacyScoreboardOverlay::GeneratedStamp(prop.image))
+                    continue;
                 // a picture of the user's own: no model, drawn over the frame where it stands (or where what it
                 // follows is now; not while that isn't there)
                 D3D11::ImagePlane plane;
@@ -10617,6 +11263,11 @@ namespace IWXMVM::T6::Props
                     axis = bone->axes * axis;
                 }
                 plane.file = prop.image;
+                if (prop.imageSheet)
+                {
+                    plane.sheet = prop.imageSheet;
+                    plane.sheetFrame = Types::ImageSheet::Index(*plane.sheet, tick, prop.start);
+                }
                 plane.right = axis[1];  // (seen from in front, its right is the prop's left)
                 plane.up = axis[2];
                 plane.width = Types::ActorPlacedProp::IMAGE_WIDTH * prop.scale;
@@ -10638,8 +11289,14 @@ namespace IWXMVM::T6::Props
                 {
                     Components::ExternalPropRenderer::Instance placement{path, keyed.position,
                         MathUtils::AnglesToAxis({prop.pitch, keyed.yaw, prop.roll}), prop.scale, prop.materialTints};
+                    placement.previewSoloTrack = Components::ImportedPropSolo::TrackOf(keyed);
                     for (const auto& [material, image] : prop.materialTextures)
                         placement.materialTextures[material] = Components::ExternalPropPath::Resolve(*film, image);
+                    placement.materialOpacity = prop.materialOpacity;
+                    placement.materialUv = prop.materialUv;
+                    for (const auto& [material, normal] : prop.materialNormals)
+                        placement.materialNormals[material] = {Components::ExternalPropPath::Resolve(*film, normal.first),
+                                                               normal.second};
                     const auto clips = Components::Actors::GetCatalog();
                     const auto sample = [&](const std::string& name) -> std::shared_ptr<const Types::AnimationPose> {
                         if (!clips || name.empty() || prop.clipRig.empty()) return {};
@@ -10658,9 +11315,16 @@ namespace IWXMVM::T6::Props
                 continue;
             }
             drawing = Drawing::Prop;
-            Draw(actor.id, {prop.model}, keyed.position, glm::vec3(prop.pitch, keyed.yaw, prop.roll), prop.scale);
+            InstanceImages images{&prop, originalPose};
+            if (!prop.stockImages.empty()) PrepareInstanceImages(prop.model);
+            Draw(actor.id, {prop.model}, keyed.position, glm::vec3(prop.pitch, keyed.yaw, prop.roll), prop.scale,
+                 glm::vec3(0,0,32), nullptr, nullptr, Components::SceneObject::Props, {}, nullptr,
+                 prop.stockImages.empty() ? nullptr : &images);
+            if (images.submitted && originalPose) materialDraws.insert(actor.id);
             drawing = Drawing::Game;
         }
+        if (Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo)
+            MapPropPicker::PublishHidden(scene, tick, keysTick, materialDraws);
         D3D11::SetImagePlanes(std::move(imagePlanes));
         // (the props' bones by name, for what is put on them: read once for each prop's model)
         {
@@ -10716,19 +11380,43 @@ namespace IWXMVM::T6::Props
                 continue;
             const auto placement = PlaceActor(actor, tick);
             const auto layers = Components::Actors::GetLayers(actor, tick, Components::Actors::GetBody(actor));
+            const bool human = Components::Actors::GetActorKind(actor) == Types::ActorKind::Human;
+            // Face-only close-ups can animate over the existing stock idle, with no synthetic
+            // body clip or timeline edit. Use this exact idle below, not a second lookup.
+            const auto findFallbackIdle = [&]() -> std::string_view {
+                for (const auto idle : ActorLogic::IDLE_ANIMATIONS)
+                    if (animationParts.contains(idle))
+                        return idle;
+                return {};
+            };
+            const auto fallbackIdle = layers.clipCount == 0 && human ? findFallbackIdle() : std::string_view{};
             auto shown = ActorLogic::WeighLayers(
-                layers, [](const std::string&) { return PoseLogic::SpineKind::AtRest; });
+                layers, [](const std::string&) { return PoseLogic::SpineKind::AtRest; }, !fallbackIdle.empty());
             // (Preferences: Moving faces off, the faces stay still)
             const bool movingFaces = PreferencesConfiguration::Get().movingFaces;
             if (!movingFaces)
                 shown.faces.clear();
+            else
+                std::erase_if(shown.faces, [&](const auto& face) {
+                    const auto* clip = catalogNow ? catalogNow->FindAnimation(face.animation) : nullptr;
+                    return !clip || clip->kind != Types::AnimationKind::Face;
+                });
             // (the animation browser's preview on the selected actor: the animation alone, playing from when it was
             // first hovered, over and over)
             // (once hovered a moment: going down the list doesn't make the actor's tree again for each one passed)
             constexpr std::uint64_t PREVIEW_DELAY = 250;
             const bool preview = previewing && Components::Actors::GetSelected() == actor.id &&
                                  animationParts.contains(*previewing) && GetTickCount64() - previewStart >= PREVIEW_DELAY;
-            if (preview)
+            const auto* previewClip = preview && catalogNow ? catalogNow->FindAnimation(*previewing) : nullptr;
+            const bool previewFace = previewClip && previewClip->kind == Types::AnimationKind::Face;
+            if (previewFace && movingFaces && Components::Actors::GetActorKind(actor) == Types::ActorKind::Human &&
+                catalogNow->faceRigIndex.Match(*previewing, GetActorBoneNames(actor.id)) ==
+                    FaceChannelLogic::RigMatch::Allowed)
+            {
+                const float elapsed = static_cast<float>(GetTickCount64() - previewStart - PREVIEW_DELAY) / 1000.0f;
+                shown.faces = {{.animation = *previewing, .time = elapsed, .loop = true, .weight = 1.0f}};
+            }
+            if (preview && !previewFace)
             {
                 const auto elapsed = static_cast<float>(GetTickCount64() - previewStart - PREVIEW_DELAY) / 1000.0f;
                 shown.animations = {{.animation = *previewing, .time = elapsed, .weight = 1.0f}};
@@ -10740,15 +11428,14 @@ namespace IWXMVM::T6::Props
                             {.animation = legs, .time = elapsed, .weight = ActorLogic::LEGS_WEIGHT});
             }
             // (with no clip showing, a person stands in the players' idle, not its model's T of a rest pose)
-            if (shown.animations.empty() && Components::Actors::GetActorKind(actor) == Types::ActorKind::Human)
-                for (const auto idle : ActorLogic::IDLE_ANIMATIONS)
-                    if (animationParts.contains(idle))
-                    {
-                        shown.animations.push_back({.animation = std::string(idle), .time = 0.0f, .weight = 1.0f});
-                        break;
-                    }
+            if (shown.animations.empty() && human)
+            {
+                const auto idle = layers.clipCount == 0 ? fallbackIdle : findFallbackIdle();
+                if (!idle.empty())
+                    shown.animations.push_back({.animation = std::string(idle), .time = 0.0f, .weight = 1.0f});
+            }
             OverlayPlayback overlayPlayback{.mask = GetMaskedAnimation(actor)};
-            if (const auto& overlay = actor.upperBodyOverlay; overlayPlayback.mask && !preview)
+            if (const auto& overlay = actor.upperBodyOverlay; overlayPlayback.mask && (!preview || previewFace))
             {
                 overlayPlayback.weight = OverlayBlend(tick, overlay->start, overlay->length, overlay->blendIn);
                 overlayPlayback.loop = overlay->loop;
@@ -10791,7 +11478,23 @@ namespace IWXMVM::T6::Props
                                  !(Components::Rendering::GetGreenScreenKeeps() & Components::Rendering::GreenScreen_Guns);
             // (its gun's magazine out in a reload, which falls on its own; its gun held in its dead hand, drawn on its own)
             const auto drops = UpdateDrops(actor, tick);
+            const auto nativeDual = [&]() -> const std::string* {
+                if (!human || gunless || drops.gunHeld || drops.gunDropped ||
+                    !NativeDualVisual::Requested(actor.attachments))
+                    return nullptr;
+                const auto info = weaponInfo.find(actor.weapon);
+                const auto pair = nativeDualModels.find(actor.weapon);
+                if (info == weaponInfo.end() || pair == nativeDualModels.end() || pair->second.empty() ||
+                    std::ranges::find(info->second.attachments, "dw", &WeaponAttachmentInfo::name) ==
+                        info->second.attachments.end())
+                    return nullptr;
+                return NativeDualVisual::UsesAuthoredLeftSocket(shown, [&](const std::string& name) {
+                           return animationParts.contains(name);
+                       }, overlayPlayback.mask && overlayPlayback.weight > 0.0f) ? &pair->second : nullptr;
+            }();
+            const bool nativeDualWanted = nativeDual != nullptr;
             if (own.generation != sceneGeneration || own.catalog != catalogNow.get() || own.gunless != gunless ||
+                own.nativeDualWanted != nativeDualWanted ||
                 own.magazineOut != drops.magazineOut ||
                 own.gunHeld != drops.gunHeld || own.gunDropped != drops.gunDropped)
             {
@@ -10801,6 +11504,8 @@ namespace IWXMVM::T6::Props
                 own.catalog = catalogNow.get();
                 own.gunless = gunless;
                 own.magazineOut = drops.magazineOut;
+                own.nativeDualWanted = nativeDualWanted;
+                own.nativeDual.reset();
                 own.models = actor.models;
                 // (a helicopter's blades standing still left out: its blurred ones spin)
                 if (const auto killstreak = Components::KillstreakLogic::FindByModels(actor.models))
@@ -10809,6 +11514,7 @@ namespace IWXMVM::T6::Props
                             own.models.push_back(
                                 std::format("!{}^0", ScriptString(std::string(rotor.hide).c_str()) & 0xFFFF));
                 own.heldModels.clear();
+                const auto right = own.models.size();
                 if (!gunless && !actor.weapon.empty() && drops.gunHeld)
                     AddWeapon(own.heldModels, actor.weapon, actor.attachments, actor.camo, "tag_weapon_right");
                 else if (!gunless && !actor.weapon.empty() && !drops.gunDropped)
@@ -10819,6 +11525,13 @@ namespace IWXMVM::T6::Props
                     const auto [stowOffset, stowAngles] = StowedPlacement(actor.stowedWeapon);
                     AddWeapon(own.models, actor.stowedWeapon, actor.stowedAttachments, actor.stowedCamo,
                               "tag_stowed_back", true, stowOffset, stowAngles);
+                }
+                // Last, so the optional left mesh never displaces the existing body, right attachments or stowed model.
+                // Its own named left-hand model supplies orientation; the right gun's tags and offsets stay on the right.
+                if (nativeDualWanted && own.models.size() < 48)
+                {
+                    own.nativeDual = NativeDualVisual::Entries{right, own.models.size()};
+                    own.models.push_back(*nativeDual + "@tag_weapon_left");
                 }
             }
             // (its clips' animations, those starting soonest first)
@@ -10898,7 +11611,8 @@ namespace IWXMVM::T6::Props
             drawing = Drawing::Person;
             Draw(actor.id, own.models, position, angles, 1.0f, glm::vec3(0.0f, 0.0f, 40.0f), &shown, &upcoming,
                  killstreak ? Components::SceneObject::Killstreaks : Components::SceneObject::Actors, overlayPlayback,
-                 grip ? &*grip : nullptr);
+                 grip ? &*grip : nullptr, nullptr, catalogNow ? &catalogNow->faceRigIndex : nullptr, actor.blink,
+                 own.nativeDual);
             drawing = Drawing::Game;
             if (!actor.props.empty())
                 if (const auto owner = drawnModels.find(actor.id); owner != drawnModels.end() && owner->second.drawn)
@@ -11043,6 +11757,7 @@ namespace IWXMVM::T6::Props
             drawing = Drawing::Game;
         }
 
+        DrawMatchStage();
         EndKillstreakEffects(lit);
         RestartEffectsAfterJump();
         // those not drawn this frame go
@@ -11077,6 +11792,7 @@ namespace IWXMVM::T6::Props
 
     void ReleaseAll()
     {
+        Components::PropImages::Clear();
         Components::ExternalPropRenderer::ResetScene();
         Components::Props::PublishHeldPoses({});
         StopSceneEffects();
@@ -11132,6 +11848,25 @@ namespace IWXMVM::T6::Props
 
         const float frame = std::clamp(time, 0.0f, 1.0f) * decoded.numFrames;
         auto pose = PoseAt(decoded, *body, frame, under);
+        if (!decoded.rest)
+        {
+            Types::AnimationPose bind{};
+            PoseLogic::Compose(GetRestBones(*body), bind);
+            auto rest = std::make_shared<Types::AnimationRestPose>();
+            rest->positions = std::move(bind.positions);
+            rest->rotations = std::move(bind.rotations);
+            decoded.rest = std::move(rest);
+        }
+        pose.rest = decoded.rest;
+        if (!decoded.authored)
+        {
+            auto authored = std::make_shared<std::vector<std::uint8_t>>(body->numBones, 0);
+            for (std::size_t b = 0; b < authored->size(); ++b)
+                (*authored)[b] = (decoded.rotations[b] ? Types::AnimationPose::KeyRotation : 0) |
+                                 (decoded.translations[b] ? Types::AnimationPose::KeyTranslation : 0);
+            decoded.authored = std::move(authored);
+        }
+        pose.authored = decoded.authored;
         // (the names of the bones the reload profiles look for, by their script strings: see poseBoneIds)
         for (std::size_t k = 0; k < POSE_BONES.size(); ++k)
             if (const auto id = poseBoneIds[k].load())
@@ -11193,6 +11928,221 @@ namespace IWXMVM::T6::Props
             }
         }
 
+        void UpdateStockSurfaceTextures()
+        {
+            namespace Stock = Components::StockSurfaceTextures;
+            static std::uint64_t lastRevision = 0;
+            static std::uint32_t lastReset = 0;
+            static std::uint64_t lastRefresh = 0;
+            static std::string lastMap;
+            static bool hasSelection = false;
+            static std::map<std::string, Stock::View, std::less<>> imports;
+            const auto requested = Stock::revision.load();
+            const auto reset = D3D11::GetResetCount();
+            const auto now = GetTickCount64();
+            const bool refreshCatalog = Stock::catalogRequested.exchange(false);
+            if (requested == lastRevision && reset == lastReset && lastMap.empty() && !refreshCatalog)
+                return;
+            const auto game = Mod::GetGameInterface();
+            const std::string map = game->GetGameState() == Types::GameState::InDemo ?
+                                        game->GetDvarText("mapname").value_or("") : "";
+            if (map.empty())
+            {
+                if (!lastMap.empty())
+                    Stock::Suspend();
+                lastMap.clear();
+                return;
+            }
+            if (requested == lastRevision && reset == lastReset && map == lastMap &&
+                (now - lastRefresh < 1000 || (!refreshCatalog && !hasSelection)))
+                return;
+            if (map != lastMap || reset != lastReset)
+                Stock::Suspend();
+            if (requested != lastRevision || map != lastMap || reset != lastReset)
+                imports.clear();
+            const auto settings = Stock::Read();
+            lastRevision = settings.revision;
+            lastReset = reset;
+            lastRefresh = now;
+            lastMap = map;
+            hasSelection = settings.document.map == map && !settings.document.edits.empty();
+
+            Stock::Catalog catalog;
+            catalog.map = map;
+            catalog.focused = settings.focused;
+            Stock::Bindings bindings;
+            if (!refreshCatalog && !hasSelection)
+            {
+                Stock::Publish(settings.revision, std::move(catalog), {});
+                return;
+            }
+
+            std::optional<std::uint8_t> mapZone;
+            bool ambiguousZone = false;
+            ForEachAsset([&](const XAssetEntry& entry)
+            {
+                if (entry.type != ASSET_TYPE_CLIPMAP_MP || !Readable(entry.header, sizeof(void*)))
+                    return;
+                const auto path = GetAssetName(entry);
+                if (!path)
+                    return;
+                std::string_view name(path);
+                name.remove_prefix(name.find_last_of("/\\") + 1);
+                for (const auto extension : {std::string_view(".d3dbsp"), std::string_view(".bsp")})
+                    if (name.ends_with(extension))
+                        name.remove_suffix(extension.size());
+                if (name != map)
+                    return;
+                if (mapZone && *mapZone != entry.zoneIndex)
+                    ambiguousZone = true;
+                else
+                    mapZone = entry.zoneIndex;
+            });
+            if (ambiguousZone)
+                mapZone.reset();
+
+            const auto isKnownRushMaterial = [](std::string_view name)
+            {
+                constexpr std::array donors{"wpc/plastic_floor_mat_01", "wpc/plastic_floor_tiles_industrial",
+                    "wpc/mag_concrete_polished_blue", "wpc/skt_concrete_01", "wpc/pai_dirt_01",
+                    "wpc/glass_clear", "wpc/glass_clear_reinforced", "wpc/mag_glass_clear_reinforced_2",
+                    "wpc/ap_glass_sanded_opaque"};
+                return std::ranges::any_of(Stock::RUSH_LABELS, [&](const auto& item) { return name == item.first; }) ||
+                       std::ranges::any_of(donors, [&](const char* item) { return name == item; });
+            };
+            std::map<std::string, const std::uint8_t*, std::less<>> materials;
+            ForEachAsset([&](const XAssetEntry& entry)
+            {
+                if (entry.type != ASSET_TYPE_MATERIAL || !Readable(entry.header, MATERIAL_TEXTURES + sizeof(void*)))
+                    return;
+                const auto name = GetAssetName(entry);
+                if (!name || !Stock::IsEditableWorldMaterial(name))
+                    return;
+                if ((mapZone && entry.zoneIndex == *mapZone) ||
+                    (map == Stock::RUSH_MAP && isKnownRushMaterial(name)))
+                    materials.try_emplace(name, static_cast<const std::uint8_t*>(entry.header));
+            });
+
+            const auto findView = [&](std::string_view name, unsigned semantic)
+            {
+                Stock::View view;
+                const auto found = materials.find(name);
+                if (found == materials.end())
+                    return view;
+                const auto material = found->second;
+                const auto count = material[MATERIAL_TEXTURE_COUNT];
+                const auto table = *reinterpret_cast<const std::uint8_t* const*>(material + MATERIAL_TEXTURES);
+                if (!count || !Readable(table, count * TEXTURE_DEF_SIZE))
+                    return view;
+                for (std::size_t i = 0; i < count; ++i)
+                {
+                    const auto def = table + i * TEXTURE_DEF_SIZE;
+                    if (def[TEXTURE_DEF_SEMANTIC] != semantic)
+                        continue;
+                    const auto image = *reinterpret_cast<const std::uint8_t* const*>(def + TEXTURE_DEF_IMAGE);
+                    if (!Readable(image, IMAGE_NAME + sizeof(void*)) || image[4] != 3)
+                        continue;
+                    const auto imageName = *reinterpret_cast<const char* const*>(image + IMAGE_NAME);
+                    if (!Readable(imageName, 1) || !*imageName || *imageName == '$' || *imageName == '*')
+                        continue;
+                    view.Attach(TakeLaserView(image));
+                    if (view)
+                        break;
+                }
+                return view;
+            };
+
+            for (const auto& [name, material] : materials)
+                catalog.materials.push_back({name, Stock::Label(map, name)});
+
+            namespace Suggestions = Components::SurfaceTextureSuggestions;
+            const auto targetProfile = Suggestions::Describe(catalog.focused);
+            if (materials.contains(catalog.focused))
+                for (std::size_t slot = 0; slot < Stock::CHANNELS.size(); ++slot)
+                {
+                    const auto semantic = Stock::SEMANTICS[slot];
+                    const auto original = findView(catalog.focused, semantic);
+                    if (!original)
+                    {
+                        catalog.status[slot] = "No resident source texture";
+                        continue;
+                    }
+                    catalog.originals[slot] = original;
+                    auto& choices = catalog.choices[slot];
+                    std::vector<Stock::Material> alternatives;
+                    for (const auto& donor : catalog.materials)
+                    {
+                        if (donor.name == catalog.focused)
+                            continue;
+                        const auto rank = Suggestions::Suitability(targetProfile, Suggestions::Describe(donor.name));
+                        if (rank == Suggestions::Rank::Skip)
+                            continue;
+                        const auto candidate = findView(donor.name, semantic);
+                        if (candidate && candidate.Get() != original.Get() &&
+                            Stock::Compatible(original.Get(), candidate.Get()))
+                            (rank == Suggestions::Rank::Same ? choices : alternatives)
+                                .push_back({donor.name, donor.label, candidate});
+                    }
+                    for (auto& choice : alternatives)
+                        choices.push_back(std::move(choice));
+                }
+
+            if (hasSelection)
+                for (const auto& edit : settings.document.edits)
+                {
+                    for (std::size_t slot = 0; slot < Stock::CHANNELS.size(); ++slot)
+                    {
+                        const auto style = slot == 0 && Stock::IsGlass(edit.material) ? edit.style : Stock::GlassStyle{};
+                        const auto& donor = edit.replacements[slot];
+                        if (donor.empty() && style == Stock::GlassStyle{})
+                            continue;
+                        const auto semantic = Stock::SEMANTICS[slot];
+                        auto original = findView(edit.material, semantic);
+                        if (!original)
+                            continue;
+                        Stock::View replacement;
+                        if (Stock::IsLocalTexture(donor))
+                        {
+                            auto [entry, inserted] = imports.try_emplace(donor);
+                            if (inserted && imports.size() <= 8)
+                            {
+                                const auto path = PathUtils::FromUtf8(donor.substr(Stock::FILE_PREFIX.size()));
+                                std::error_code error;
+                                const auto size = std::filesystem::file_size(path, error);
+                                if (!error && size >= 128 && size <= 16 * 1024 * 1024)
+                                {
+                                    std::ifstream file(path, std::ios::binary);
+                                    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+                                    if (file.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) &&
+                                        std::memcmp(bytes.data(), "DDS ", 4) == 0)
+                                    {
+                                        ImTextureID texture{};
+                                        ImVec2 dimensions{};
+                                        if (D3D11::CreateTextureFromMemory(bytes.data(), static_cast<std::uint32_t>(size),
+                                                                          texture, dimensions))
+                                            entry->second.Attach(reinterpret_cast<ID3D11ShaderResourceView*>(texture));
+                                    }
+                                }
+                            }
+                            replacement = entry->second;
+                        }
+                        else if (!donor.empty() && Stock::IsGlass(donor) == Stock::IsGlass(edit.material))
+                            replacement = findView(donor, semantic);
+                        if (replacement && (replacement.Get() == original.Get() ||
+                                            !Stock::Compatible(original.Get(), replacement.Get())))
+                            replacement.Reset();
+                        if (!replacement && !donor.empty() && edit.material == catalog.focused)
+                            catalog.status[slot] = Stock::IsLocalTexture(donor) ?
+                                "DDS is unavailable or its format differs from the original texture" :
+                                "Selected replacement is unavailable";
+                        // Keep every target's answer until Publish can resolve shared source views.
+                        // An unavailable donor is a request for the original, not permission for
+                        // a different material's edit to take its place.
+                        bindings.push_back({std::move(original), std::move(replacement), style});
+                    }
+                }
+            Stock::Publish(settings.revision, std::move(catalog), std::move(bindings));
+        }
         // a texture's largest picture as red, green, blue and alpha bytes; none for a format not read here
         std::optional<std::vector<std::uint8_t>> ReadPicture(const std::uint8_t* data, std::uint32_t pitch,
                                                              std::uint32_t width, std::uint32_t height, DXGI_FORMAT format)
@@ -11266,6 +12216,7 @@ namespace IWXMVM::T6::Props
 
     void OnRenderFrame()
     {
+        UpdateStockSurfaceTextures();
         // (the laser's own picture in white, for a beam of another colour: made once the game has its texture, and
         // tried again now and then until it has)
         static const void* madeFrom = nullptr;

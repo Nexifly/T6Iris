@@ -11,19 +11,23 @@
 #include "UI/UIManager.hpp"
 #include "Components/CaptureManager.hpp"
 #include "Components/CaptureFileName.hpp"
+#include "Components/CapturePreflight.hpp"
 #include "Components/CameraManager.hpp"
 #include "Utilities/PathUtils.hpp"
 #include "Configuration/PreferencesConfiguration.hpp"
 #include "UI/TaskbarProgress.hpp"
 #include "UI/Components/Timeline.hpp"
 #include "UI/Toasts.hpp"
+#include "UI/ShotReview.hpp"
 #include "Components/Playback.hpp"
 #include "Components/ShotRanges.hpp"
 #include "Components/TakeRecipe.hpp"
 #include "Components/ActorCueSheet.hpp"
 #include "Components/Actors.hpp"
+#include "Version.hpp"
 
 #include <cstdio>
+#include <shellapi.h>
 
 namespace IWXMVM::UI
 {
@@ -829,9 +833,9 @@ namespace IWXMVM::UI
             ImGui::SetCursorPosX(ImGui::GetWindowWidth() * fieldLayoutPercentage);
             ImGui::SetNextItemWidth(ImGui::GetWindowWidth() * (1 - fieldLayoutPercentage) -
                                                     ImGui::GetStyle().WindowPadding.x);
-            if (ImGui::BeginCombo("##captureMenuVideoCodecCombo",
-                                    captureManager.GetVideoCodecLabel(captureSettings.videoCodec.value())
-                                        .data()))
+            const char* codecLabel = captureSettings.HasUsableVideoCodec()
+                ? captureManager.GetVideoCodecLabel(*captureSettings.videoCodec).data() : "Select codec";
+            if (ImGui::BeginCombo("##captureMenuVideoCodecCombo", codecLabel))
             {
                 for (auto videoCodec = 0; videoCodec < (int)VideoCodec::Count; videoCodec++)
                 {
@@ -975,6 +979,8 @@ namespace IWXMVM::UI
         {
             for (auto framerate : captureManager.GetSupportedFramerates())
             {
+                if (framerate == 600 && Mod::GetGameInterface()->GetGame() != Types::Game::T6)
+                    continue;
                 bool isSelected = captureSettings.framerate == framerate;
                 if (ImGui::Selectable(std::to_string(framerate).c_str(),
                                       captureSettings.framerate == framerate))
@@ -1002,18 +1008,23 @@ namespace IWXMVM::UI
                                 ImGui::GetStyle().WindowPadding.x);
 
         ImGui::BeginDisabled(displayPassIndex.has_value());
-        static MenuMode menuMode;
-        const auto modeName = [](MenuMode mode) { return mode == MenuMode::SinglePass ? "One video" : "Multi-pass streams"; };
+        auto menuMode = captureSettings.passes.empty() ? MenuMode::SinglePass : MenuMode::MultiPass;
+        const auto modeName = [](MenuMode mode) { return mode == MenuMode::SinglePass ? "Single stream" : "Multi-pass streams"; };
         if (ImGui::BeginCombo("##captureMenuModeCombo", modeName(menuMode)))
         {
             for (const auto mode : {MenuMode::SinglePass, MenuMode::MultiPass})
             {
                 // (streams start with the full frame and the green screen, the usual pair)
-                if (ImGui::Selectable(modeName(mode), menuMode == mode) && std::exchange(menuMode, mode) != mode &&
-                    mode == MenuMode::MultiPass && captureSettings.passes.empty())
+                if (ImGui::Selectable(modeName(mode), menuMode == mode) && menuMode != mode)
                 {
-                    captureSettings.passes.push_back({PassType::Default, VisibleElements::Everything});
-                    captureSettings.passes.push_back({PassType::Default, VisibleElements::OnlyPlayers});
+                    menuMode = mode;
+                    if (mode == MenuMode::MultiPass)
+                    {
+                        captureSettings.passes.push_back({PassType::Default, VisibleElements::Everything});
+                        captureSettings.passes.push_back({PassType::Default, VisibleElements::OnlyPlayers});
+                    }
+                    else
+                        captureSettings.passes.clear();
                 }
             }
 
@@ -1025,9 +1036,24 @@ namespace IWXMVM::UI
         {
             DrawStreamsSection(captureSettings);
         }
-        else
+    }
+
+    namespace
+    {
+        void DrawLastCaptureOutput(const Components::CaptureManager& manager)
         {
-            captureSettings.passes.clear();
+            const auto lastOutput = manager.GetLastOutputDirectory();
+            ImGui::BeginDisabled(lastOutput.empty());
+            if (ImGui::Button("Open last output"))
+            {
+                std::error_code error;
+                if (!std::filesystem::is_directory(lastOutput, error) ||
+                    reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", lastOutput.c_str(),
+                                                          nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+                    Toasts::Show("The last output folder is not available.");
+            }
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("Opens the verified folder of the last completed capture in this session.");
         }
     }
 
@@ -1043,6 +1069,8 @@ namespace IWXMVM::UI
             if (Mod::GetGameInterface()->GetGameState() != Types::GameState::InDemo)
             {
                 UI::DrawInaccessibleTabWarning();
+                ShotReview::PanelClosed();
+                DrawLastCaptureOutput(CaptureManager::Get());
                 ImGui::End();
                 return;
             }
@@ -1219,27 +1247,29 @@ namespace IWXMVM::UI
 
             ImGui::EndDisabled();
 
-            if (ImGuiEx::Keyframeable::PanelSection(ICON_FA_FOLDER_OPEN "  Output", "output"))
+            if (Mod::GetGameInterface()->GetGame() == Types::Game::T6)
             {
-                // the folder, then Browse at the rows' right edge
-                const auto browseLabel = "Browse";
-                const auto browseWidth =
-                    ImGui::CalcTextSize(browseLabel).x + ImGui::GetStyle().FramePadding.x * 2.0f;
-                const auto right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+                if (ImGuiEx::Keyframeable::PanelSection(ICON_FA_VIDEO "  Shot review", "captureShotReview"))
+                    ShotReview::Panel(GetDisplayPassIndex().has_value());
+                else
+                    ShotReview::PanelClosed();
+            }
+
+            const auto preflight = captureManager.InspectCapture(false);
+            bool checkedFolderBlocked = false;
+            bool checkedEncoderMissing = false;
+            const bool idle = !captureManager.IsCapturing() && !captureManager.IsRestarting();
+            const bool outputOpen = ImGuiEx::Keyframeable::PanelSection(ICON_FA_FOLDER_OPEN "  Output", "output");
+            if (outputOpen)
+            {
                 const auto& outputDirectory = PreferencesConfiguration::Get().captureOutputDirectory;
-                ImGui::AlignTextToFramePadding();
-                ImGui::PushTextWrapPos(right - browseWidth - ImGui::GetStyle().ItemSpacing.x);
-                ImGui::TextWrapped("%s", outputDirectory.string().c_str());
-                ImGui::PopTextWrapPos();
-                ImGui::SameLine(right - browseWidth);
-                ImGui::BeginDisabled(captureManager.IsCapturing() || captureManager.IsRestarting());
-                if (ImGui::Button(browseLabel, ImVec2(browseWidth, 0)))
+                ImGui::TextWrapped("%s", PathUtils::ToUtf8(outputDirectory).c_str());
+                ImGui::BeginDisabled(!idle);
+                if (ImGui::Button("Browse"))
                 {
-                    auto folder = PathUtils::OpenFolderBrowseDialog();
-                    if (folder.has_value())
+                    if (const auto folder = PathUtils::OpenFolderBrowseDialog())
                     {
-                        LOG_INFO("Set recording output directory to: {}", folder.value().string());
-                        PreferencesConfiguration::Get().captureOutputDirectory = folder.value();
+                        PreferencesConfiguration::Get().captureOutputDirectory = *folder;
                         Configuration::Get().Write(true);
                     }
                 }
@@ -1289,12 +1319,70 @@ namespace IWXMVM::UI
                     ImGui::PopStyleColor();
                 }
             }
+            if (idle)
+            {
+                const auto& output = PreferencesConfiguration::Get().captureOutputDirectory;
+                static std::filesystem::path checkedPath;
+                static std::string checkedMode;
+                static std::vector<std::string> checkedStreams;
+                static std::optional<CapturePreflightReport> checked;
+                static std::int32_t checkedGeneration = -1;
+                const auto generation = captureManager.GetCaptureGeneration();
+                std::vector<std::string> streams;
+                for (const auto& pass : captureSettings.passes) streams.push_back(GetPassName(pass));
+                const bool recheck = outputOpen && ImGui::SmallButton("Recheck output");
+                if (recheck || !checked || checkedGeneration != generation || checkedPath != output || checkedMode != preflight.mode ||
+                    checkedStreams != streams || checked->needsOutputDirectory != preflight.needsOutputDirectory)
+                {
+                    checked = captureManager.InspectCapture(true, true);
+                    checkedGeneration = generation;
+                    checkedPath = output;
+                    checkedMode = preflight.mode;
+                    checkedStreams = std::move(streams);
+                }
+                checkedFolderBlocked = checked->folderBlocked;
+                checkedEncoderMissing = checked->encoderMissing;
+                if (outputOpen)
+                {
+                    ImGui::TextWrapped("Mode: %s", preflight.mode.c_str());
+                    ImGui::TextWrapped("Range: %s", preflight.range.c_str());
+                    if (!checked->folder.empty())
+                        ImGui::TextWrapped("%s", checked->folder.c_str());
+                    if (checkedFolderBlocked)
+                        ImGui::TextWrapped("Choose another folder, or use Recheck output after fixing access.");
+                    if (!checked->conflict.empty())
+                        ImGui::TextWrapped("%s", checked->conflict.c_str());
+                    if (ImGui::Button("Copy take details"))
+                    {
+                        const auto game = Mod::GetGameInterface();
+                        const auto replay = game->GetDemoInfo();
+                        const auto& camera = CameraManager::Get().GetActiveCamera();
+                        const auto cameraLabel = camera ? CameraManager::Get().GetCameraModeLabel(camera->GetMode()) : "Unknown";
+                        const auto summary = std::format("{} {}\nReplay: {}\nRange: {} to {} (ticks {} to {})\nCamera: {}\nFPS: {}\nCapture: {}",
+                            ModName(game->GetGame()), IWXMVM_VERSION,
+                            CapturePreflight::ReplayLabel(replay.name.empty() ? replay.path : replay.name),
+                            Toasts::FormatTime(captureSettings.startTick), Toasts::FormatTime(captureSettings.endTick),
+                            captureSettings.startTick, captureSettings.endTick, cameraLabel,
+                            captureSettings.framerate, preflight.mode);
+                        ImGui::SetClipboardText(summary.c_str());
+                        Toasts::Show("Copied take details without file paths.");
+                    }
+                    DrawLastCaptureOutput(captureManager);
+                }
+            }
 
             ImGui::Dummy(ImVec2(0, ImGui::GetStyle().ItemSpacing.y));
+            if (checkedFolderBlocked && !outputOpen)
+                ImGui::TextWrapped("Output folder unavailable. Open Output to change the folder or recheck access.");
+            if (!preflight.blocked.empty() && idle)
+                ImGui::TextWrapped("%s", preflight.blocked.c_str());
+            else if (checkedEncoderMissing)
+                ImGui::TextWrapped("%s", CapturePreflight::MissingEncoder);
             auto label = captureManager.IsRestarting() ? ICON_FA_HOURGLASS " Switching"
                          : captureManager.IsCapturing() ? ICON_FA_STOP " Stop"
                                                         : ICON_FA_CIRCLE " Capture";
-            ImGui::BeginDisabled(captureManager.IsRestarting());
+            ImGui::BeginDisabled(captureManager.IsRestarting() ||
+                                 (!captureManager.IsCapturing() && (!preflight.blocked.empty() || checkedFolderBlocked || checkedEncoderMissing)));
             ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
             const bool capturePressed =
                 ImGui::Button(label, ImVec2(-FLT_MIN, ImGui::GetFontSize() * 2));
@@ -1306,16 +1394,6 @@ namespace IWXMVM::UI
                     captureManager.StopCapture();
                 else
                     captureManager.StartCapture();
-            }
-
-            if (captureSettings.outputFormat != Components::OutputFormat::T6Recording && !captureManager.IsFFmpegPresent())
-            {
-                ImGui::Dummy(ImVec2(0, ImGui::GetStyle().ItemSpacing.y * 4));
-                ImGui::PushStyleColor(ImGuiCol_Text, {249.0f / 255.0f, 22.0f / 255.0f, 22.0f / 255.0f, 1.0f});
-                ImGui::PushFont(UIManager::Get().GetBoldFont());
-                ImGui::TextWrapped("FFmpeg not found. Start from Iris Studio.");
-                ImGui::PopFont();
-                ImGui::PopStyleColor();
             }
 
             // a capture held back for the game's memory (StartCapture): why, and what to do

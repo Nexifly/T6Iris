@@ -1,5 +1,6 @@
 #include "StdInclude.hpp"
 #include "Preferences.hpp"
+#include "WorkspacePicker.hpp"
 
 #include "IconsFontAwesome6.h"
 #include "UI/Theme.hpp"
@@ -12,6 +13,7 @@
 #include "Configuration/PreferencesConfiguration.hpp"
 #include "UI/UIManager.hpp"
 #include "UI/Layout.hpp"
+#include "UI/Toasts.hpp"
 #include "UI/Components/UpdateCheck.hpp"
 #include "Mod.hpp"
 #include "Version.hpp"
@@ -977,6 +979,35 @@ namespace IWXMVM::UI
             }
             DrawStyle(preferences, look);
             DrawFont(preferences);
+
+            Section("Workspace");
+            const auto sizes = Layout::GetSizes();
+            const auto preview = WorkspacePicker::Preview(sizes, preferences.savedLayouts, Layout::ShortcutsMatch);
+            if (ImGui::BeginCombo("Layout", preview.c_str()))
+            {
+                if (ImGui::Selectable("Default", sizes == LayoutMath::Sizes{})) Layout::Apply(Layout::Preset::Default);
+                if (ImGui::Selectable("Editing", sizes == WorkspacePicker::EDITING)) Layout::Apply(Layout::Preset::Editing);
+                if (ImGui::Selectable("Vegas", sizes == WorkspacePicker::VEGAS)) Layout::Apply(WorkspacePicker::VEGAS);
+                if (ImGui::Selectable("Watching", sizes == WorkspacePicker::WATCHING)) Layout::Apply(Layout::Preset::Watching);
+                if (!preferences.savedLayouts.empty())
+                    ImGui::SeparatorText("Saved");
+                for (const auto& [name, profile] : preferences.savedLayouts)
+                {
+                    const auto label = name + (profile.shortcuts ? " (with shortcuts)" : "") + "###workspace_" + name;
+                    if (ImGui::Selectable(label.c_str(), sizes == profile.sizes && Layout::ShortcutsMatch(profile)))
+                        Layout::ApplyProfile(profile);
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+                        WorkspacePicker::DrawPreviewTooltip(profile);
+                }
+                ImGui::Separator();
+                if (ImGui::Selectable("Save current as..."))
+                    WorkspacePicker::OpenManager(true);
+                if (!preferences.savedLayouts.empty() && ImGui::Selectable("Manage saved workspaces..."))
+                    WorkspacePicker::OpenManager(false);
+                ImGui::EndCombo();
+            }
+            changed |= ImGui::Checkbox("Vegas timeline controls", &preferences.vegasTimeline);
+            ImGui::SetItemTooltip("Taller tracks and wider names. Wheel zooms at the pointer, Shift pans, Ctrl scrolls tracks.");
         }
 
         // Animation: how the editor moves
@@ -1005,6 +1036,9 @@ namespace IWXMVM::UI
                               "with its samples resolved to one, the one the lens blur reads, as ReShade's depth "
                               "texture. Its depth settings (reversed, upside down) are as without anti-aliasing. With "
                               "anti-aliasing off it does nothing");
+            changed |= Toggle("Use Iris scene depth at 1x MSAA", preferences.reshadeSceneDepthAt1x,
+                              "Uses the scene depth that Iris reads for lens effects.",
+                              "Useful when ReShade selects a different buffer.");
 
             Section("Game");
             changed |= Toggle("Hide the game's sun flare behind things", preferences.hideGameSunFlare,
@@ -1218,6 +1252,8 @@ namespace IWXMVM::UI
         ImGui::PushStyleColor(ImGuiCol_WindowBg, Theme::Vec4(palette.surface, std::max(ImGui::GetStyleColorVec4(ImGuiCol_WindowBg).w, 0.97f)));
         if (ImGui::Begin("Preferences", &visible, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoDocking))
         {
+            if (ImGui::IsWindowAppearing() && !Configuration::Get().ReloadSavedLayouts())
+                Toasts::Show("Could not read saved workspaces. See IWXMVM.log.");
             DrawWindow();
         }
         ImGui::End();

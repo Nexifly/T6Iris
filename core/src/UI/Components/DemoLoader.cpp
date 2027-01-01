@@ -13,6 +13,22 @@
 
 namespace IWXMVM::UI
 {
+    namespace
+    {
+        std::optional<bool> MatchesResolvedDemo(const Types::DemoInfo& current, const std::filesystem::path& requested)
+        {
+            const std::filesystem::path playing(current.path);
+            if (!playing.is_absolute() || !requested.is_absolute())
+                return std::nullopt;
+            const auto from = playing.lexically_normal().make_preferred();
+            const auto to = requested.lexically_normal().make_preferred();
+            const auto result = CompareStringOrdinal(from.c_str(), -1, to.c_str(), -1, TRUE);
+            if (!result)
+                return std::nullopt;
+            return result == CSTR_EQUAL;
+        }
+    }
+
     template <bool caseSensitive, typename T>
         requires std::is_same_v<T, std::string_view> || std::is_same_v<T, std::wstring_view>
     bool CompareNaturally(const T lhs, const T rhs)
@@ -497,6 +513,15 @@ namespace IWXMVM::UI
         }
     }
 
+    std::optional<DemoLoader::LoadingNotice> DemoLoader::GetLoadingDemo() const
+    {
+        if (!loading || !loading->lobbyHint.empty()) return std::nullopt;
+        LoadingNotice notice{.name = loading->load.name};
+        if (DemoLoadLogic::CanDescribeAcceptedMap(loading->load, sendNow, false))
+            notice.map = Mod::GetGameInterface()->GetAcceptedReplayMap(loading->path);
+        return notice;
+    }
+
     void DemoLoader::Update()
     {
         UpdateModSwitch();
@@ -506,8 +531,10 @@ namespace IWXMVM::UI
             // The engine can still finish after the editor's loading timeout.
             if (failed && game->GetGameState() == Types::GameState::InDemo)
             {
-                const auto name = game->GetDemoInfo().name;
-                if (name == failed->first.filename().string() || name == failed->first.stem().string())
+                const auto current = game->GetDemoInfo();
+                const auto resolved = MatchesResolvedDemo(current, failed->first);
+                if (resolved ? *resolved : (current.name == failed->first.filename().string() ||
+                                            current.name == failed->first.stem().string()))
                 {
                     failed.reset();
                     failedNeeds.reset();
@@ -526,10 +553,17 @@ namespace IWXMVM::UI
         }
         if (seen.state == Types::GameState::InDemo)
         {
-            seen.playing = game->GetDemoInfo().name;
-            // (a game that names its demos without the extension, as T6 does)
-            if (seen.playing == loading->path.stem().string())
-                seen.playing = loading->load.name;
+            const auto current = game->GetDemoInfo();
+            if (const auto resolved = MatchesResolvedDemo(current, loading->path))
+            {
+                if (*resolved)
+                    seen.playing = loading->load.name;
+            }
+            else
+            {
+                // Some games report only the title, with or without its extension.
+                seen.playing = current.name == loading->path.stem().string() ? loading->load.name : current.name;
+            }
         }
         switch (const auto outcome = DemoLoadLogic::Advance(loading->load, seen))
         {
@@ -813,6 +847,9 @@ namespace IWXMVM::UI
     template <typename T>
     void DemoLoader::RenderDemos(const T& demos)
     {
+        const auto game = Mod::GetGameInterface();
+        const std::optional<Types::DemoInfo> current = game->GetGameState() == Types::GameState::InDemo
+                                                        ? std::optional{game->GetDemoInfo()} : std::nullopt;
         ImGuiListClipper clipper;
         clipper.Begin(demos.size());
 
@@ -845,8 +882,8 @@ namespace IWXMVM::UI
                     }
 
                     ImGui::BeginDisabled(IsLoading());
-                    if (Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo &&
-                        Mod::GetGameInterface()->GetDemoInfo().name == demoName)
+                    const auto resolved = current ? MatchesResolvedDemo(*current, demos[i]) : std::nullopt;
+                    if (current && (resolved ? *resolved : current->name == demoName))
                     {
                         if (ImGui::Button(std::format(ICON_FA_STOP " STOP##{0}", demoName).c_str(), buttonSize))
                         {

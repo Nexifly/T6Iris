@@ -484,7 +484,11 @@ namespace IWXMVM::ReShade
                      read->uniforms.size(), clockUniforms.size(), read->presetPath,
                      performanceMode ? ", Performance Mode on" : "");
             std::lock_guard lock(mutex);
+            // A successful enumeration also covers a preset with effects toggled off.
+            const bool populated = !read->techniques.empty();
             effects = std::move(read);
+            if (populated && loading.exchange(false))
+                loadEvents = 0;
         }
 
         // The preset's own values in ReShade for a save of the preset, then the held ones again (Q1). ReShade writes
@@ -558,6 +562,13 @@ namespace IWXMVM::ReShade
             if (runtime && drawing != runtime)
                 return;
             runtime = drawing;
+            // A resize can mark us waiting without a matching reload event.
+            // Refresh handles on the first real draw, never on a timer.
+            if (loading.exchange(false))
+            {
+                loadEvents = 0;
+                readAgain = true;
+            }
             GiveDepth(drawing);
             // (what ReShade's menu says in this present comes after the effects are drawn)
             Carrying::Drawn(presetEvents);
@@ -818,6 +829,8 @@ namespace IWXMVM::ReShade
         // device between the two waits inside ReShade for the compiles.
         void OnReloadedEffects(effect_runtime* reloaded)
         {
+            if (runtime && reloaded != runtime)
+                return;
             bool anyTechnique = false;
             reloaded->enumerate_techniques(nullptr, [&](effect_runtime*, effect_technique) { anyTechnique = true; });
             const bool ended = anyTechnique || ++loadEvents >= 2;
@@ -827,8 +840,6 @@ namespace IWXMVM::ReShade
             if (ended)
                 loadEvents = 0;
 
-            if (runtime && reloaded != runtime)
-                return;
             // (the handles are new)
             readAgain = true;
             Carrying::Reloaded(presetEvents, ended);

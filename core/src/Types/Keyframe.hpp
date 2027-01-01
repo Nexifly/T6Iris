@@ -181,4 +181,35 @@ namespace IWXMVM::Types
         private:
             inline static std::atomic_int32_t nextId = 0;
     };
+
+    // An editor copy can outlive its original light or property. Store the authored
+    // curve by value, without retaining the source property, key ID, or time.
+    class AuthoredKeyframe
+    {
+       public:
+        explicit AuthoredKeyframe(const Keyframe& key)
+            : value(key.value), interpolation(key.interpolation), easeIn(key.easeIn), easeOut(key.easeOut),
+              autoEaseIn(key.autoEaseIn), autoEaseOut(key.autoEaseOut), handleIn(key.handleIn), handleOut(key.handleOut)
+        {}
+
+        Keyframe At(const KeyframeableProperty& destination, std::uint32_t tick) const
+        {
+            Keyframe copy(destination, tick, value);
+            copy.interpolation = interpolation;
+            copy.easeIn = easeIn;
+            copy.easeOut = easeOut;
+            copy.autoEaseIn = autoEaseIn;
+            copy.autoEaseOut = autoEaseOut;
+            copy.handleIn = handleIn;
+            copy.handleOut = handleOut;
+            return copy;
+        }
+
+       private:
+        KeyframeValue value;
+        KeyInterpolation interpolation;
+        float easeIn, easeOut;
+        bool autoEaseIn, autoEaseOut;
+        Keyframe::Handle handleIn, handleOut;
+    };
 }

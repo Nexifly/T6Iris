@@ -4,6 +4,7 @@
 #include "Mod.hpp"
 #include "Components/Actors.hpp"
 #include "Components/BoneCameraLogic.hpp"
+#include "Components/CaptureManager.hpp"
 #include "UI/UIManager.hpp"
 #include "UI/ImGuiEx/ImGuiExtensions.hpp"
 #include "Components/CameraManager.hpp"
@@ -19,6 +20,17 @@
 #include "Components/KeyframeManager.hpp"
 #include "Components/CampathManager.hpp"
 #include "UI/Components/GameView.hpp"
+#include "UI/CameraReviewLogic.hpp"
+#include "UI/BoneRigPresets.hpp"
+#include "UI/CameraPointPick.hpp"
+#include "UI/CraneArc.hpp"
+#include "UI/DollyAimPick.hpp"
+#include "UI/DollyAimBake.hpp"
+#include "Components/DollyAimFollow.hpp"
+#include "Components/Props.hpp"
+#include "Components/FrozenSpans.hpp"
+#include "UI/Toasts.hpp"
+#include "UI/OrbitArc.hpp"
 #include "Events.hpp"
 #include "Components/KillFinder.hpp"
 #include "Components/Playback.hpp"
@@ -43,9 +55,222 @@ namespace IWXMVM::UI
     {
         // the Lens Flare section: drawn this frame (its pin shows over the picture then), and a pick waited for
         int flareRowsShownAt = -100;
-        bool pickingFlare = false;
         std::string flarePresetMessage;  // what loading an Optical Flares preset made of it
-        TrackPicker flarePicker;  // the flare's Follow pick (a player, or a spot of the map)
+        using PickOwner = CameraPointPick::Owner;
+        CameraPointPick::Session pointPick;
+        TrackPicker cameraPointPicker;  // only one tool may use the viewport/depth readback at a time
+        std::atomic_bool cameraPickInvalidated{false};
+        std::string cameraPickReplay;
+        std::optional<DollyAimPick::Frame> dollyClickFrame;
+        std::string_view dollyPickStatus;
+        struct AspectPreset { const char* label; float ratio; };
+        constexpr std::array ASPECT_PRESETS{
+            AspectPreset{"Off", 0.0f}, AspectPreset{"16:9", 16.0f / 9.0f},
+            AspectPreset{"2.39:1 Scope", 2.39f}, AspectPreset{"4:3", 4.0f / 3.0f},
+            AspectPreset{"1:1 Square", 1.0f}, AspectPreset{"9:16 Portrait", 9.0f / 16.0f},
+        };
+        std::size_t editorAspect = 0;
+
+        bool AspectGuideVisible()
+        {
+            const auto& guides = PreferencesConfiguration::Get();
+            return CameraPointPick::ShowAspectGuide(editorAspect != 0, guides.showSafeFrames,
+                                                    guides.compositionGuide);
+        }
+
+        void DrawAspectGuide()
+        {
+            if (!AspectGuideVisible() || Mod::GetGameInterface()->GetGameState() != Types::GameState::InDemo)
+                return;
+            const auto& capture = Components::CaptureManager::Get();
+            if (capture.IsCapturing() || capture.IsRestarting())
+                return;
+            const auto gameView = UIManager::Get().GetUIComponent<GameView>(Component::Component::GameView);
+            const auto origin = gameView->GetViewportPosition();
+            const auto size = gameView->GetViewportSize();
+            const auto& preset = ASPECT_PRESETS[editorAspect];
+            if (const auto guide = CameraReviewLogic::FitGuide(size.x, size.y, preset.ratio))
+            {
+                const ImVec2 min = ImFloor(origin + ImVec2(guide->left, guide->top));
+                const ImVec2 max = ImFloor(min + ImVec2(guide->width, guide->height));
+                auto* draw = ImGui::GetWindowDrawList();
+                draw->AddRect(min, max, IM_COL32(12, 14, 20, 220), 0, 0, 3.0f);
+                draw->AddRect(min, max, IM_COL32(245, 216, 140, 230));
+            }
+        }
+
+        bool CanPickDollyPoint()
+        {
+            const auto game = Mod::GetGameInterface();
+            const auto& capture = Components::CaptureManager::Get();
+            return game->GetGame() == Types::Game::T6 && game->GetGameState() == Types::GameState::InDemo &&
+                   Components::Playback::IsPaused() && !game->IsDemoSeeking() &&
+                   !capture.IsCapturing() && !capture.IsRestarting();
+        }
+
+        bool CanPickFlarePoint()
+        {
+            const auto game = Mod::GetGameInterface();
+            const auto& capture = Components::CaptureManager::Get();
+            const auto settings = Components::LensFlare::GetSettings();
+            return settings.enabled && settings.source == Components::LensFlare::Source::Tracked &&
+                   game->GetGameState() == Types::GameState::InDemo && !game->IsDemoSeeking() &&
+                   !capture.IsCapturing() && !capture.IsRestarting();
+        }
+
+        std::string CurrentPickReplay()
+        {
+            const auto demo = Mod::GetGameInterface()->GetDemoInfo();
+            return demo.path.empty() ? demo.name : demo.path;
+        }
+
+        void ResetPointPickResources(PickOwner previous, std::string_view reason)
+        {
+            cameraPointPicker = {};
+            cameraPickReplay.clear();
+            dollyClickFrame.reset();
+            if (previous == PickOwner::Dolly)
+                dollyPickStatus = reason;
+        }
+
+        void CancelCameraPick(std::string_view reason = {})
+        {
+            const auto owner = pointPick.Active();
+            pointPick.Cancel();
+            ResetPointPickResources(owner, reason);
+        }
+
+        void ArmCameraPick(PickOwner owner)
+        {
+            CancelCameraPick("Aim pick replaced by the flare tool.");
+            auto replay = CurrentPickReplay();
+            if (replay.empty())
+            {
+                if (owner == PickOwner::Dolly)
+                    dollyPickStatus = "No stable replay is available.";
+                return;
+            }
+            cameraPickReplay = std::move(replay);
+            pointPick.Arm(owner, static_cast<std::uint32_t>(ImGui::GetFrameCount()));
+            if (owner == PickOwner::Dolly)
+                dollyPickStatus = {};
+        }
+
+        void RefreshCameraPick()
+        {
+            if (cameraPickInvalidated.exchange(false))
+                CancelCameraPick();
+            const auto owner = pointPick.Active();
+            if (owner == PickOwner::None)
+                return;
+            auto& ui = UIManager::Get();
+            DWORD foregroundProcess = 0;
+            if (const auto window = GetForegroundWindow())
+                GetWindowThreadProcessId(window, &foregroundProcess);
+            const bool available = ui.GetSelectedTab() == Tab::Camera && !ui.IsOverlayHidden() &&
+                (owner == PickOwner::Dolly ? CanPickDollyPoint() :
+                    CanPickFlarePoint() && ImGui::GetFrameCount() - flareRowsShownAt <= 2);
+            const CameraPointPick::Context context{
+                .available = available,
+                .foreground = foregroundProcess == GetCurrentProcessId(),
+                .popup = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel),
+                .replayChanged = CurrentPickReplay() != cameraPickReplay,
+                .escape = ImGui::IsKeyPressed(ImGuiKey_Escape),
+            };
+            if (!pointPick.NextFrame(static_cast<std::uint32_t>(ImGui::GetFrameCount()), context))
+                ResetPointPickResources(owner, "Aim pick cancelled.");
+        }
+
+        std::optional<DollyAimPick::Frame> DollyPickFrame()
+        {
+            const auto demo = Mod::GetGameInterface()->GetDemoInfo();
+            const auto view = Components::Tracking::GetView();
+            if (!view || demo.path.empty())
+                return std::nullopt;
+            const auto p = view->position;
+            const auto a = view->axis;
+            return DollyAimPick::Frame{
+                demo.path, Components::Playback::GetTimelineTick(),
+                Components::KeyframeManager::Get().GetEditedCamera(),
+                {p.x, p.y, p.z, a[0].x, a[0].y, a[0].z, a[1].x, a[1].y, a[1].z, a[2].x, a[2].y, a[2].z,
+                 view->tanHalfFovX, view->tanHalfFovY}};
+        }
+
+        void KeyDollyPoint(glm::vec3 point, std::uint32_t tick, bool enableAim = true)
+        {
+            auto& manager = Components::KeyframeManager::Get();
+            auto& history = Components::UndoHistory::Get();
+            const auto& property = manager.GetProperty(Types::KeyframeablePropertyType::DollyAimTarget);
+            auto& keys = manager.GetKeyframes(property);
+            const auto here = std::ranges::find(keys, tick, &Types::Keyframe::tick);
+            history.BeginGroup("set dolly aim target");
+            if (enableAim)
+                manager.SetDollyAimMuted(false);
+            if (here == keys.end())
+                manager.AddKeyframe(property, Types::Keyframe(property, tick, Types::KeyframeValue(point)));
+            else
+            {
+                auto changed = *here;
+                changed.value = Types::KeyframeValue(point);
+                manager.ChangeKeyframes(property, {changed}, "move dolly aim target");
+            }
+            history.EndGroup();
+            // Commit the editor's new target before releasing the session override. An armed/rejected pick leaves it alone.
+            Components::DollyAimFollow::Clear();
+        }
+
+        void DrawDollyAimPicker()
+        {
+            if (pointPick.Active() != PickOwner::Dolly)
+                return;
+            const auto& ui = UIManager::Get();
+            if (pointPick.WaitingFor(PickOwner::Dolly) && dollyClickFrame)
+            {
+                const auto frame = DollyPickFrame();
+                if (!frame || !DollyAimPick::SameFrame(*dollyClickFrame, *frame))
+                {
+                    CancelCameraPick("The shot changed before depth was ready. Try again.");
+                    return;
+                }
+                if (const auto picked = cameraPointPicker.Poll())
+                {
+                    const auto p = picked->point;
+                    if (picked->kind == Types::TrackKind::Point &&
+                        std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z))
+                    {
+                        KeyDollyPoint(p, dollyClickFrame->tick);
+                        CancelCameraPick("Look-at target keyed.");
+                        return;
+                    }
+                }
+                if (!cameraPointPicker.IsWaiting())
+                    CancelCameraPick("No usable depth. Try a solid surface, not the sky.");
+                return;
+            }
+
+            const auto gameView = ui.GetUIComponent<GameView>(Component::Component::GameView);
+            const auto origin = gameView->GetViewportPosition();
+            const auto size = gameView->GetViewportSize();
+            const auto mouse = ImGui::GetIO().MousePos;
+            if (size.x <= 0 || size.y <= 0 || mouse.x < origin.x || mouse.y < origin.y ||
+                mouse.x >= origin.x + size.x || mouse.y >= origin.y + size.y || gameView->IsMouseOverOverlay())
+                return;
+            ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+            auto* draw = ImGui::GetWindowDrawList();
+            const auto color = IM_COL32(255, 235, 168, 255);
+            draw->AddLine(mouse - ImVec2(12, 0), mouse + ImVec2(12, 0), color, 1.5f);
+            draw->AddLine(mouse - ImVec2(0, 12), mouse + ImVec2(0, 12), color, 1.5f);
+            draw->AddText(mouse + ImVec2(10, 10), color, "Pick dolly aim point");
+            if (!ImGui::IsMouseClicked(ImGuiMouseButton_Left) || !pointPick.BeginDepth(PickOwner::Dolly))
+                return;
+            dollyClickFrame = DollyPickFrame();
+            if (!dollyClickFrame)
+            {
+                CancelCameraPick("No stable replay or view is available.");
+                return;
+            }
+            cameraPointPicker.Begin({(mouse.x - origin.x) / size.x, (mouse.y - origin.y) / size.y}, {}, true);
+        }
 
         // The flare's pin over the game view while the section is open with the Pin source, and a pick there
         void DrawFlarePin()
@@ -55,7 +280,6 @@ namespace IWXMVM::UI
             if (!settings.enabled || settings.source != Components::LensFlare::Source::Tracked || !shown ||
                 Mod::GetGameInterface()->GetGameState() != Types::GameState::InDemo)
             {
-                pickingFlare = false;
                 return;
             }
             const auto gameView = UIManager::Get().GetUIComponent<GameView>(Component::Component::GameView);
@@ -64,13 +288,8 @@ namespace IWXMVM::UI
             if (size.x <= 0 || size.y <= 0)
                 return;
             auto* drawList = ImGui::GetWindowDrawList();
-            if (pickingFlare)
+            if (pointPick.ArmedFor(PickOwner::Flare))
             {
-                if (ImGui::IsKeyPressed(ImGuiKey_Escape))
-                {
-                    pickingFlare = false;
-                    return;
-                }
                 const auto mouse = ImGui::GetIO().MousePos;
                 if (mouse.x >= position.x && mouse.y >= position.y && mouse.x < position.x + size.x &&
                     mouse.y < position.y + size.y && !gameView->IsMouseOverOverlay())
@@ -81,10 +300,9 @@ namespace IWXMVM::UI
                     drawList->AddLine(mouse - ImVec2(0, 14), mouse + ImVec2(0, 15), color, 1.5f);
                     drawList->AddText(mouse + ImVec2(12, 10), color, "click where the light is");
                     // the spot of the map clicked followed (DrawLensFlare takes the pick)
-                    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+                    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && pointPick.BeginDepth(PickOwner::Flare))
                     {
-                        pickingFlare = false;
-                        flarePicker.Begin(glm::vec2(std::clamp((mouse.x - position.x) / size.x, 0.0f, 1.0f),
+                        cameraPointPicker.Begin(glm::vec2(std::clamp((mouse.x - position.x) / size.x, 0.0f, 1.0f),
                                                     std::clamp((mouse.y - position.y) / size.y, 0.0f, 1.0f)),
                                           settings.track.bone, true);
                     }
@@ -105,7 +323,13 @@ namespace IWXMVM::UI
 
     void CameraMenu::Initialize()
     {
-        Events::RegisterListener(EventType::OnRenderGameView, []() { DrawFlarePin(); });
+        Events::RegisterListener(EventType::PreDemoLoad, [] { cameraPickInvalidated.store(true); });
+        Events::RegisterListener(EventType::OnRenderGameView, []() {
+            RefreshCameraPick();
+            DrawAspectGuide();
+            DrawFlarePin();
+            DrawDollyAimPicker();
+        });
     }
 
     void DrawFirstPersonSettings()
@@ -183,6 +407,135 @@ namespace IWXMVM::UI
         return text;
     }
 
+    void KeyBoneRig(Components::BoneCamera& bone, const BoneRigPresets::Rig& rig, std::string_view label)
+    {
+        const auto before = bone.GetSettings();
+        const auto after = BoneRigPresets::Apply(before, rig);
+        const auto keyed = Components::BoneCamera::GetKeyed();
+        const Components::BoneCameraLogic::Keyed previouslyUnkeyed{!keyed.offset, !keyed.rotation, !keyed.fov};
+        auto& manager = Components::KeyframeManager::Get();
+        auto& history = Components::UndoHistory::Get();
+        const auto tick = Components::Playback::GetTimelineTick();
+        const auto action = std::format("key camera rig {}", label);
+        history.BeginGroup(action);
+        if (previouslyUnkeyed.Any())
+        {
+            const auto apply = [previouslyUnkeyed](const Types::BoneCameraSettings& values) {
+                auto& camera = Components::CameraManager::Get().GetCamera(Components::Camera::Mode::Bone);
+                auto& bone = static_cast<Components::BoneCamera&>(*camera);
+                bone.SetSettings(Components::BoneCameraLogic::WithKeyed(bone.GetSettings(), values,
+                                                                        previouslyUnkeyed));
+            };
+            history.Push(action, [apply, before] { apply(before); }, [apply, after] { apply(after); });
+        }
+        for (const auto type : Components::BoneCameraLogic::KEYED_PROPERTIES)
+        {
+            const auto& property = manager.GetProperty(type);
+            auto& keys = manager.GetKeyframes(property);
+            const auto value = *Components::BoneCameraLogic::GetValue(after, type);
+            if (const auto at = std::ranges::find(keys, tick, &Types::Keyframe::tick); at != keys.end())
+            {
+                auto changed = *at;
+                changed.value = value;
+                manager.ChangeKeyframes(property, {changed}, action);
+            }
+            else
+            {
+                manager.AddKeyframe(property, Types::Keyframe(property, tick, value));
+            }
+            manager.SortAndSaveKeyframes(keys);
+        }
+        bone.SetSettings(after);
+        history.EndGroup();
+    }
+
+    void DrawKeyedBoneRigPresets(Components::BoneCamera& bone)
+    {
+        auto& saved = PreferencesConfiguration::Get().boneRigPresets;
+        static std::array<char, 64> nameBuffer{};
+        static std::string_view status;
+        bool requestSave = false;
+        BeginBoneRow("Rig preset");
+        if (ImGui::BeginCombo("##boneCameraRigPreset", "Key at playhead..."))
+        {
+            for (const auto& [name, rig] : BoneRigPresets::builtin)
+                if (ImGui::Selectable(name))
+                    KeyBoneRig(bone, rig, name);
+            bool hasCustom = false;
+            for (const auto& [name, entry] : saved.items())
+                if (const auto rig = BoneRigPresets::Decode(entry); rig && BoneRigPresets::Name(name) == name)
+                {
+                    if (!hasCustom)
+                        ImGui::SeparatorText("Saved");
+                    hasCustom = true;
+                    ImGui::PushID(name.c_str());
+                    if (ImGui::Selectable(name.c_str()))
+                        KeyBoneRig(bone, *rig, name);
+                    ImGui::PopID();
+                }
+            ImGui::Separator();
+            requestSave = ImGui::Selectable("Save current framing...");
+            ImGui::EndCombo();
+        }
+        ImGuiEx::Keyframeable::Record("camera.bone.rigPreset");
+        ImGui::SetItemTooltip("Keys local offset, rotation and field of view together. It keeps the shot's target and tracking settings.");
+
+        if (requestSave)
+        {
+            nameBuffer.fill(0);
+            status = {};
+            ImGui::OpenPopup("##saveBoneRig");
+        }
+        if (ImGui::BeginPopup("##saveBoneRig"))
+        {
+            if (ImGui::IsWindowAppearing())
+                ImGui::SetKeyboardFocusHere();
+            ImGui::SetNextItemWidth(16.f * ImGui::GetFontSize());
+            const bool enter = ImGui::InputTextWithHint("##boneRigName", "Rig name", nameBuffer.data(),
+                                                         nameBuffer.size(), ImGuiInputTextFlags_EnterReturnsTrue);
+            const auto name = BoneRigPresets::Name(nameBuffer.data());
+            const auto rig = BoneRigPresets::Capture(bone.GetSettings());
+            const bool duplicate = name && BoneRigPresets::Taken(saved, *name);
+            const bool enabled = name && !duplicate && BoneRigPresets::Valid(rig);
+            ImGui::BeginDisabled(!enabled);
+            const bool save = ImGui::Button("Save");
+            ImGui::EndDisabled();
+            if (enabled && (save || enter))
+            {
+                saved[*name] = BoneRigPresets::Encode(rig);
+                if (Configuration::Get().TryWrite(true))
+                    ImGui::CloseCurrentPopup();
+                else
+                {
+                    saved.erase(*name);
+                    status = "Could not save the rig.";
+                }
+            }
+            const auto note = duplicate ? std::string_view("That name is already in use.") : status;
+            if (!note.empty())
+                ImGui::TextDisabled("%.*s", static_cast<int>(note.size()), note.data());
+            ImGui::EndPopup();
+        }
+    }
+
+    bool DrawOneAxisReset(glm::vec3& values, const std::array<const char*, 3>& labels)
+    {
+        bool changed = false;
+        if (ImGui::BeginPopupContextItem("##singleAxisReset"))
+        {
+            for (int i = 0; i < 3; ++i)
+            {
+                if (ImGui::MenuItem(labels[i], nullptr, false, values[i] != 0.0f))
+                {
+                    values[i] = 0.0f;
+                    changed = true;
+                }
+            }
+            ImGui::EndPopup();
+        }
+        return changed;
+    }
+
     void DrawBoneCameraSettings()
     {
         auto& boneCamera = static_cast<Components::BoneCamera&>(*Components::CameraManager::Get().GetActiveCamera());
@@ -257,6 +610,8 @@ namespace IWXMVM::UI
                                 lacksBone ? "It has no such bone" : "It isn't in the demo now");
         }
 
+        DrawKeyedBoneRigPresets(boneCamera);
+
         // the offsets and FOV are keyed on the timeline: with keys a row shows theirs at
         // the playhead and a change keys it there
         ImGui::Dummy(ImVec2(0, 4));
@@ -266,9 +621,8 @@ namespace IWXMVM::UI
             [](const char* id, Types::KeyframeValue& value) {
                 const bool changed = ImGui::DragFloat3(id, &value.vector3.x, 0.25f, -10000, 10000, "%.1f");
                 ImGuiEx::Keyframeable::Record("camera.bone.offset");
-                ImGui::SetItemTooltip("Forward, left and up from the bone (from where it faces, with Turn with: "
-                                      "Where it faces)");
-                return changed;
+                ImGui::SetItemTooltip("Forward, left and up from the bone. Right-click to reset one axis only.");
+                return DrawOneAxisReset(value.vector3, {"Reset forward", "Reset left", "Reset up"}) || changed;
             },
             "Bone Camera Offset");
         settings.positionOffset = offset.vector3;
@@ -278,18 +632,34 @@ namespace IWXMVM::UI
             [](const char* id, Types::KeyframeValue& value) {
                 const bool changed = ImGui::DragFloat3(id, &value.vector3.x, 0.5f, -180, 180, "%.1f");
                 ImGuiEx::Keyframeable::Record("camera.bone.rotation");
-                ImGui::SetItemTooltip("Pitch, yaw and roll from the bone's own axes");
-                return changed;
+                ImGui::SetItemTooltip("Pitch, yaw and roll from the bone. Right-click to reset one axis only.");
+                return DrawOneAxisReset(value.vector3, {"Reset pitch", "Reset yaw", "Reset roll"}) || changed;
             },
             "Bone Camera Rotation");
         settings.rotationOffset = rotation.vector3;
         Types::KeyframeValue fov(settings.fov);
+        const bool canLinkLens = Mod::GetGameInterface()->GetGame() == Types::Game::T6;
         ImGuiEx::Keyframeable::Row(
-            "Field of View", Types::KeyframeablePropertyType::BoneCameraFov, fov,
-            [](const char* id, Types::KeyframeValue& value) {
+            canLinkLens && settings.matchDollyFov ? "Fallback FOV" : "Field of View",
+            Types::KeyframeablePropertyType::BoneCameraFov, fov,
+            [&](const char* id, Types::KeyframeValue& value) {
                 const bool changed = ImGui::DragFloat(id, &value.floatingPoint, 0.5f, 1, 160, "%.0f",
                                                       ImGuiSliderFlags_AlwaysClamp);
                 ImGuiEx::Keyframeable::Record("camera.bone.fov");
+                if (canLinkLens)
+                {
+                    ImGui::SetItemTooltip(settings.matchDollyFov
+                        ? "Follows the playing Dolly lens. This value is used if no Dolly lens is available. Right-click to unlink."
+                        : "Right-click to match the playing Dolly lens without editing these keys.");
+                    if (ImGui::BeginPopupContextItem("##boneFovSource"))
+                    {
+                        if (ImGui::MenuItem("Use Bone Camera FOV", nullptr, !settings.matchDollyFov))
+                            settings.matchDollyFov = false;
+                        if (ImGui::MenuItem("Match Dolly FOV", nullptr, settings.matchDollyFov))
+                            settings.matchDollyFov = true;
+                        ImGui::EndPopup();
+                    }
+                }
                 return changed;
             },
             "Bone Camera FOV");
@@ -359,6 +729,47 @@ namespace IWXMVM::UI
             Configuration::Get().Write(true);
     }
 
+    void DrawFreeViewBookmarks()
+    {
+        if (!ImGui::TreeNodeEx("Editor view bookmarks", ImGuiTreeNodeFlags_SpanAvailWidth))
+            return;
+        static std::array<std::optional<Types::CameraData>, 3> bookmarks;
+        static std::string bookmarkFilm;
+        const auto film = Mod::GetGameInterface()->GetDemoInfo().path;
+        if (bookmarkFilm != film)
+        {
+            bookmarks = {};
+            bookmarkFilm = film;
+        }
+        auto& camera = *Components::CameraManager::Get().GetActiveCamera();
+        ImGui::TextWrapped("Temporary Free Camera views for this replay. These never add campath keys or move the playhead.");
+        ImGui::BeginDisabled(film.empty());
+        for (std::size_t i = 0; i < bookmarks.size(); ++i)
+        {
+            ImGui::PushID(static_cast<int>(i));
+            ImGui::BeginDisabled(!bookmarks[i]);
+            if (ImGui::SmallButton(std::format("Go to view {}", i + 1).c_str()) && bookmarks[i])
+            {
+                camera.GetPosition() = bookmarks[i]->position;
+                camera.GetRotation() = bookmarks[i]->rotation;
+                camera.GetFov() = bookmarks[i]->fov;
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (ImGui::SmallButton(bookmarks[i] ? "Replace" : "Save here"))
+                bookmarks[i] = Types::CameraData{camera.GetPosition(), camera.GetRotation(), camera.GetFov()};
+            if (bookmarks[i])
+            {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Clear"))
+                    bookmarks[i].reset();
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndDisabled();
+        ImGui::TreePop();
+    }
+
     void DrawFreeCameraSettings()
     {
         auto& preferences = PreferencesConfiguration::Get();
@@ -368,6 +779,7 @@ namespace IWXMVM::UI
                       "%.2f");
         ImGui::TextDisabled("Fly: hold the right mouse button in the view, or press %s.",
                             Commands::GetShortcut("fly.toggle").c_str());
+        DrawFreeViewBookmarks();
     }
 
     void DrawOrbitCameraSettings()
@@ -481,6 +893,127 @@ namespace IWXMVM::UI
 
     // The campath's nodes, one a row: a click selects one and goes there; its buttons go there, set it to the camera
     // and delete it (each one step with a message, as on the timeline)
+    void DrawSelectedCameraKey(const Types::KeyframeableProperty& property,
+                               const std::vector<Types::Keyframe>& nodes, std::uint32_t tick)
+    {
+        if (!ImGui::TreeNodeEx("Selected key inspector", ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_DefaultOpen))
+            return;
+        const auto id = TimelineSelection::GetOnlyNode();
+        const auto selected = id ? std::ranges::find(nodes, *id, &Types::Keyframe::id) : nodes.end();
+        if (selected == nodes.end())
+        {
+            ImGui::TextDisabled("Select one camera node to inspect it here.");
+            ImGui::TreePop();
+            return;
+        }
+
+        auto& manager = Components::KeyframeManager::Get();
+        const auto& pose = selected->value.cameraData;
+        // When the playhead is already on the authored key, the native Campath fields above
+        // already show its XYZ, angles and FOV. Retimed poses can differ even at that tick.
+        if (selected->tick != tick || manager.IsConstantSpeed())
+        {
+            ImGui::TextWrapped("Node %zu at %s  |  FOV %.1f", static_cast<std::size_t>(selected - nodes.begin()) + 1,
+                               TimelineMath::FormatTime(selected->tick).c_str(), pose.fov);
+            ImGui::TextWrapped("Position  %.1f, %.1f, %.1f", pose.position.x, pose.position.y, pose.position.z);
+            ImGui::TextWrapped("Pitch / yaw / roll  %.1f, %.1f, %.1f", pose.rotation.x, pose.rotation.y, pose.rotation.z);
+        }
+        else
+            ImGui::TextDisabled("The Campath fields above show this key.");
+
+        std::optional<float> fov;
+        auto changed = *selected;
+        if (ImGui::Button("Match FOV only"))
+            ImGui::OpenPopup("##sourceFov");
+        ImGui::SetItemTooltip("Copies only the source key's FOV. Does not seek or change this key's position, rotation or time.");
+        if (ImGui::BeginPopup("##sourceFov"))
+        {
+            bool any = false;
+            for (int c = 0; c < manager.GetCameraCount(); ++c)
+            {
+                const auto& source = manager.GetCameraNodes(c);
+                if (source.empty())
+                    continue;
+                any = true;
+                ImGui::PushID(c);
+                if (ImGui::BeginMenu(manager.GetCameraName(c).c_str()))
+                {
+                    for (std::size_t i = 0; i < source.size(); ++i)
+                    {
+                        const auto& key = source[i];
+                        const auto angle = key.value.cameraData.fov;
+                        const auto label = std::format("Node {}  {}  |  {:.1f}", i + 1,
+                                                       TimelineMath::FormatTime(key.tick), angle);
+                        ImGui::PushID(key.id);
+                        if (ImGui::MenuItem(label.c_str(), nullptr, false,
+                                           key.id != selected->id && angle != pose.fov && CameraReviewLogic::ValidFov(angle)))
+                            fov = angle;
+                        ImGui::PopID();
+                    }
+                    ImGui::EndMenu();
+                }
+                ImGui::PopID();
+            }
+            if (!any)
+                ImGui::TextDisabled("No other camera keys.");
+            ImGui::EndPopup();
+        }
+        if (fov)
+        {
+            changed.value.cameraData.fov = *fov;
+            manager.ChangeKeyframes(property, {changed}, "match the camera key's FOV");
+        }
+        ImGui::TreePop();
+    }
+
+    void DrawHoldPreview(const std::vector<Types::Keyframe>& nodes, std::uint32_t tick)
+    {
+        if (nodes.size() < 2 || nodes.back().tick <= nodes.front().tick ||
+            std::none_of(nodes.begin(), nodes.end() - 1,
+                         [](const auto& node) { return node.interpolation == Types::KeyInterpolation::Hold; }))
+            return;
+        const auto width = ImGui::GetContentRegionAvail().x;
+        if (width < 20.0f)
+            return;
+        ImGui::TextDisabled("Hold spans (authored path time)");
+        const auto p = ImGui::GetCursorScreenPos();
+        const auto height = ImGui::GetFontSize() * 0.72f;
+        const auto first = nodes.front().tick;
+        const auto last = nodes.back().tick;
+        const auto x = [&](auto t) {
+            return p.x + width * static_cast<float>(std::clamp(t, first, last) - first) /
+                             static_cast<float>(last - first);
+        };
+        ImGui::InvisibleButton("##holdSpans", {width, height});
+        const bool hovered = ImGui::IsItemHovered();
+        const auto mouse = ImGui::GetIO().MousePos;
+        auto* draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(p, p + ImVec2(width, height), IM_COL32(52, 55, 69, 190));
+        std::optional<std::pair<std::uint32_t, std::uint32_t>> active, underMouse;
+        for (std::size_t i = 0; i + 1 < nodes.size(); ++i)
+        {
+            const auto a = nodes[i].tick, b = nodes[i + 1].tick;
+            if (nodes[i].interpolation != Types::KeyInterpolation::Hold || a >= b)
+                continue;
+            const bool now = CameraReviewLogic::IsInHold(tick, a, b);
+            const float from = x(a), to = x(b);
+            draw->AddRectFilled({from, p.y}, {std::max(from + 1.0f, to), p.y + height},
+                                now ? IM_COL32(255, 205, 101, 255) : IM_COL32(193, 145, 75, 235));
+            if (now)
+                active.emplace(a, b);
+            if (hovered && mouse.x >= from && mouse.x < to)
+                underMouse.emplace(a, b);
+        }
+        if (tick >= first && tick <= last)
+            draw->AddLine({x(tick), p.y}, {x(tick), p.y + height}, IM_COL32(255, 255, 255, 230));
+        if (underMouse)
+            ImGui::SetTooltip("Hold from %s to %s (exclusive)", TimelineMath::FormatTime(underMouse->first).c_str(),
+                              TimelineMath::FormatTime(underMouse->second).c_str());
+        if (active)
+            ImGui::Text("Holding: %s to %s", TimelineMath::FormatTime(active->first).c_str(),
+                        TimelineMath::FormatTime(active->second).c_str());
+    }
+
     // A node's ease in or out in the node list: how much, marked Auto when it follows Auto Ease,
     // or a dash for none
     void DrawNodeEase(const Types::Keyframe& node, std::size_t index, bool in)
@@ -589,6 +1122,8 @@ namespace IWXMVM::UI
             TimelineSelection::Delete();
         }
     }
+
+    void DrawCutDetails(const std::vector<Types::Keyframe>& cuts, std::uint32_t tick);
 
     // The numbered cameras, above the campath: a button for each (the edited one lit, and the one the cuts have playing
     // at the playhead marked), + for another, the edited one's name, how the dolly camera picks its camera, and
@@ -699,9 +1234,75 @@ namespace IWXMVM::UI
         ImGuiEx::Keyframeable::Record("cameras.follow");
         ImGui::SetItemTooltip("Cuts are on the timeline's Camera Cut lane. Off, the dolly camera plays the edited camera");
         if (cuts.empty())
-            ImGui::TextDisabled("Cut here puts a cut to %s on the timeline, and the take switches to it",
+            ImGui::TextWrapped("Cut here puts a cut to %s on the timeline, and the take switches to it.",
                                 keyframeManager.GetCameraName(edited).c_str());
+        else if (follow)
+            DrawCutDetails(cuts, tick);
         ImGui::PopID();
+    }
+
+    bool CanBakeDollyAim(const Types::Actor& actor)
+    {
+        if (actor.hidden || actor.light || actor.mortar || actor.effect || actor.movement == Types::ActorMovement::Attached)
+            return false;
+        if (actor.placedProp)
+        {
+            // Imported/native free-standing scene props have their own playable position. Stock assemblies and
+            // decals can be placed/composited elsewhere and cannot promise the same authored position.
+            return !actor.placedProp->replacesMapProp && !actor.placedProp->IsImage();
+        }
+        return !actor.models.empty() &&
+               ((actor.movement == Types::ActorMovement::Path && actor.path.size() >= 2) ||
+                (actor.movement == Types::ActorMovement::Keyframes && actor.keys.size() >= 2));
+    }
+
+    bool BakeDollyAim(const Types::Actor& actor, const Types::KeyframeableProperty& property,
+                      std::uint32_t first, std::uint32_t last)
+    {
+        using namespace Components;
+        auto& manager = KeyframeManager::Get();
+        if (!CanBakeDollyAim(actor) || !manager.GetKeyframes(property).empty())
+            return false;
+
+        const auto spans = Playback::GetFrozenSpans();
+        const auto actorAt = [&](std::uint32_t at) { return FrozenSpans::ToActors(*spans, at, std::nullopt); };
+        const auto a = actorAt(first), b = actorAt(last);
+        // Reject a visibility gap even when a short Hide/Show happens in between two sample frames.
+        if (!ActorLogic::IsVisible(actor, a) || !ActorLogic::IsVisible(actor, b) ||
+            std::ranges::any_of(actor.events, [&](const auto& e) {
+                return e.type == Types::ActorEventType::Hide && e.tick >= a && e.tick <= b;
+            }))
+            return false;
+        const auto placeActor = actor.placedProp ? ActorLogic::Placer{} : Actors::MakePlacer(actor);
+        const auto points = DollyAimBake::Capture(first, last, [&](std::uint32_t at) -> std::optional<glm::vec3> {
+            const auto actorTick = actorAt(at);
+            if (actor.placedProp)
+            {
+                const auto& prop = *actor.placedProp;
+                if (actorTick < prop.start || actorTick >= prop.end)
+                    return {};
+                return Props::WithKeyedPlacementNow(actor, at).position;
+            }
+            // This is the authored scene root plus a chest-height offset, not tracked bone animation.
+            return placeActor(actorTick).position + glm::vec3(0.0f, 0.0f, 48.0f);
+        });
+        if (!points)
+            return false;
+
+        std::vector<Types::Keyframe> keys;
+        keys.reserve(points->size());
+        for (const auto& point : *points)
+        {
+            auto& key = keys.emplace_back(property, point.tick, Types::KeyframeValue(point.point));
+            key.interpolation = Types::KeyInterpolation::Linear;
+        }
+        auto& history = UndoHistory::Get();
+        history.BeginGroup("bake moving dolly aim");
+        manager.SetDollyAimMuted(false);
+        manager.AddKeyframes(property, keys);
+        history.EndGroup();
+        DollyAimFollow::Clear();
+        return true;
     }
 
     void DrawDollyAim(const Types::CameraData& pathPose, std::uint32_t tick)
@@ -709,46 +1310,333 @@ namespace IWXMVM::UI
         auto& manager = Components::KeyframeManager::Get();
         const auto& property = manager.GetProperty(Types::KeyframeablePropertyType::DollyAimTarget);
         auto& keys = manager.GetKeyframes(property);
-        if (keys.empty())
+        const auto& camera = Components::CameraManager::Get().GetActiveCamera();
+        const bool canPick = CanPickDollyPoint();
+        const bool waiting = pointPick.Active() == PickOwner::Dolly;
+        if (ImGui::Button(waiting ? "Cancel target pick###dollyAim"
+                                 : keys.empty() ? "Add aim target...###dollyAim" : "Set aim target...###dollyAim"))
         {
-            if (ImGui::Button("Add look-at target"))
-            {
-                // Seed the first target on the viewing ray at the playhead.
-                const auto target = pathPose.position + MathUtils::ForwardVectorFromAngles(pathPose.rotation) * 128.0f;
-                auto& history = Components::UndoHistory::Get();
-                history.BeginGroup("add dolly aim target");
-                manager.SetDollyAimMuted(false);
-                manager.AddKeyframe(property, Types::Keyframe(property, tick, Types::KeyframeValue(target)));
-                history.EndGroup();
-            }
-            ImGui::SetItemTooltip("Add a world-space target ahead of the dolly at this time. Move it with its XYZ controls.");
-            return;
+            if (waiting)
+                CancelCameraPick("Aim pick cancelled.");
+            else
+                ImGui::OpenPopup("##dollyAimSource");
         }
+        ImGuiEx::Keyframeable::Record("campath.setAimTarget");
+        if (ImGui::BeginPopup("##dollyAimSource"))
+        {
+            if (keys.empty() && ImGui::MenuItem("In front of the dolly"))
+            {
+                // Seed the first target on the path's viewing ray without changing the path.
+                const auto target = pathPose.position + MathUtils::ForwardVectorFromAngles(pathPose.rotation) * 128.0f;
+                KeyDollyPoint(target, tick);
+            }
+            const auto id = Components::Actors::GetSelected();
+            const auto actor = id ? Components::Actors::GetActor(*id) : std::nullopt;
+            const auto follow = Components::DollyAimFollow::GetActorId();
+            const bool canFollow = canPick && manager.GetCameraCount() == 1 &&
+                                   actor && actor->placedProp && CanBakeDollyAim(*actor);
+            if (ImGui::MenuItem("Follow selected prop (this session)", nullptr, false, canFollow))
+            {
+                if (!Components::DollyAimFollow::Set(*id))
+                    Toasts::Show("Cannot follow that prop at the current frame.");
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("One camera, a visible free-standing prop, and a paused replay. Overrides keyed aim only while the prop is available.");
+            if (follow && ImGui::MenuItem("Stop following prop"))
+                Components::DollyAimFollow::Clear();
+            // Use an empty native Aim lane on a one-camera path: a global aim lane otherwise affects other cameras.
+            const auto& nodes = manager.GetCameraNodes(manager.GetEditedCamera());
+            const bool canBake = canPick && keys.empty() && manager.GetCameraCount() == 1 && nodes.size() > 1 &&
+                                 actor && CanBakeDollyAim(*actor) && !Components::Playback::GetFrozenTick() &&
+                                 DollyAimBake::CanSample(nodes.front().tick, nodes.back().tick);
+            if (ImGui::MenuItem("Bake aim from selected actor or prop", nullptr, false, canBake))
+            {
+                if (BakeDollyAim(*actor, property, nodes.front().tick, nodes.back().tick))
+                    Toasts::Show("Baked aim for the camera path", true);
+                else
+                    Toasts::Show("No aim keys added: the target must move and stay visible for the whole path.");
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("%s", canBake ? "Adds editable aim keys from the target's authored movement, not a live link."
+                                                : "Pause on a single camera path up to 30 seconds. Use an empty Aim lane and select a moving actor or free-standing prop.");
+            if (ImGui::MenuItem("Pick on the picture", nullptr, false, canPick))
+            {
+                ArmCameraPick(PickOwner::Dolly);
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("%s", canPick ? "Click a solid map surface. Esc cancels."
+                                                : "Pause the replay and finish seeking or recording first.");
+            // Same existing target lane and undo path, with the mute state left as it was.
+            if (!keys.empty() && ImGui::MenuItem("At the Free Camera", nullptr, false,
+                                                camera->GetMode() == Components::Camera::Mode::Free))
+                KeyDollyPoint(camera->GetPosition(), tick, false);
+            if (!keys.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) &&
+                camera->GetMode() != Components::Camera::Mode::Free)
+                ImGui::SetTooltip("Switch to the Free Camera to use its position.");
+            ImGui::EndPopup();
+        }
+        const auto follow = Components::DollyAimFollow::GetActorId();
+        if (follow)
+            if (const auto target = Components::Actors::GetActor(*follow))
+                ImGui::TextDisabled("Live aim: %s", target->name.c_str());
+        if (!dollyPickStatus.empty())
+            ImGui::TextWrapped("%.*s", static_cast<int>(dollyPickStatus.size()), dollyPickStatus.data());
+        else if (pointPick.WaitingFor(PickOwner::Dolly))
+            ImGui::TextDisabled("Reading surface depth...");
+        else if (pointPick.ArmedFor(PickOwner::Dolly))
+            ImGui::TextDisabled("Click the picture. Esc cancels.");
+        if (keys.empty() && !follow)
+            return;
 
-        bool enabled = !manager.IsDollyAimMuted();
-        if (ImGui::Checkbox("Aim at target", &enabled))
-            manager.SetDollyAimMuted(!enabled);
-        ImGui::SetItemTooltip("Off uses the pitch and yaw in the campath nodes. Roll always follows the nodes.");
+        bool enabled = follow.has_value() || !manager.IsDollyAimMuted();
+        if (ImGui::Checkbox(enabled ? "Aim at target###dollyAimActive" : "Aim at target (muted)###dollyAimActive", &enabled))
+        {
+            if (!enabled && follow)
+                Components::DollyAimFollow::Clear();
+            if (!keys.empty())
+                manager.SetDollyAimMuted(!enabled);
+        }
+        ImGui::SetItemTooltip("Off stops live and keyed aim. Pitch, yaw and roll then follow the campath nodes.");
+        if (keys.empty())
+            return;
+
         Types::KeyframeValue value = manager.Interpolate(property, tick);
         ImGuiEx::Keyframeable::Row("Target XYZ", property.type, value,
             [](const char* id, Types::KeyframeValue& target) {
-                return ImGui::DragFloat3(id, &target.vector3.x, 1.0f, 0.0f, 0.0f, "%.1f");
+                const bool changed = ImGui::DragFloat3(id, &target.vector3.x, 1.0f, 0.0f, 0.0f, "%.1f");
+                if (changed)
+                    Components::DollyAimFollow::Clear();
+                ImGui::SetItemTooltip("Look target: (%.1f, %.1f, %.1f) in map units", target.vector3.x,
+                                      target.vector3.y, target.vector3.z);
+                return changed;
             }, "Dolly Aim Target");
+    }
 
-        const auto& camera = Components::CameraManager::Get().GetActiveCamera();
-        if (camera->GetMode() == Components::Camera::Mode::Free && ImGui::Button("Key target at free camera"))
+    void DrawCraneArc(const std::vector<Types::Keyframe>& nodes, std::uint32_t tick)
+    {
+        if (!ImGui::TreeNodeEx("Crane arc", ImGuiTreeNodeFlags_SpanAvailWidth))
+            return;
+
+        static float height = 64.0f;
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        ImGui::DragFloat("##craneArcHeight", &height, 1.0f, -CraneArc::MAX_LIFT, CraneArc::MAX_LIFT,
+                         "Lift: %.0f map units", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SetItemTooltip("Positive rises, negative dips. The lift returns to zero at both original nodes.");
+
+        const auto stop = std::ranges::find_if(nodes, [tick](const auto& node) { return node.tick > tick; });
+        if (stop == nodes.begin() || stop == nodes.end())
         {
-            const Types::KeyframeValue atCamera(camera->GetPosition());
-            const auto here = std::ranges::find(keys, tick, &Types::Keyframe::tick);
-            if (here == keys.end())
-                manager.AddKeyframe(property, Types::Keyframe(property, tick, atCamera));
-            else
+            ImGui::TextDisabled("Put the playhead between two campath nodes.");
+            ImGui::TreePop();
+            return;
+        }
+        const auto start = std::prev(stop);
+        const bool hold = start->interpolation == Types::KeyInterpolation::Hold;
+        const auto samples = CraneArc::Make(start->tick, stop->tick, height);
+        ImGui::TextDisabled("%s to %s", TimelineMath::FormatTime(start->tick).c_str(),
+                            TimelineMath::FormatTime(stop->tick).c_str());
+        ImGui::BeginDisabled(hold || !samples);
+        if (ImGui::Button("Add three crane nodes", ImVec2(-FLT_MIN, 0)))
+        {
+            auto& manager = Components::KeyframeManager::Get();
+            const auto& property = manager.GetProperty(Types::KeyframeablePropertyType::CampathCamera);
+            std::vector<Types::Keyframe> generated;
+            generated.reserve(samples->size());
+            for (const auto& sample : *samples)
             {
-                auto changed = *here;
-                changed.value = atCamera;
-                manager.ChangeKeyframes(property, {changed}, "move dolly target to free camera");
+                // Sample the old path before writing anything. Preserve sampled framing and FOV;
+                // the existing dolly aim track, if enabled, is not edited.
+                auto pose = manager.Interpolate(property, nodes, sample.tick).cameraData;
+                pose.position.z += sample.lift;
+                if (!std::isfinite(pose.position.x) || !std::isfinite(pose.position.y) ||
+                    !std::isfinite(pose.position.z) || !std::isfinite(pose.rotation.x) ||
+                    !std::isfinite(pose.rotation.y) || !std::isfinite(pose.rotation.z) || !std::isfinite(pose.fov))
+                    break;
+                auto& key = generated.emplace_back(property, sample.tick, Types::KeyframeValue(pose));
+                key.interpolation = start->interpolation;
+            }
+            if (generated.size() == samples->size())
+                manager.AddKeyframes(property, generated);
+        }
+        ImGui::EndDisabled();
+        ImGuiEx::Keyframeable::Record("campath.craneArc");
+        if (hold)
+            ImGui::TextDisabled("This segment is a Hold. Choose a moving segment.");
+        else if (!samples)
+            ImGui::TextDisabled("Set a nonzero lift and leave room for three intermediate ticks.");
+        else
+            ImGui::TextWrapped("Keeps the original nodes and adds three editable keys. Spline or constant-speed timing may change around the lift. Check for clipping; Undo removes all three keys.");
+        ImGui::TreePop();
+    }
+
+    void DrawOrbitArc(const std::vector<Types::Keyframe>& nodes)
+    {
+        if (!ImGui::TreeNodeEx("Orbit arc", ImGuiTreeNodeFlags_SpanAvailWidth))
+            return;
+        using namespace OrbitArc;
+        using Property = Types::KeyframeablePropertyType;
+        auto& manager = Components::KeyframeManager::Get();
+        const auto& targets = manager.GetKeyframes(manager.GetProperty(Property::DollyAimTarget));
+        static std::optional<std::int32_t> pivotId;
+        static Direction direction = Direction::Shorter;
+        const auto pivot = pivotId ? std::ranges::find(targets, *pivotId, &Types::Keyframe::id) : targets.end();
+        if (pivot == targets.end())
+            pivotId.reset();
+        const auto targetLabel = [](const Types::Keyframe& key) {
+            const auto point = key.value.vector3;
+            return std::format("{}  ({:.0f}, {:.0f}, {:.0f})", TimelineMath::FormatTime(key.tick),
+                               point.x, point.y, point.z);
+        };
+        const auto preview = pivot != targets.end() ? targetLabel(*pivot) : std::string("Choose a saved look target");
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::BeginCombo("##orbitArcPivot", preview.c_str()))
+        {
+            if (targets.empty())
+                ImGui::TextDisabled("Add a Dolly Aim key first.");
+            for (const auto& target : targets)
+            {
+                ImGui::PushID(target.id);
+                if (ImGui::Selectable(targetLabel(target).c_str(), pivotId == target.id))
+                    pivotId = target.id;
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SetItemTooltip("Uses the world coordinates of one authored Dolly Aim key as the pivot. Does not alter that key.");
+
+        static constexpr std::array names{"Shortest turn", "Clockwise (from above)", "Counterclockwise (from above)"};
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::BeginCombo("##orbitArcDirection", names[static_cast<std::size_t>(direction)]))
+        {
+            for (std::size_t i = 0; i < names.size(); ++i)
+                if (ImGui::Selectable(names[i], i == static_cast<std::size_t>(direction)))
+                    direction = static_cast<Direction>(i);
+            ImGui::EndCombo();
+        }
+
+        const auto& selection = TimelineSelection::Get();
+        std::array<const Types::Keyframe*, 2> endpoints{};
+        if (selection.size() == endpoints.size())
+        {
+            std::size_t next = 0;
+            for (const auto& item : selection)
+                if (item.kind == TimelineSelection::Kind::Key &&
+                    item.owner == static_cast<std::uint32_t>(Property::CampathCamera))
+                    if (const auto node = std::ranges::find_if(nodes, [&](const auto& key) {
+                            return key.id == item.id;
+                        }); node != nodes.end())
+                        endpoints[next++] = &*node;
+        }
+        if (endpoints[0] && endpoints[1] && endpoints[0]->tick > endpoints[1]->tick)
+            std::swap(endpoints[0], endpoints[1]);
+        const auto* first = endpoints[0];
+        const auto* last = endpoints[1];
+        const auto editCamera = manager.GetEditedCamera();
+        const auto crossesCut = [&](std::uint32_t in, std::uint32_t out) {
+            if (!manager.AreCutsFollowed())
+                return false;
+            const auto& cuts = manager.GetKeyframes(manager.GetProperty(Property::CameraCut));
+            return manager.GetPlayingCamera(in) != editCamera || manager.GetPlayingCamera(out) != editCamera ||
+                   std::ranges::any_of(cuts, [&](const auto& cut) {
+                       return cut.tick > in && cut.tick < out;
+                   });
+        };
+        const auto finiteRotation = [](const glm::vec3& angles) {
+            return std::abs(angles.x) <= 1.0e6f && std::abs(angles.y) <= 1.0e6f && std::abs(angles.z) <= 1.0e6f;
+        };
+        const auto& capture = Components::CaptureManager::Get();
+        const char* reason = nullptr;
+        Plan plan;
+        if (capture.IsCapturing() || capture.IsRestarting())
+            reason = "Stop capture before adding arc keys.";
+        else if (!first || !last || first + 1 != last || first->tick >= last->tick)
+            reason = "Select exactly two adjacent campath nodes on the same camera.";
+        else if (TimelineSelection::IsMoving())
+            reason = "Finish moving the selected nodes first.";
+        else if (!std::ranges::is_sorted(nodes, {}, &Types::Keyframe::tick) ||
+                 std::adjacent_find(nodes.begin(), nodes.end(), [](const auto& a, const auto& b) {
+                     return a.tick == b.tick;
+                 }) != nodes.end())
+            reason = "The path must have distinct, ordered camera ticks.";
+        else if (manager.IsConstantSpeed())
+            reason = "Turn off Constant Speed to preserve authored lens timing.";
+        else if (crossesCut(first->tick, last->tick))
+            reason = "Use a span on this camera with no authored cut inside.";
+        else if (first->interpolation != Types::KeyInterpolation::Linear ||
+                 first->easeOut != 0.0f || last->easeIn != 0.0f || first->handleOut.set || last->handleIn.set)
+            reason = "Use a Linear span with no ease or Bezier handles at its ends.";
+        else if (std::any_of(nodes.begin(), nodes.end() - 1, [](const auto& key) {
+                     return key.interpolation == Types::KeyInterpolation::Auto ||
+                            key.interpolation == Types::KeyInterpolation::Smooth;
+                 }))
+            reason = "A smooth or auto spline elsewhere depends on these nodes. Use a Linear/Hold path to keep its lens curve intact.";
+        else if (!finiteRotation(first->value.cameraData.rotation) || !finiteRotation(last->value.cameraData.rotation))
+            reason = "The endpoint angles are invalid.";
+        else if (const auto selectedPivot = pivotId ? std::ranges::find(targets, *pivotId, &Types::Keyframe::id) :
+                                                      targets.end(); selectedPivot == targets.end())
+            reason = "Choose an existing Dolly Aim key for the world pivot.";
+        else
+        {
+            const auto point = [](const glm::vec3& p) { return Point{p.x, p.y, p.z}; };
+            const auto convert = [&](const Types::Keyframe& key) {
+                return Endpoint{key.tick, point(key.value.cameraData.position), key.value.cameraData.fov};
+            };
+            plan = Make(convert(*first), convert(*last), point(selectedPivot->value.vector3), direction);
+            switch (plan.error)
+            {
+                case Error::None: break;
+                case Error::InvalidData: reason = "A point is invalid or outside the editor's supported map range."; break;
+                case Error::BadLens: reason = "Both endpoint fields of view must be from 1 to 179 degrees."; break;
+                case Error::BadRange: reason = "The endpoint range is not valid."; break;
+                case Error::NearPivot: reason = "An endpoint is too close to the pivot."; break;
+                case Error::NoTurn: reason = "These endpoints are on the same bearing from the pivot."; break;
+                case Error::TooWide: reason = "That direction would turn more than 270 degrees. Try the other direction."; break;
+                case Error::TooShort: reason = "The chosen turn needs more ticks between the endpoints."; break;
             }
         }
+
+        if (reason)
+            ImGui::TextWrapped("%s", reason);
+        else
+            ImGui::Text("%zu interior keys, %.1f degree turn", plan.count, std::abs(plan.turnDegrees));
+        ImGui::BeginDisabled(reason != nullptr);
+        if (ImGui::Button("Add orbit keys", ImVec2(-FLT_MIN, 0)) && !reason)
+        {
+            const auto& property = manager.GetProperty(Property::CampathCamera);
+            const auto start = first->value.cameraData.rotation;
+            const auto stop = last->value.cameraData.rotation;
+            const auto span = static_cast<double>(last->tick - first->tick);
+            const auto velocity = [&](int axis) {
+                return static_cast<float>((static_cast<double>(stop[axis]) - start[axis]) / span);
+            };
+            std::vector<Types::Keyframe> generated;
+            generated.reserve(plan.count);
+            for (std::size_t i = 0; i < plan.count; ++i)
+            {
+                const auto& sample = plan.samples[i];
+                const auto u = static_cast<double>(sample.tick - first->tick) / span;
+                const auto angle = [&](int axis) {
+                    return static_cast<float>(std::lerp(static_cast<double>(start[axis]),
+                                                        static_cast<double>(stop[axis]), u));
+                };
+                const Types::CameraData pose{glm::vec3(sample.position.x, sample.position.y, sample.position.z),
+                                             glm::vec3(angle(0), angle(1), angle(2)), sample.fov};
+                auto& node = generated.emplace_back(property, sample.tick, Types::KeyframeValue(pose));
+                node.interpolation = Types::KeyInterpolation::Linear;
+                // Every inserted tangent uses a third of the interval: only geometry bends.
+                // The authored three angles and FOV stay on their original lines.
+                node.handleIn.set = true;
+                node.handleIn.slope = {static_cast<float>(sample.slope.x), static_cast<float>(sample.slope.y),
+                                       static_cast<float>(sample.slope.z), velocity(0), velocity(1), velocity(2),
+                                       plan.fovSlope};
+                node.handleOut = node.handleIn;
+            }
+            manager.AddKeyframes(property, generated);
+        }
+        ImGui::EndDisabled();
+        ImGuiEx::Keyframeable::Record("campath.orbitArc");
+        ImGui::TextWrapped("Keeps both endpoints, the authored FOV and angles, and any separate Dolly Aim track. Check the shot for wall clipping. Undo removes only the new keys.");
+        ImGui::TreePop();
     }
 
     // The whole path moved and turned as one piece, to put it on another map or turn it to face another way. Dragging a
@@ -1105,6 +1993,11 @@ namespace IWXMVM::UI
         }
 
         ImGui::Spacing();
+        DrawSelectedCameraKey(property, nodes, tick);
+        DrawHoldPreview(nodes, tick);
+        DrawCraneArc(nodes, tick);
+        if (Mod::GetGameInterface()->GetGame() == Types::Game::T6)
+            DrawOrbitArc(nodes);
         DrawPathTransform(nodes);
         ImGui::Spacing();
         DrawNodes(nodes);
@@ -1579,8 +2472,21 @@ namespace IWXMVM::UI
         int source = static_cast<int>(settings.source);
         if (ImGui::Combo("##lensFlareSource", &source, SOURCES.data(), static_cast<int>(SOURCES.size())))
             settings.source = static_cast<LensFlare::Source>(source);
-        if (const auto picked = flarePicker.Poll())
-            settings.track = *picked;
+        if (pointPick.Active() == PickOwner::Flare &&
+            (!settings.enabled || settings.source != LensFlare::Source::Tracked))
+            CancelCameraPick();
+        if (pointPick.WaitingFor(PickOwner::Flare))
+        {
+            if (const auto picked = cameraPointPicker.Poll())
+            {
+                if (picked->kind == Types::TrackKind::Point && std::isfinite(picked->point.x) &&
+                    std::isfinite(picked->point.y) && std::isfinite(picked->point.z))
+                    settings.track = *picked;
+                CancelCameraPick();
+            }
+            else if (!cameraPointPicker.IsWaiting())
+                CancelCameraPick();
+        }
         if (settings.source == LensFlare::Source::Auto)
         {
             label("Lights");
@@ -1597,13 +2503,25 @@ namespace IWXMVM::UI
             // (a spot of the map only: a flare doesn't follow players)
             if (settings.track.kind == Types::TrackKind::Target)
                 settings.track = {};
-            if (ImGui::Button(pickingFlare             ? ICON_FA_CROSSHAIRS " Click the Picture..."
-                              : flarePicker.IsWaiting() ? ICON_FA_CROSSHAIRS " Reading the depth..."
-                                                        : ICON_FA_CROSSHAIRS " Pick on Picture##flareTrack"))
-                pickingFlare = !pickingFlare;
-            ImGui::SetItemTooltip("Then click a light of the map: the flare stays on it as the camera moves (Escape "
-                                  "cancels)");
-            ImGui::SameLine();
+            const bool waiting = pointPick.Active() == PickOwner::Flare;
+            const bool canPick = CanPickFlarePoint();
+            ImGui::BeginDisabled(!waiting && !canPick);
+            if (ImGui::Button(waiting ? ICON_FA_CROSSHAIRS " Cancel flare pick###flareTrack"
+                                      : ICON_FA_CROSSHAIRS " Pick on Picture###flareTrack"))
+            {
+                if (waiting)
+                    CancelCameraPick();
+                else
+                    ArmCameraPick(PickOwner::Flare);
+            }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("%s", canPick ? "Click a light on the map. Escape cancels." :
+                                                  "Finish the current seek or recording before picking.");
+            if (pointPick.ArmedFor(PickOwner::Flare))
+                ImGui::TextDisabled("Click the picture. Esc cancels.");
+            else if (pointPick.WaitingFor(PickOwner::Flare))
+                ImGui::TextDisabled("Reading surface depth...");
             if (settings.track.kind == Types::TrackKind::None)
                 ImGui::TextDisabled("(none picked yet)");
             else if (!Components::Tracking::Project(settings.track))
@@ -1801,6 +2719,78 @@ namespace IWXMVM::UI
         DrawLensDirt();
     }
 
+    void DrawFramingPreview()
+    {
+        if (!ImGui::TreeNodeEx("Framing and capture preview", ImGuiTreeNodeFlags_SpanAvailWidth))
+            return;
+        ImGui::TextUnformatted("Aspect guide (editor only)");
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::BeginCombo("##screenAspectGuide", ASPECT_PRESETS[editorAspect].label))
+        {
+            for (std::size_t i = 0; i < ASPECT_PRESETS.size(); ++i)
+            {
+                if (ImGui::Selectable(ASPECT_PRESETS[i].label, i == editorAspect))
+                    editorAspect = i;
+                if (i == editorAspect)
+                    ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SetItemTooltip("Viewport aspect guide only. No change to camera FOV, capture resolution or frame rate.");
+        if (editorAspect != 0 && !AspectGuideVisible())
+            ImGui::TextWrapped("Native guides take priority. Turn off Safe frames and Composition guide in View to see this aspect guide.");
+
+        const auto& settings = Components::CaptureManager::Get().GetCaptureSettings();
+        if (const auto duration = CameraReviewLogic::Duration(settings.startTick, settings.endTick, settings.framerate))
+        {
+            ImGui::TextWrapped("Record In / Out: %s to %s", TimelineMath::FormatTime(settings.startTick).c_str(),
+                               TimelineMath::FormatTime(settings.endTick).c_str());
+            if (duration->nominalFrames)
+                ImGui::TextWrapped("Duration: %.3f s (about %.1f frames at %d fps)", duration->seconds,
+                                   *duration->nominalFrames, settings.framerate);
+            else
+                ImGui::TextWrapped("Duration: %.3f s (no record rate selected)", duration->seconds);
+            ImGui::SetItemTooltip("Uses the Record range and frame rate without changing them. Actual capture may round the count.");
+        }
+        else
+            ImGui::TextWrapped("Set an in/out range in Record to see shot duration.");
+        ImGui::TreePop();
+    }
+
+    void DrawCutDetails(const std::vector<Types::Keyframe>& cuts, std::uint32_t tick)
+    {
+        if (cuts.empty() || !ImGui::TreeNodeEx("Cut edge and shutter", ImGuiTreeNodeFlags_SpanAvailWidth))
+            return;
+        const auto& manager = Components::KeyframeManager::Get();
+        const auto closest = std::ranges::min_element(cuts, {}, [&](const auto& key) {
+            return CameraReviewLogic::TickDistance(key.tick, tick);
+        });
+        const auto edge = closest->tick;
+        const auto before = manager.GetPlayingCamera(edge > 0 ? edge - 1 : 0);
+        const auto after = manager.GetPlayingCamera(edge);
+        const auto side = CameraReviewLogic::SideOf(tick, edge);
+        ImGui::TextWrapped("Nearest cut: %s (%u ms away, %s)", TimelineMath::FormatTime(edge).c_str(),
+                           CameraReviewLogic::TickDistance(tick, edge),
+                           side == CameraReviewLogic::CutSide::Outgoing ? "before" :
+                           side == CameraReviewLogic::CutSide::Edge ? "incoming at this tick" : "after");
+        if (edge != 0 && before != after)
+        {
+            ImGui::TextWrapped("Outgoing: %s  |  Incoming: %s",
+                               manager.GetCameraName(before).c_str(), manager.GetCameraName(after).c_str());
+            auto& capture = Components::CaptureManager::Get();
+            const auto& settings = capture.GetCaptureSettings();
+            if (settings.shutter.enabled && settings.outputFormat != Components::OutputFormat::T6Recording &&
+                !capture.MultiPassEnabled() &&
+                (Mod::GetGameInterface()->GetSupportedFeatures() & Types::Features_Shutter) &&
+                CameraReviewLogic::NearShutterEdge(tick, edge, settings.shutter.seconds,
+                                                   settings.framerate, Components::MAX_SHUTTER_FRAMES))
+                ImGui::TextWrapped("Near the configured shutter window. Check both sides of this cut in capture.");
+        }
+        else
+            ImGui::TextDisabled("%s", edge == 0 ? "First tick: no outgoing view." : "No camera change at this key.");
+        ImGui::TreePop();
+    }
+
     void CameraMenu::Render()
     {
         // (scrolls: the node list can make it longer than the panel)
@@ -1846,6 +2836,7 @@ namespace IWXMVM::UI
                 default:
                     break;
             }
+            DrawFramingPreview();
         }
 
         DrawLens();

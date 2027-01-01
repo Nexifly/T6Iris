@@ -7,6 +7,8 @@ namespace IWXMVM::UI
     // Goes to a tick of the timeline; while scrubbing (a drag), rewinding only past the rewind dead zone (a rewind
     // replays the demo)
     void Seek(std::int64_t tick, bool scrubbing);
+    // Reveal an existing actor/prop lane without changing its keys, visibility or game playback.
+    void RevealActorOnTimeline(std::uint32_t actorId);
 
     // Recall the Record panel's saved B/N bounds together in the same history as the timeline handles.
     void ApplySavedCaptureRange(std::uint32_t first, std::uint32_t last, std::string_view name);

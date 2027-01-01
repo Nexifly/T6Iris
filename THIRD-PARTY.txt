@@ -1,0 +1,71 @@
+T6Iris 1.4.4
+Credits and Third-Party Notices
+================================
+
+Upstream projects
+-----------------
+T6Iris is based on Censoreeddd's T6Iris 1.4.2 (c608a39), which builds on
+Iris Studio by yerbisonline and IWXMVM by reallyluckyy. This release is an
+unofficial fork. The plugin is distributed under GNU GPL version 3;
+see the included LICENSE and T6Iris-1.4.4-Source.zip.
+
+  T6Iris       https://github.com/Censoreeddd/T6Iris
+  Iris Studio  https://github.com/yerbisonline/IrisStudio
+  IWXMVM       https://github.com/reallyluckyy/IWXMVM
+
+Bundled libraries, headers, and fonts
+------------------------------------
+The applicable license texts are included in the licenses directory.
+
+  Dear ImGui              MIT              https://github.com/ocornut/imgui
+  spdlog                  MIT              https://github.com/gabime/spdlog
+  JSON for Modern C++     MIT              https://github.com/nlohmann/json
+  GLM                     MIT / Happy Bunny https://github.com/g-truc/glm
+  magic_enum              MIT              https://github.com/Neargye/magic_enum
+  MinHook                 BSD-2-Clause     https://github.com/TsudaKageyu/minhook
+  incbin                  Unlicense        https://github.com/graphitemaster/incbin
+  tinyobjloader           MIT              https://github.com/tinyobjloader/tinyobjloader
+  IconFontCppHeaders      zlib             https://github.com/juliettef/IconFontCppHeaders
+  Font Awesome Free       SIL OFL 1.1      https://fontawesome.com/
+  Alte Haas Grotesk       Author's freeware terms; Yann Le Coroller
+  ReShade add-on headers  BSD-3-Clause     https://github.com/crosire/reshade
+  TinyEXR                 BSD-3-Clause     https://github.com/syoyo/tinyexr
+  miniz                   MIT              https://github.com/richgel999/miniz
+
+The editor's intro frames, standard gizmo geometry, and metadata tables
+are inherited from upstream T6Iris. Their editable build inputs are in
+the corresponding source archive.
+
+External tools and references (not included)
+-------------------------------------------
+The following credits cover tools used by the wider T6Iris workflow.
+They do not list additional files installed by this update.
+
+* Redacted is the required Black Ops II host. ReShade is a separate,
+  optional effects runtime. Neither runtime is included.
+* FFmpeg supports video encoding. Upstream T6Iris 1.4.2 uses a GPLv3
+  build by Gyan Doshi.
+  https://ffmpeg.org/ | https://github.com/FFmpeg/FFmpeg
+  https://www.gyan.dev/ffmpeg/builds/ | https://github.com/GyanD/codexffmpeg
+* OpenAssetTools by Laupetin and contributors (GPL-3.0) reads local game
+  assets. The upstream export tool uses a modified Unlinker; its notice
+  credits Hood-of-duty for the T6 GfxWorld dumper. The upstream animation
+  pack utility iwxanimpack also uses OpenAssetTools.
+  https://github.com/Laupetin/OpenAssetTools
+* Blender (GNU GPL) is the host for the separate T6GR export workflow.
+  The T6GR importer credits Airyz. The SEModel Blender importer is MIT,
+  copyright 2019 Nick. SHEILAN and contributors' C2M Map Importer
+  (GPL-3.0-or-later) is credited as a reference for map material translation,
+  including layered textures, decals, vertex colors, and transparency.
+  https://www.blender.org/about/license/
+* OTOY OctaneRender is a separate renderer with its own licensing.
+  VEGAS Pro is a layout and editing-workflow reference. Neither is bundled.
+  https://home.otoy.com/ | https://www.vegascreativesoftware.com/
+* Microsoft Visual Studio, the Windows SDK, and the legacy DirectX SDK
+  are separate build prerequisites; see BUILD-NATIVE.txt in the Source ZIP.
+
+Game assets
+-----------
+Game models, animations, textures, and maps remain the property of their
+respective rights holders. Character and map tools read those assets from
+the user's own game files. No extracted game asset packs are included.

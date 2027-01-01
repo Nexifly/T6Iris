@@ -3,7 +3,7 @@
 #include <array>
 #include <string_view>
 
-// The campaign's named people that actors can be made of: full-body models of the campaign's mission zones, which the
+// The campaign's named people that actors can be made of: models from campaign and Zombies zones, which the
 // model pack tool puts on the multiplayer skeleton (T6iris-campaign-models.bin, in Plugins\T6iris\packs) and T6iris
 // builds in memory, as the multiplayer factions' characters. The character browser lists them together under
 // Campaign, each named for the mission whose zone it is of ("Woods (Angola)"), as it lists the multiplayer people under
@@ -17,9 +17,10 @@ namespace IWXMVM::T6::CampaignPeople
     {
         std::string_view ref;   // its zone's name, shared by the zones of its parts ("angola" of angola and angola_2)
         std::string_view name;  // what the picker calls it
+        std::string_view group = "Campaign";
     };
     // in the order the picker lists them: the 1980s' missions, then those of 2025
-    inline constexpr std::array<Mission, 8> MISSIONS{{
+    inline constexpr std::array<Mission, 10> MISSIONS{{
         {"angola", "Angola"},
         {"nicaragua", "Nicaragua"},
         {"panama", "Panama"},
@@ -28,6 +29,8 @@ namespace IWXMVM::T6::CampaignPeople
         {"monsoon", "Monsoon"},
         {"blackout", "Blackout"},
         {"la", "Los Angeles"},
+        {"pakistan_civilians", "Pakistan civilians"},
+        {"tranzit", "TranZit", "Zombies"},
     }};
 
     struct Person
@@ -36,9 +39,11 @@ namespace IWXMVM::T6::CampaignPeople
         std::string_view name;     // what the picker calls it: the person, and the outfit where the mission has several
         std::string_view mission;  // the ref of the Mission it is listed under
         std::string_view also;     // the other mission whose zone has the model too, said in its hint; or empty
+        std::string_view head{};   // the matching model when the body and head are separate
+        bool zombie = false;
     };
     // The models of the pack (what tools/models writes from the game's zones), by their missions
-    inline constexpr std::array<Person, 26> PEOPLE{{
+    inline constexpr std::array<Person, 40> PEOPLE{{
         {"c_usa_angola_woods_fb", "Woods", "angola", ""},
         {"c_usa_angola_hudson_fb", "Hudson", "angola", ""},
         {"c_usa_angola_hudson_wet_fb", "Hudson (wet)", "angola", ""},
@@ -72,6 +77,22 @@ namespace IWXMVM::T6::CampaignPeople
 
         {"c_usa_cia_combat_masonjr_fb", "David Mason (CIA combat)", "la", "Pakistan"},
         {"c_usa_gov_treassec_cin_fb", "Treasury Secretary", "la", ""},
+
+        {"c_pak_civ_male_body1_1", "Civilian 1", "pakistan_civilians", "", "c_pak_civ_male_head1"},
+        {"c_pak_civ_male_body1_2", "Civilian 2", "pakistan_civilians", "", "c_pak_civ_male_head2"},
+        {"c_pak_civ_male_body1_3", "Civilian 3", "pakistan_civilians", "", "c_pak_civ_male_head3"},
+        {"c_pak_civ_male_body2_1", "Civilian 4", "pakistan_civilians", "", "c_pak_civ_male_head1"},
+        {"c_pak_civ_male_body2_2", "Civilian 5", "pakistan_civilians", "", "c_pak_civ_male_head2"},
+        {"c_pak_civ_male_body2_3", "Civilian 6", "pakistan_civilians", "", "c_pak_civ_male_head3"},
+
+        {"c_zom_player_farmgirl_fb", "Misty", "tranzit", ""},
+        {"c_zom_player_oldman_fb", "Russman", "tranzit", ""},
+        {"c_zom_player_engineer_fb", "Marlton", "tranzit", ""},
+        {"c_zom_player_reporter_fb", "Stuhlinger", "tranzit", ""},
+        {"c_zom_zombie1_body01", "Zombie 1", "tranzit", "", "c_zom_zombie_head_k", true},
+        {"c_zom_zombie1_body02", "Zombie 2", "tranzit", "", "c_zom_zombie_head_l", true},
+        {"c_zom_zombie2_body01", "Zombie 3", "tranzit", "", "c_zom_zombie_head_n", true},
+        {"c_zom_zombie3_body01", "Zombie 4", "tranzit", "", "c_zom_zombie_head_a", true},
     }};
 
     // The person a model is; none for a model that isn't one of the table's

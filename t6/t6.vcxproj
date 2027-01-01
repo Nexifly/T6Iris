@@ -156,12 +156,15 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="src\NativeDualVisual.hpp" />
+    <ClInclude Include="src\TheaterLobbyOwnership.hpp" />
     <ClInclude Include="src\Addresses.hpp" />
     <ClInclude Include="src\Bones.hpp" />
     <ClInclude Include="src\Camera.hpp" />
     <ClInclude Include="src\LeftHand.hpp" />
     <ClInclude Include="src\Lights.hpp" />
     <ClInclude Include="src\Props.hpp" />
+    <ClInclude Include="src\MapPropPicker.hpp" />
     <ClInclude Include="src\CampaignModels.hpp" />
     <ClInclude Include="src\CampaignPeople.hpp" />
     <ClInclude Include="src\CivilianPeople.hpp" />

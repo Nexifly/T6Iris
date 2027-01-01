@@ -40,6 +40,14 @@ namespace IWXMVM::GFX
         // which way from it the ring was taken hold of
         glm::vec3 grabbedAt{};
         std::optional<glm::vec3> grabbedDirection;
+        // Only populated for a D3D11 scene light. A drag belongs to one light and one fixed world-space axis.
+        struct LightDrag
+        {
+            std::uint32_t owner;
+            glm::vec3 origin, axis, plane;
+            std::optional<glm::vec3> anchor;
+        };
+        std::optional<LightDrag> lightDrag;
     };
 
     class GraphicsManager

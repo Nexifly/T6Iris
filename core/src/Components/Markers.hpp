@@ -1,4 +1,5 @@
 #pragma once
+#include "MarkerCategory.hpp"
 
 namespace IWXMVM::Components::Markers
 {
@@ -10,6 +11,7 @@ namespace IWXMVM::Components::Markers
         std::uint32_t id = 0;
         std::uint32_t tick = 0;
         std::string name;
+        Category category = Category::General;
 
         bool operator==(const Marker&) const = default;
     };
@@ -19,10 +21,11 @@ namespace IWXMVM::Components::Markers
     std::optional<Marker> Find(std::uint32_t id);
 
     // Adds a marker (named "Marker 3" without a name) and returns its id, as a step to undo
-    std::uint32_t Add(std::uint32_t tick, std::string name = {});
+    std::uint32_t Add(std::uint32_t tick, std::string name = {}, Category category = Category::General);
     // as one step, named by the label ("delete 2 markers") unless it is empty
     void Remove(std::span<const std::uint32_t> ids, std::string label = {});
     void Rename(std::uint32_t id, std::string name);
+    void SetCategory(std::span<const std::uint32_t> ids, Category category);
 
     // A drag moves markers without a step each frame, and makes one step of it at the end: SetTick while it goes on,
     // from what Get() had before it, then PushMove with that

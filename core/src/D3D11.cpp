@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "UI/Toasts.hpp"
+#include "UI/EnvironmentLayers.hpp"
 #include "D3D11.hpp"
 #include "Graphics/LensRainShader.hpp"
 #include "Graphics/WeatherMath.hpp"
@@ -22,18 +23,6 @@
 #include "MinHook.h"
 #include <d3dcompiler.h>
 #pragma comment(lib, "d3dcompiler.lib")
-#ifdef _MSC_VER
-// wincodec.h (the Windows SDK's) has a struct with a D2D1_PIXEL_FORMAT in it, a type the Windows SDK's dcommon.h
-// declares. The DirectX SDK (June 2010) has an older dcommon.h, found first, without that type and with the same
-// include guard, so the Windows SDK's isn't read: the build stopped at "wincodec.h(1173): 'PixelFormat': unknown
-// override specifier". The type is declared here, with the members the Windows SDK gives it; nothing else of this
-// file uses it.
-struct D2D1_PIXEL_FORMAT
-{
-    DXGI_FORMAT format;
-    UINT alphaMode;  // (a D2D1_ALPHA_MODE there)
-};
-#endif
 #include <wincodec.h>
 #pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "ole32.lib")
@@ -43,6 +32,10 @@ struct D2D1_PIXEL_FORMAT
 #include "Configuration/PreferencesConfiguration.hpp"
 #include "Components/CaptureManager.hpp"
 #include "Components/ExternalPropRenderer.hpp"
+#include "Components/ImportedPropSolo.hpp"
+#include "Components/StockSurfaceTextures.hpp"
+#include "Components/WeatherArt.hpp"
+#include "Components/WeatherRoof.hpp"
 #include "Components/Playback.hpp"
 #include "Components/LensFlare.hpp"
 #include "Components/Tracking.hpp"
@@ -253,8 +246,13 @@ namespace IWXMVM::D3D11
 
         // The shine (SetShine): the sun's highlights added to what the depth buffer has in front, as every surface
         // were a little glossy. Its shader and what it reads with
-        std::atomic<float> shineStrength = 0.0f;
-        std::atomic<float> shineGloss = 0.5f;
+        struct ShineState
+        {
+            float strength = 0.0f, gloss = 0.5f;
+            Components::RegionalShine::Packet regions;
+        };
+        std::mutex shineMutex;
+        ShineState shineState;
         bool shineTried = false;
         ID3D11VertexShader* shineVertexShader = nullptr;
         ID3D11PixelShader* shinePixelShader = nullptr;
@@ -310,6 +308,72 @@ namespace IWXMVM::D3D11
         bool weatherViewmodel = false;  // (with them: the view is a first-person one)
         std::uint64_t weatherPeopleAt = 0;
         bool weatherTried = false;
+        // Only the two optional art shapes of the current map are resident. Missing/invalid
+        // files are remembered, too: no disk lookups from ordinary subsequent frames.
+        struct WeatherArtCache
+        {
+            std::string map;
+            std::array<bool, 2> tried{};
+            std::array<Components::WeatherArt::View, 2> masks{};
+        };
+        WeatherArtCache weatherArt;
+        struct RoofCache
+        {
+            std::string map;
+            Components::WeatherRoof::Grid grid;
+        };
+        RoofCache weatherRoof;
+
+        const Components::WeatherRoof::Grid& MapWeatherRoof(const std::string& map)
+        {
+            if (weatherRoof.map != map)
+            {
+                weatherRoof={};
+                weatherRoof.map=map;
+                try
+                {
+                    const auto result=Components::WeatherRoof::Load(PathUtils::GetModPath() / "weather" / "maps",
+                                                                    map,device,weatherRoof.grid);
+                    if (result==Components::WeatherArt::LoadState::Invalid)
+                        LOG_WARN("Weather: ignoring malformed or map-mismatched roof grid for {}",map);
+                    else if (result==Components::WeatherArt::LoadState::Loaded)
+                        LOG_DEBUG("Weather: loaded {} x {} roof grid for {}",weatherRoof.grid.width,weatherRoof.grid.height,map);
+                }
+                catch (const std::exception&) { LOG_WARN("Weather roof grid could not be opened for {}",map); }
+            }
+            return weatherRoof.grid;
+        }
+
+        const Components::WeatherArt::View& MapWeatherArt(const std::string& map, bool round)
+        {
+            if (weatherArt.map != map)
+            {
+                weatherArt = {};
+                weatherArt.map = map;
+            }
+            const int slot = round ? 1 : 0;
+            if (!weatherArt.tried[slot])
+            {
+                weatherArt.tried[slot] = true;
+                if (Components::WeatherArt::ValidMap(map))
+                {
+                    try
+                    {
+                        using namespace Components::WeatherArt;
+                        const auto result = Load(PathUtils::GetModPath() / "weather" / "maps", map, round,
+                                                 device, weatherArt.masks[slot]);
+                        if (result == LoadState::Invalid)
+                            LOG_WARN("Weather {} art on {} is not a supported DDS mask; using procedural particles",
+                                     round ? "round" : "streak", map);
+                    }
+                    catch (const std::exception&)
+                    {
+                        LOG_WARN("Weather art on {} could not be opened; using procedural particles", map);
+                    }
+                }
+            }
+            return weatherArt.masks[slot];
+        }
         ID3D11VertexShader* weatherVertexShader = nullptr;
         ID3D11PixelShader* weatherPixelShader = nullptr;
         ID3D11Buffer* weatherConstants = nullptr;
@@ -1533,6 +1597,8 @@ namespace IWXMVM::D3D11
 
         void ReleaseWeather()
         {
+            weatherArt = {};
+            weatherRoof = {};
             SafeRelease(weatherVertexShader);
             SafeRelease(weatherPixelShader);
             SafeRelease(weatherConstants);
@@ -3206,6 +3272,7 @@ cbuffer Plane : register(b1)
     float4 planeU;        // from its centre to its right edge, and to its top
     float4 planeV;
     float4 planeLook;     // how much of it shows, how bright; z: wrapped on the scene; w: how much of its light
+    float4 planeSheet;    // first/last texel centers of the current frame; x < 0 for a still image
 };
 Texture2D planeImage : register(t7);
 float4 planePass(VS_OUTPUT input) : SV_Target
@@ -3229,8 +3296,16 @@ float4 planePass(VS_OUTPUT input) : SV_Target
     float2 uv = wraps ? wrapUv : flatUv;
     // (how fine the picture is read by the flat one's, which has no jumps at the scene's edges)
     float2 texel = float2(flatUv.x * 0.5f, -flatUv.y * 0.5f);
-    float4 color = planeImage.SampleGrad(clampSampler, float2(uv.x * 0.5f + 0.5f, 0.5f - uv.y * 0.5f), ddx(texel),
-                                         ddy(texel));
+    float2 imageUv = float2(uv.x * 0.5f + 0.5f, 0.5f - uv.y * 0.5f);
+    const float2 uDerivative = ddx(texel), vDerivative = ddy(texel);
+    float4 color;
+    if (planeSheet.x >= 0.0f)
+    {
+        // Mips of the whole sheet can already contain neighboring frames; use its isolated base texels.
+        color = planeImage.SampleLevel(clampSampler, lerp(planeSheet.xy, planeSheet.zw, saturate(imageUv)), 0);
+    }
+    else
+        color = planeImage.SampleGrad(clampSampler, imageUv, uDerivative, vDerivative);
     clip(1.0f - abs(uv.x));
     clip(1.0f - abs(uv.y));
     if (wraps)
@@ -4300,22 +4375,21 @@ float4 effectsMatteOverPass(VS_OUTPUT input) : SV_Target
         // own to find, as it was
         void GiveReShadeDepth()
         {
-            ID3D11ShaderResourceView* resolved = nullptr;
-            if (PreferencesConfiguration::Get().reshadeAntiAliasedDepth)
+            ID3D11ShaderResourceView* depth = nullptr;
+            const auto& preferences = PreferencesConfiguration::Get();
+            if (preferences.reshadeAntiAliasedDepth || preferences.reshadeSceneDepthAt1x)
             {
                 const auto where = Components::LensFlare::GetDepthBuffer().first;
                 if (where && *where)
                 {
                     D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
                     (*where)->GetDesc(&desc);
-                    if (desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DMS)
-                        resolved = ResolveDepth(*where);
+                    const bool multisampled = desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DMS;
+                    if (multisampled ? preferences.reshadeAntiAliasedDepth : preferences.reshadeSceneDepthAt1x)
+                        depth = UsableDepth(where, "ReShade scene depth");
                 }
             }
-            static bool logged = false;
-            if (resolved && !std::exchange(logged, true))
-                LOG_INFO("ReShade: the game's depth is multisampled, so its effects read it resolved to one sample");
-            ReShade::SetDepthTexture(resolved);
+            ReShade::SetDepthTexture(depth);
         }
 
         // A spot asked for (RequestDepthAt) read by the probe from the lens flare's depth buffer, while the probe isn't
@@ -5437,6 +5511,18 @@ float4 effectsMatteOverPass(VS_OUTPUT input) : SV_Target
             }
         };
 
+        void StockSurfaceBefore(ID3D11DeviceContext* of, SurfaceDrawGuard& guard,
+                                Components::StockSurfaceTextures::ScopedGlassBlend& glass,
+                                const Components::StockSurfaceTextures::Bindings& bindings)
+        {
+            const bool was = std::exchange(retroOwnDrawing, true);
+            const auto applied = Components::StockSurfaceTextures::ApplyBoundTextures(of, guard.held, bindings);
+            retroOwnDrawing = was;
+            guard.put = applied.slots;
+            if (!applied.conflictingStyles)
+                glass.Apply(applied.style);
+        }
+
         // (the first of a draw's arguments: its index count)
         template <typename First, typename... Rest> UINT SurfaceIndexCount(First first, Rest...)
         {
@@ -5617,10 +5703,21 @@ float4 effectsMatteOverPass(VS_OUTPUT input) : SV_Target
                 RetroSettleDraw(of);
                 if constexpr (Slot == 12 || Slot == 20)  // DrawIndexed, DrawIndexedInstanced
                 {
-                    if (surfacesActive.load(std::memory_order_relaxed) && !retroOwnDrawing)
+                    const auto stock = retroOwnDrawing ? nullptr : Components::StockSurfaceTextures::ForDraw();
+                    const bool repair = surfacesActive.load(std::memory_order_relaxed) && !retroOwnDrawing;
+                    if (repair || stock)
                     {
                         SurfaceDrawGuard guard(of);
-                        SurfaceBefore(of, SurfaceIndexCount(args...), guard);
+                        if (repair)
+                            SurfaceBefore(of, SurfaceIndexCount(args...), guard);
+                        if (stock)
+                        {
+                            SurfaceDrawGuard stockGuard(of);
+                            Components::StockSurfaceTextures::ScopedGlassBlend glass(of);
+                            StockSurfaceBefore(of, stockGuard, glass, *stock);
+                            original(of, args...);
+                            return;
+                        }
                         original(of, args...);
                         return;
                     }
@@ -6078,6 +6175,7 @@ float4 ps(VS_OUT input) : SV_Target
         {
             ID3D11ShaderResourceView* view = nullptr;  // none: it couldn't be read
             float shape = 1.0f;                        // its height over its width
+            UINT width = 0, height = 0;
         };
         std::unordered_map<std::string, PlaneImage> planeImages;
 
@@ -6113,6 +6211,14 @@ float4 ps(VS_OUT input) : SV_Target
             {
                 D3D11_TEXTURE2D_DESC desc{};
                 texture->GetDesc(&desc);
+                D3D11_SHADER_RESOURCE_VIEW_DESC viewDesc{};
+                image.view->GetDesc(&viewDesc);
+                if (viewDesc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D)
+                {
+                    const auto mip = std::min(viewDesc.Texture2D.MostDetailedMip, 31u);
+                    image.width = std::max(desc.Width >> mip, 1u);
+                    image.height = std::max(desc.Height >> mip, 1u);
+                }
                 image.shape = desc.Width ? static_cast<float>(desc.Height) / static_cast<float>(desc.Width) : 1.0f;
                 LOG_INFO("Read the image {} ({}x{})", path, desc.Width, desc.Height);
                 texture->Release();
@@ -6167,7 +6273,7 @@ float4 ps(VS_OUT input) : SV_Target
                                                                 nullptr, &planePassShader));
                 SafeRelease(code);
                 D3D11_BUFFER_DESC constantsDesc{};
-                constantsDesc.ByteWidth = sizeof(float) * 4 * 9;
+                constantsDesc.ByteWidth = sizeof(float) * 4 * 10;
                 constantsDesc.Usage = D3D11_USAGE_DYNAMIC;
                 constantsDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
                 constantsDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -6275,9 +6381,13 @@ float4 ps(VS_OUT input) : SV_Target
                 if (!std::isfinite(across.x) || !std::isfinite(upward.x))
                     continue;
                 across *= plane.width * 0.5f;
-                upward *= plane.width * 0.5f * image.shape * std::clamp(plane.stretch, 0.001f, 1000.0f);
+                const auto frame = plane.sheet ? Types::ImageSheet::Region(*plane.sheet, plane.sheetFrame,
+                                                                           image.width, image.height) : std::nullopt;
+                // Invalid layouts retain the whole still image; do not sample partial/neighbor cells.
+                upward *= plane.width * 0.5f * (frame ? frame->shape : image.shape) *
+                          std::clamp(plane.stretch, 0.001f, 1000.0f);
                 const auto four = [](const glm::vec3& v, float w = 0.0f) { return glm::vec4(v, w); };
-                const glm::vec4 values[9] = {four(view->position),
+                const glm::vec4 values[10] = {four(view->position),
                                              four(forward),
                                              four(right),
                                              four(up),
@@ -6288,7 +6398,9 @@ float4 ps(VS_OUT input) : SV_Target
                                              four(upward),
                                              glm::vec4(std::clamp(plane.opacity, 0.0f, 1.0f),
                                                        std::max(plane.brightness, 0.0f), plane.wraps ? 1.0f : 0.0f,
-                                                       hasFrame ? std::clamp(plane.sceneLight, 0.0f, 1.0f) : 0.0f)};
+                                                       hasFrame ? std::clamp(plane.sceneLight, 0.0f, 1.0f) : 0.0f),
+                                             frame ? glm::vec4(frame->rect[0], frame->rect[1], frame->rect[2], frame->rect[3])
+                                                   : glm::vec4(-1.0f, 0.0f, 0.0f, 0.0f)};
                 if (FAILED(context->Map(planeConstants, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
                     continue;
                 std::memcpy(mapped.pData, values, sizeof(values));
@@ -7351,7 +7463,12 @@ cbuffer Shine : register(b0)
     float3 toSun; float power;
     float3 sunColor; float zNear;
     float2 pixel; float depthMode; float spread;   // spread: pixels between the normals averaged
-    float unused0; float unused1; float unused2; float unused3;
+    uint regionCount; float baseGloss; float padding1; float padding2;
+    float4 regionRects[4];   // center and half extent, normalized to the viewport
+    float4 regionLooks[4];   // layer weight, strength, gloss, feather
+    float4 regionShapes;    // 0: rectangle, 1: ellipse, 2: four corners
+    float4 regionCornersAB[4];
+    float4 regionCornersCD[4];
 };
 Texture2D frame : register(t0);
 Texture2D<float> depthBuffer : register(t1);
@@ -7395,10 +7512,42 @@ bool normalAt(float2 uv, float d, out float3 n)
     return true;
 }
 float luma(float3 c) { return dot(c, float3(0.2126f, 0.7152f, 0.0722f)); }
+float cornerEdge(float2 p, float2 a, float2 b)
+{
+    float2 e = b - a;
+    float2 q = p - a;
+    return (e.x * q.y - e.y * q.x) * rsqrt(max(dot(e, e), 1e-10f));
+}
 float4 shine(VS_OUTPUT input) : SV_Target
 {
     float3 original = frame.SampleLevel(pointSampler, input.uv, 0).rgb;
     float3 picture = original;
+    float localStrength = strength;
+    float localGloss = baseGloss;
+    bool changedGloss = false;
+    [loop] for (uint i = 0; i < min(regionCount, 4u); ++i)
+    {
+        float4 rect = regionRects[i];
+        float4 adjustment = regionLooks[i];
+        float2 delta = input.uv - rect.xy;
+        float2 edge = abs(delta) - rect.zw;
+        float inside = -max(edge.x, edge.y);
+        if (regionShapes[i] == 1.0f)
+            inside = (1.0f - length(delta / max(rect.zw, 0.0001f.xx))) * min(rect.z, rect.w);
+        else if (regionShapes[i] == 2.0f)
+        {
+            float4 ab = regionCornersAB[i], cd = regionCornersCD[i];
+            inside = min(min(cornerEdge(input.uv, ab.xy, ab.zw), cornerEdge(input.uv, ab.zw, cd.xy)),
+                         min(cornerEdge(input.uv, cd.xy, cd.zw), cornerEdge(input.uv, cd.zw, ab.xy)));
+        }
+        float coverage = adjustment.w > 0.0f ? smoothstep(0.0f, adjustment.w, inside) : step(0.0f, inside);
+        float contribution = coverage * adjustment.x;
+        localStrength = lerp(localStrength, adjustment.y, contribution);
+        localGloss = lerp(localGloss, adjustment.z, contribution);
+        changedGloss = changedGloss || contribution > 0.0f;
+    }
+    if (localStrength <= 0.0f)
+        return float4(picture, 1.0f);
     float d = viewDepth(input.uv);
 
     if (d <= 0.0f)
@@ -7432,12 +7581,13 @@ float4 shine(VS_OUTPUT input) : SV_Target
     float3 toEye = normalize(-p);
     float3 halfway = normalize(toSun + toEye);
     float facing = saturate(dot(normal, toSun));
-    float highlight = pow(saturate(dot(normal, halfway)), power) * facing;
+    float exponent = changedGloss ? exp(lerp(log(4.0f), log(120.0f), localGloss)) : power;
+    float highlight = pow(saturate(dot(normal, halfway)), exponent) * facing;
     float level = luma(original);
     float gate = smoothstep(0.06f, 0.55f, level);
     float3 surface = saturate(original / max(level, 0.05f));
     float3 color = lerp(sunColor, surface, 0.55f);
-    float3 added = saturate(highlight * gate * strength) * color;
+    float3 added = saturate(highlight * gate * localStrength) * color;
     picture = saturate(picture);
     // (screen blended, so a bright picture isn't clipped)
     return float4(1.0f - (1.0f - picture) * (1.0f - added), 1.0f);
@@ -7459,12 +7609,16 @@ float4 shine(VS_OUTPUT input) : SV_Target
             float pixel[2];
             float depthMode;
             float spread;
-            float unused0;
-            float unused1;
-            float unused2;
-            float unused3;
+            std::uint32_t regionCount;
+            float baseGloss, padding[2];
+            glm::vec4 regionRects[Components::RegionalShine::MAX_REGIONS];
+            glm::vec4 regionLooks[Components::RegionalShine::MAX_REGIONS];
+            glm::vec4 regionShapes;
+            glm::vec4 regionCornersAB[Components::RegionalShine::MAX_REGIONS];
+            glm::vec4 regionCornersCD[Components::RegionalShine::MAX_REGIONS];
         };
-        static_assert(sizeof(ShineConstants) % 16 == 0);
+        static_assert(Components::RegionalShine::MAX_REGIONS == 4);
+        static_assert(sizeof(ShineConstants) == 384);
 
         bool MakeShine()
         {
@@ -7509,8 +7663,11 @@ float4 shine(VS_OUTPUT input) : SV_Target
 
         void DrawShine(IDXGISwapChain* swapChain)
         {
-            const auto strength = shineStrength.load();
-            if (strength <= 0.0f ||
+            const auto look = [] { std::lock_guard lock(shineMutex); return shineState; }();
+            const auto count = std::min(look.regions.count, look.regions.regions.size());
+            const bool addsShine = std::ranges::any_of(look.regions.regions.begin(),
+                look.regions.regions.begin() + count, [](const auto& region) { return region.strength > 0.0f; });
+            if ((look.strength <= 0.0f && !addsShine) ||
                 Mod::GetGameInterface()->GetGameState() != Types::GameState::InDemo)
                 return;
             const auto view = Components::Tracking::GetView();
@@ -7552,10 +7709,24 @@ float4 shine(VS_OUTPUT input) : SV_Target
             }
             constants.tanX = view->tanHalfFovX;
             constants.tanY = view->tanHalfFovY;
-            constants.strength = strength * 0.6f;
-            // (the gloss as a tightness: a broad highlight to a pin point's)
-            constants.power =
-                std::exp(glm::mix(std::log(4.0f), std::log(120.0f), std::clamp(shineGloss.load(), 0.0f, 1.0f)));
+            constants.strength = look.strength * 0.6f;
+            constants.baseGloss = look.gloss;
+            constants.power = std::exp(glm::mix(std::log(4.0f), std::log(120.0f), look.gloss));
+            constants.regionCount = static_cast<std::uint32_t>(count);
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                const auto& region = look.regions.regions[i];
+                const auto& mask = region.mask;
+                constants.regionRects[i] = {mask.center[0], mask.center[1], mask.size[0] * 0.5f, mask.size[1] * 0.5f};
+                constants.regionLooks[i] = {region.weight, region.strength * 0.6f, region.gloss, mask.feather};
+                constants.regionShapes[i] = static_cast<float>(region.shape);
+                if (region.shape == Components::RegionalShine::Shape::Quadrilateral)
+                {
+                    const auto& p = mask.corners;
+                    constants.regionCornersAB[i] = {p[0][0], p[0][1], p[1][0], p[1][1]};
+                    constants.regionCornersCD[i] = {p[2][0], p[2][1], p[3][0], p[3][1]};
+                }
+            }
             constants.zNear = std::max(zNear, 0.001f);
             constants.pixel[0] = 1.0f / width;
             constants.pixel[1] = 1.0f / height;
@@ -9908,7 +10079,34 @@ float4 ps(VS_OUTPUT input) : SV_Target
             frame.viewmodel = viewmodel;
             // the film's time, so the weather stands still when the film does and a capture has the same each time
             frame.seconds = static_cast<double>(Components::Playback::GetTimelineTick()) / 1000.0;
-            const auto constants = WeatherMath::Build(weather, camera, frame, people);
+            auto constants = WeatherMath::Build(weather, camera, frame, people);
+            const auto map = Mod::GetGameInterface()->GetDvarText("mapname").value_or("");
+            ID3D11ShaderResourceView* maskView = nullptr;
+            ID3D11ShaderResourceView* roofView = nullptr;
+            const bool onGround = weather.wetness > 0.0f || weather.puddles > 0.0f || weather.cover > 0.0f;
+            const auto roofUse = Components::WeatherRoof::Plan(onGround, weather.amount > 0.0f, weather.speed);
+            if (roofUse.bind)
+            {
+                const auto& roof = MapWeatherRoof(map);
+                if (roof.texture)
+                {
+                    roofView = roof.texture.Get();
+                    constants.roofBounds[0] = static_cast<float>(roof.originX);
+                    constants.roofBounds[1] = static_cast<float>(roof.originY);
+                    constants.roofBounds[2] = static_cast<float>(roof.width);
+                    constants.roofBounds[3] = static_cast<float>(roof.height);
+                    constants.roofScale[0] = 1.0f / static_cast<float>(roof.step);
+                    constants.roofScale[1] = roofUse.keepNonFallingParticles ? 1.0f : 0.0f;
+                }
+            }
+            if (weather.amount > 0.0f)
+            {
+                const auto& mask = MapWeatherArt(map, weather.round);
+                constants.particle[0] = static_cast<float>(mask.side);
+                maskView = mask.texture.Get();
+            }
+            if (!weather.dryZone.map.empty() && weather.dryZone.map != map)
+                constants.dryCenter[3] = 0.0f;
             if (!WriteConstants(weatherConstants, constants))
                 return;
 
@@ -9916,11 +10114,12 @@ float4 ps(VS_OUTPUT input) : SV_Target
             state.Save();
             BeginScreenTriangle(backBufferView, width, height, weatherVertexShader, weatherPixelShader);
             context->PSSetConstantBuffers(0, 1, &weatherConstants);
-            ID3D11ShaderResourceView* views[2] = {blurFrameView, depthView};
-            context->PSSetShaderResources(0, 2, views);
+            context->PSSetSamplers(1, 1, &blurSampler);
+            ID3D11ShaderResourceView* views[4] = {blurFrameView, depthView, maskView, roofView};
+            context->PSSetShaderResources(0, 4, views);
             context->Draw(3, 0);
-            ID3D11ShaderResourceView* none[2] = {};
-            context->PSSetShaderResources(0, 2, none);
+            ID3D11ShaderResourceView* none[4] = {};
+            context->PSSetShaderResources(0, 4, none);
             state.Restore();
         }
 
@@ -12115,12 +12314,12 @@ float4 shutterOut(VS_OUTPUT input) : SV_Target
         // accumulation, and the accumulation (with the frames before it, for a shutter longer than a frame) is what
         // the back buffer shows; in the editor, while the film plays, each frame blended in by how much of the
         // shutter's time it moved on
-        void DrawShutter(IDXGISwapChain* swapChain)
+        void DrawShutter(IDXGISwapChain* swapChain, bool allowPreview)
         {
             auto& captureManager = Components::CaptureManager::Get();
             const auto& shutter = captureManager.GetCaptureSettings().shutter;
             const auto role = captureManager.GetShutterRole();
-            const bool preview = !captureManager.IsCapturing() && shutter.enabled && shutter.preview &&
+            const bool preview = allowPreview && !captureManager.IsCapturing() && shutter.enabled && shutter.preview &&
                                  (Mod::GetGameInterface()->GetSupportedFeatures() & Types::Features_Shutter);
             if (!role && !preview)
             {
@@ -12252,7 +12451,7 @@ float4 shutterOut(VS_OUTPUT input) : SV_Target
             state.Restore();
         }
 
-        void DrawExternalProps(IDXGISwapChain* swapChain)
+        void DrawExternalProps(IDXGISwapChain* swapChain, Components::ImportedPropSolo::Track previewSolo)
         {
             using namespace Components;
             if (!ExternalPropRenderer::HasInstances())
@@ -12273,7 +12472,7 @@ float4 shutterOut(VS_OUTPUT input) : SV_Target
             if (externalWorldDepth && !hardwareDirectionKnown)
                 depthMode = 2;
             externalFrameDepth = ExternalPropRenderer::Draw(device, context, backBufferView, externalWorldDepth,
-                {view->position, view->axis, view->tanHalfFovX, view->tanHalfFovY, nearPlane, depthMode == 2});
+                {view->position, view->axis, view->tanHalfFovX, view->tanHalfFovY, nearPlane, depthMode == 2}, previewSolo);
         }
 
         // The frame's work, in turn: the UI made the first time, the game told of the frame, the frame captured (before
@@ -12292,11 +12491,15 @@ float4 shutterOut(VS_OUTPUT input) : SV_Target
             if (!UI::UIManager::Get().IsInitialized())
                 UI::UIManager::Get().Initialize(nullptr, gameWindow.load());
             capturedThisFrame = false;
+            const auto& capture = Components::CaptureManager::Get();
+            auto& solo = Components::ImportedPropSolo::Preview;
+            const auto previewSolo = solo.ForFrame(capture.IsCapturing() || capture.IsRestarting() ||
+                                                  capture.IsRerendering() || capture.IsHoldingStart());
             try
             {
                 if (Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo)
                     ProbeRequestedDepth();
-                DrawExternalProps(swapChain);
+                DrawExternalProps(swapChain, previewSolo);
                 // (the game's own sun flare's check, with the props in the depth)
                 UpdateGameSunProbe(swapChain);
                 // (the image planes first, as parts of the scene: the lens and the rest work on the picture with them)
@@ -12317,7 +12520,8 @@ float4 shutterOut(VS_OUTPUT input) : SV_Target
                 DrawLensRain(swapChain);
                 DrawLensDirt(swapChain);
                 DrawLens(swapChain);
-                DrawShutter(swapChain);
+                // Never seed the native shutter's preview history with filtered pixels.
+                DrawShutter(swapChain, !previewSolo);
                 DrawStreamPass(swapChain);
 #ifdef IRIS_RT
                 CaptureLightingLabFrame();
@@ -12333,6 +12537,7 @@ float4 shutterOut(VS_OUTPUT input) : SV_Target
                 // frame's other drawing goes on)
                 LogDrawFailure("Drawing the scene effects", Faults::DescribeLast());
             }
+            solo.FinishFrame(previewSolo);
             externalFrameDepth = externalWorldDepth = nullptr;
         }
 
@@ -12351,6 +12556,7 @@ float4 shutterOut(VS_OUTPUT input) : SV_Target
 #endif
                 if (Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo)
                     ProbeRequestedDepth();
+                UI::ApplyEnvironmentAtPlayhead();
                 DrawSky(swapChain);
 #ifdef IRIS_RT
                 try { DrawLightingLab(swapChain); }
@@ -12392,22 +12598,45 @@ float4 shutterOut(VS_OUTPUT input) : SV_Target
             }
         }
 
+        class ScopedGameTargets
+        {
+        public:
+            explicit ScopedGameTargets(ID3D11DeviceContext* active) : savedContext(active)
+            {
+                savedContext->AddRef();
+                savedContext->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets, &depth);
+            }
+
+            ScopedGameTargets(const ScopedGameTargets&) = delete;
+            ScopedGameTargets& operator=(const ScopedGameTargets&) = delete;
+
+            ~ScopedGameTargets()
+            {
+                // If a nested reset moved drawing to another device, the old
+                // bindings no longer belong to the renderer; just drop our refs.
+                if (context == savedContext)
+                    savedContext->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets, depth);
+                for (auto& target : targets)
+                    SafeRelease(target);
+                SafeRelease(depth);
+                SafeRelease(savedContext);
+            }
+
+        private:
+            ID3D11DeviceContext* savedContext;
+            ID3D11RenderTargetView* targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+            ID3D11DepthStencilView* depth = nullptr;
+        };
+
         void DrawUI(IDXGISwapChain* swapChain)
         {
-            if (!backBufferView && !CreateBackBufferView(swapChain))
+            if (!context || (!backBufferView && !CreateBackBufferView(swapChain)))
                 return;
-            // the game's targets back as they were after the UI, which ImGui's backend doesn't do itself
-            ID3D11RenderTargetView* gameTargets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
-            ID3D11DepthStencilView* gameDepth = nullptr;
-            context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, gameTargets, &gameDepth);
-
+            // ImGui's backend does not preserve the output merger. Keep the
+            // game's bindings and references balanced on every exit from DrawUI.
+            ScopedGameTargets restore(context);
             context->OMSetRenderTargets(1, &backBufferView, nullptr);
             UI::UIManager::Get().RunImGuiFrame();
-
-            context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, gameTargets, gameDepth);
-            for (auto& target : gameTargets)
-                SafeRelease(target);
-            SafeRelease(gameDepth);
         }
 
         // With ReShade the frame's work goes in its present: the frame taken before its effects; captured after them
@@ -12920,7 +13149,7 @@ float4 main(PS_INPUT input) : SV_Target
     void SetRetro(const Retro& retro)
     {
         retroPixelSize = std::clamp(retro.pixelSize, 1, 16);
-        retroTextures = retro.blockyTextures ? 1 + std::clamp(retro.textureDetail, 0, 6) : 0;
+        retroTextures = retro.blockyTextures ? 1 + std::clamp(retro.textureDetail, 0, 8) : 0;
     }
 
 #ifdef IRIS_RT
@@ -13378,10 +13607,10 @@ float4 main(PS_INPUT input) : SV_Target
         return taken;
     }
 
-    void SetShine(float strength, float gloss)
+    void SetShine(float strength, float gloss, const Components::RegionalShine::Packet& regions)
     {
-        shineStrength = std::max(strength, 0.0f);
-        shineGloss = std::clamp(gloss, 0.0f, 1.0f);
+        std::lock_guard lock(shineMutex);
+        shineState = {std::max(strength, 0.0f), std::clamp(gloss, 0.0f, 1.0f), regions};
     }
 
     void SetOcclusion(float strength, float radius)

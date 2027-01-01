@@ -3,6 +3,8 @@
 #include "Types/Particles.hpp"
 #include "Types/ScreenTrack.hpp"
 #include "Utilities/SceneOverrides.hpp"
+#include "Components/RegionalShine.hpp"
+#include "Types/ImageSheet.hpp"
 
 // The editor over a game that renders with Direct3D 11 (T6). Core's D3D9 module hooks the device's EndScene; a D3D11
 // game has none, so this hooks the swap chain's Present and ResizeBuffers, found through a swap chain of its own made
@@ -275,7 +277,8 @@ namespace IWXMVM::D3D11
     };
     // The shine: the sun's highlights added to every surface the depth buffer has in front of the sky (0 strength: none),
     // the gloss 0 (broad) to 1 (tight). Before the depth of field and the rest. Any thread.
-    void SetShine(float strength, float gloss);
+    void SetShine(float strength, float gloss,
+                  const Components::RegionalShine::Packet& regions = {});
     // The ambient occlusion: the dark where surfaces meet (a corner, under a prop, a foot on the floor), worked out of
     // the depth buffer and darkening the frame (0 strength: none, 1 the ordinary, up to 4); the radius, in the game's
     // units, of the space round each point it looks at. Before the shine. Any thread.
@@ -378,6 +381,8 @@ namespace IWXMVM::D3D11
         float sceneLight = 0.0f;
         // its height against what the picture's shape makes it (1: its own shape)
         float stretch = 1.0f;
+        std::optional<Types::ImageSheet::Layout> sheet;
+        unsigned sheetFrame = 0;
     };
     void SetImagePlanes(std::vector<ImagePlane> planes);
 

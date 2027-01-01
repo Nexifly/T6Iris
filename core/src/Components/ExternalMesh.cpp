@@ -195,6 +195,10 @@ namespace IWXMVM::Components::ExternalMesh
 
     Mesh Load(const std::filesystem::path& objPath)
     {
+        const auto filename = objPath.filename();
+        if (objPath.parent_path().filename() == L"__iris_builtin_v1" &&
+            (filename == L"tree.obj" || filename == L"ivy.obj" || filename == L"brush.obj"))
+            throw std::runtime_error("Relink this legacy prop to an imported model.");
         auto extension = objPath.extension().wstring();
         std::transform(extension.begin(), extension.end(), extension.begin(), [](wchar_t c) { return std::towlower(c); });
         if (extension == L".semodel") return SEModel::Load(objPath);
@@ -227,13 +231,40 @@ namespace IWXMVM::Components::ExternalMesh
                 if (!RegularFile(material.diffuseTexture))
                     result.warnings.push_back("Missing diffuse texture: " + Utf8(material.diffuseTexture));
             }
+            if (!sourceMaterial.normal_texname.empty())
+            {
+                // The prop shader takes one UV set. Never silently sample a normal map at the diffuse map's unrelated placement.
+                const auto& a = sourceMaterial.diffuse_texopt;
+                const auto& b = sourceMaterial.normal_texopt;
+                const bool compatibleUV = sourceMaterial.diffuse_texname.empty() ||
+                    (a.scale[0] == b.scale[0] && a.scale[1] == b.scale[1] &&
+                     a.origin_offset[0] == b.origin_offset[0] && a.origin_offset[1] == b.origin_offset[1]);
+                const auto ref = AssetPath(Unquote(Trim(sourceMaterial.normal_texname)));
+                if (ref.empty() || ref.has_root_name() || ref.has_root_directory())
+                    result.warnings.push_back("Use a relative normal texture path for material: " + material.name);
+                else if (!compatibleUV)
+                    result.warnings.push_back("Normal texture uses a different UV transform; using geometry normals: " + material.name);
+                else
+                {
+                    material.normalTexture = (libraries.materialFolders.at(i) / ref).lexically_normal();
+                    if (!RegularFile(material.normalTexture))
+                        result.warnings.push_back("Missing normal texture: " + Utf8(material.normalTexture));
+                }
+            }
             result.materials.push_back(std::move(material));
         }
 
-        // Exporters commonly supply every corner normal. In that case no adjacency cache is needed.
-        const bool generateSmooth = std::any_of(shapes.begin(), shapes.end(), [](const auto& shape) {
-            return std::any_of(shape.mesh.indices.begin(), shape.mesh.indices.end(),
-                [](const auto& index) { return index.normal_index < 0; });
+        // An indexed but zero-length OBJ normal is also missing. Only allocate the shared-normal
+        // cache when some corner needs it; valid authored corner normals always take precedence.
+        const auto needsNormal = [&](const auto& index) {
+            if (index.normal_index < 0) return true;
+            const auto id = static_cast<std::size_t>(index.normal_index);
+            if (id >= attrib.normals.size() / 3) return false; // reported by Vector3 when this face is read
+            const auto first = id * 3;
+            return attrib.normals[first] == 0 && attrib.normals[first + 1] == 0 && attrib.normals[first + 2] == 0;
+        };
+        const bool generateSmooth = std::any_of(shapes.begin(), shapes.end(), [&](const auto& shape) {
+            return std::any_of(shape.mesh.indices.begin(), shape.mesh.indices.end(), needsNormal);
         });
         std::unordered_map<std::uint64_t, glm::dvec3> normals;
         std::vector<PendingNormal> pending;
@@ -296,7 +327,9 @@ namespace IWXMVM::Components::ExternalMesh
                         float u = Finite(attrib.texcoords[id * 2]), v = Finite(attrib.texcoords[id * 2 + 1]);
                         if (materialId >= 0)
                         {
-                            const auto& options = materials[materialId].diffuse_texopt;
+                            const auto& m = materials[materialId];
+                            const auto& options = m.diffuse_texname.empty() && !result.materials[material].normalTexture.empty()
+                                ? m.normal_texopt : m.diffuse_texopt;
                             u = Finite(u * options.scale[0] + options.origin_offset[0]);
                             v = Finite(v * options.scale[1] + options.origin_offset[1]);
                         }

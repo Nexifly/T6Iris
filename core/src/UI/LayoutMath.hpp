@@ -28,6 +28,7 @@ namespace IWXMVM::UI::LayoutMath
         float timeline = DEFAULT_TIMELINE;                      // the timeline's height with the graph closed
         float timelineWithGraph = DEFAULT_TIMELINE_WITH_GRAPH;  // and with it open
 
+        bool vegasTimeline = false;
         bool operator==(const Sizes&) const = default;
     };
 

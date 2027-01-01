@@ -138,7 +138,28 @@ namespace IWXMVM::T6::CampaignModels
             std::uint8_t streaming = 0;
             std::uint32_t format = 0;
             std::uint16_t width = 0, height = 0;
+            std::vector<std::vector<std::uint8_t>> embeddedMips;  // largest to smallest, foreign packs only
+            std::uint8_t uploadedMipCount = 0;
         };
+        constexpr std::size_t EMBEDDED_IMAGE_LIMIT = 24u * 1024 * 1024;
+        constexpr std::size_t EMBEDDED_TOTAL_LIMIT = 128u * 1024 * 1024;
+        std::size_t retainedEmbeddedBytes = 0;
+
+        unsigned EmbeddedBlockBytes(std::uint32_t format)
+        {
+            switch (format)
+            {
+                case DXGI_FORMAT_BC1_UNORM: return 8;
+                case DXGI_FORMAT_BC2_UNORM:
+                case DXGI_FORMAT_BC3_UNORM: return 16;
+                default: return 0;
+            }
+        }
+
+        unsigned EmbeddedPitch(unsigned dimension, unsigned mip, unsigned blockBytes)
+        {
+            return (std::max(1u, dimension >> mip) + 3) / 4 * blockBytes;
+        }
 
         // (what the pack's material says that this build doesn't use is skipped, as WriteMaterial writes it)
         bool ReadMaterial(Reader& reader, PackedMaterial& material)
@@ -185,10 +206,31 @@ namespace IWXMVM::T6::CampaignModels
             image.height = reader.Get<std::uint16_t>();
             if (reader.Get<std::uint8_t>())
             {
-                // (pixels the tool had: not used, T6iris reads sp.ipak itself)
                 const auto mips = reader.Get<std::uint8_t>();
+                const auto blockBytes = EmbeddedBlockBytes(image.format);
+                unsigned maxMips = 0;
+                for (unsigned dimension = std::max<unsigned>(image.width, image.height); dimension; dimension >>= 1)
+                    ++maxMips;
+                bool embedded = image.name.starts_with("iris_") && blockBytes && image.width && image.height &&
+                                image.width <= 4096 && image.height <= 4096 && mips && mips <= maxMips;
+                std::size_t total = 0;
                 for (unsigned m = 0; m < mips && reader.ok; ++m)
-                    reader.Take(reader.Get<std::uint32_t>());
+                {
+                    const auto size = reader.Get<std::uint32_t>();
+                    const auto* bytes = reader.Take(size);
+                    if (!embedded || !bytes)
+                        continue;
+                    const auto expected = EmbeddedPitch(image.width, m, blockBytes) *
+                                          EmbeddedPitch(image.height, m, 1);
+                    if (size != expected || size > EMBEDDED_IMAGE_LIMIT - total)
+                    {
+                        image.embeddedMips.clear();
+                        embedded = false;
+                        continue;
+                    }
+                    image.embeddedMips.emplace_back(bytes, bytes + size);
+                    total += size;
+                }
             }
             return reader.ok;
         }
@@ -728,6 +770,16 @@ namespace IWXMVM::T6::CampaignModels
         std::ifstream stream(file, std::ios::binary);
         if (!stream)
             return std::format("{} isn't in the game's folder", file.filename().string());
+        const auto leaf = file.filename().string();
+        if (leaf == "T6iris-cod4-characters.bin" || leaf == "T6iris-mw2-characters.bin" ||
+            leaf == "T6iris-mw3-characters.bin" || leaf == "T6iris-bo1-characters.bin" ||
+            leaf == "T6iris-bo1-mp-characters.bin" || leaf == "T6iris-bo1-zombies-characters.bin" ||
+            (leaf.starts_with("T6iris-") && leaf.ends_with(".bin") && leaf.find("-characters.part") != std::string::npos))
+        {
+            std::error_code error;
+            if (std::filesystem::file_size(file, error) > EMBEDDED_TOTAL_LIMIT || error)
+                return std::format("{} exceeds the optional model pack size limit or could not be read", leaf);
+        }
         std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
         if (bytes.size() < 12 || std::memcmp(bytes.data(), "IRISXM01", 8) != 0)
             return std::format("{} isn't a model pack", file.filename().string());
@@ -771,8 +823,21 @@ namespace IWXMVM::T6::CampaignModels
                     records.push_back(std::move(record));
                     for (const auto& material : materials)
                         packMaterials.try_emplace(material.name, material);
-                    for (const auto& image : images)
-                        packImages.try_emplace(image.name, image);
+                    for (auto& image : images)
+                    {
+                        const auto key = image.name;
+                        if (packImages.contains(key))
+                            continue;
+                        std::size_t bytes = 0;
+                        for (const auto& mip : image.embeddedMips)
+                            bytes += mip.size();
+                        if (bytes > EMBEDDED_TOTAL_LIMIT - retainedEmbeddedBytes)
+                            image.embeddedMips.clear();
+                        else
+                            retainedEmbeddedBytes += bytes;
+                        packImages.try_emplace(key, std::move(image));
+                    }
+                    images.clear();
                     ++made;
                 }
             }
@@ -919,6 +984,55 @@ namespace IWXMVM::T6::CampaignModels
             return note;
         }
 
+        ID3D11ShaderResourceView* MakeTextureView(ID3D11Device* device, const PackedImage& image,
+                                                  const std::vector<D3D11_SUBRESOURCE_DATA>& data,
+                                                  std::string& why, bool srgb)
+        {
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = image.width;
+            desc.Height = image.height;
+            desc.MipLevels = static_cast<UINT>(data.size());
+            desc.ArraySize = 1;
+            desc.Format = static_cast<DXGI_FORMAT>(srgb ? SrgbTwin(image.format) : image.format);
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_IMMUTABLE;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            ID3D11Texture2D* texture = nullptr;
+            if (FAILED(device->CreateTexture2D(&desc, data.data(), &texture)) || !texture)
+            {
+                why = "Direct3D wouldn't make the texture";
+                return nullptr;
+            }
+            ID3D11ShaderResourceView* view = nullptr;
+            const auto result = device->CreateShaderResourceView(texture, nullptr, &view);
+            texture->Release();
+            if (FAILED(result) || !view)
+            {
+                why = "Direct3D wouldn't make its view";
+                return nullptr;
+            }
+            return view;
+        }
+
+        ID3D11ShaderResourceView* MakeEmbeddedTexture(ID3D11Device* device, const PackedImage& image,
+                                                     std::string& why, bool srgb)
+        {
+            const auto blockBytes = EmbeddedBlockBytes(image.format);
+            if (image.embeddedMips.empty() || !blockBytes)
+            {
+                why = "no valid embedded BC1/BC2/BC3 mips";
+                return nullptr;
+            }
+            std::vector<D3D11_SUBRESOURCE_DATA> data(image.embeddedMips.size());
+            for (unsigned mip = 0; mip < data.size(); ++mip)
+            {
+                data[mip].pSysMem = image.embeddedMips[mip].data();
+                data[mip].SysMemPitch = EmbeddedPitch(image.width, mip, blockBytes);
+                data[mip].SysMemSlicePitch = static_cast<UINT>(image.embeddedMips[mip].size());
+            }
+            return MakeTextureView(device, image, data, why, srgb);
+        }
+
         // An image's .iwi (version 27: "IWi" 27, then a header 64 bytes in all, then its mips from the smallest up) as a
         // Direct3D texture; null with the reason. The formats are DXGI's, as the game's own images have: block
         // compressed (71 BC1, 74 BC2, 77 BC3, 83 BC5) and the plain ones the characters' images use. srgb: the sRGB
@@ -975,30 +1089,7 @@ namespace IWXMVM::T6::CampaignModels
                 data[m].SysMemPitch = static_cast<UINT>(pitchOf(std::max(1u, static_cast<unsigned>(image.width) >> m)));
                 cursor += sizeOf(m);
             }
-            D3D11_TEXTURE2D_DESC desc{};
-            desc.Width = image.width;
-            desc.Height = image.height;
-            desc.MipLevels = count;
-            desc.ArraySize = 1;
-            desc.Format = static_cast<DXGI_FORMAT>(srgb ? SrgbTwin(image.format) : image.format);
-            desc.SampleDesc.Count = 1;
-            desc.Usage = D3D11_USAGE_IMMUTABLE;
-            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            ID3D11Texture2D* texture = nullptr;
-            if (FAILED(device->CreateTexture2D(&desc, data.data(), &texture)) || !texture)
-            {
-                why = "Direct3D wouldn't make the texture";
-                return nullptr;
-            }
-            ID3D11ShaderResourceView* view = nullptr;
-            const auto result = device->CreateShaderResourceView(texture, nullptr, &view);
-            texture->Release();
-            if (FAILED(result) || !view)
-            {
-                why = "Direct3D wouldn't make its view";
-                return nullptr;
-            }
-            return view;
+            return MakeTextureView(device, image, data, why, srgb);
         }
 
         // Material (0x70): info.name +0, textureCount +0x54, techniqueSet +0x5C, textureTable +0x60 (MaterialTextureDef,
@@ -1121,7 +1212,7 @@ namespace IWXMVM::T6::CampaignModels
                     Store<void*>(image, 0, view->second);
                     Store(image, 0x14, packedImage->second.width);
                     Store(image, 0x16, packedImage->second.height);
-                    Store<std::uint8_t>(image, 0x1A, 0);  // levelCount: the pack's pyramid's
+                    Store<std::uint8_t>(image, 0x1A, packedImage->second.uploadedMipCount);
                     Store<std::uint8_t>(image, 0x1B, 0);  // not streamed: it's all there
                     Store<void*>(image, 0x20, nullptr);
                     Store<std::uint8_t>(image, 0x3C, 0);
@@ -1302,8 +1393,38 @@ namespace IWXMVM::T6::CampaignModels
             }
         }
 
+        struct SurfaceNameSource
+        {
+            void* const* place;
+            const std::uint8_t* image;  // only set from a real material image entry
+            std::string_view ownedName;  // in-place override name, owned by inPlaceSlots under builtMutex
+        };
+
+        template <class ReadImageName>
+        std::string SurfaceSlotLabelText(const std::vector<std::pair<std::uint32_t, void* const*>>& slots,
+                                         const std::vector<SurfaceNameSource>& names, ReadImageName readImageName)
+        {
+            std::string text;
+            for (const auto& [hash, place] : slots)
+            {
+                // A binding place identifies a renderer view cell, not necessarily a GfxImage.
+                // Prefer the last witness (an override replaces a native cell name).
+                // Missing provenance never triggers a native read.
+                const auto found = std::find_if(names.rbegin(), names.rend(),
+                    [&](const auto& namesAt) { return namesAt.place == place; });
+                if (found == names.rend())
+                    text += std::format(" {:08x}=?", hash);
+                else if (found->image)
+                    text += std::format(" {:08x}={}", hash, readImageName(found->image));
+                else
+                    text += std::format(" {:08x}={}", hash, found->ownedName.empty() ? "?" : found->ownedName);
+            }
+            return text;
+        }
+
         // Where each of a material's pictures keeps its view (the image's first field), by the sampler's name hash
-        void MaterialPlaces(const std::uint8_t* material, std::vector<std::pair<std::uint32_t, void* const*>>& out)
+        void MaterialPlaces(const std::uint8_t* material, std::vector<std::pair<std::uint32_t, void* const*>>& out,
+                            std::vector<SurfaceNameSource>& names)
         {
             if (!material || IsBadReadPtr(material, 0x70))
                 return;
@@ -1317,7 +1438,11 @@ namespace IWXMVM::T6::CampaignModels
                 std::memcpy(&hash, table + 16u * slot, 4);
                 const auto* image = *reinterpret_cast<const std::uint8_t* const*>(table + 16u * slot + 12);
                 if (image && !IsBadReadPtr(image, 0x50))
-                    out.emplace_back(hash, reinterpret_cast<void* const*>(image));
+                {
+                    const auto place = reinterpret_cast<void* const*>(image);
+                    out.emplace_back(hash, place);
+                    names.push_back({place, image, {}});
+                }
             }
         }
 
@@ -1358,7 +1483,8 @@ namespace IWXMVM::T6::CampaignModels
                     entry.indexBuffer = indexBuffer;
                     entry.indexCount = 3u * triangles;
                     entry.tag = static_cast<std::uint32_t>(labels.size());
-                    MaterialPlaces(given->second, entry.own);
+                    std::vector<SurfaceNameSource> names;
+                    MaterialPlaces(given->second, entry.own, names);
                     // (a material made in place is the donor with the pictures of the hair that came last: this
                     // surface's own are those its material put in the donor's slots)
                     if (const auto slots = inPlaceSlots.find(record.materials[s]); slots != inPlaceSlots.end())
@@ -1372,6 +1498,8 @@ namespace IWXMVM::T6::CampaignModels
                                 same->second = &place->second;
                             else
                                 entry.own.emplace_back(hash, &place->second);
+                            // This cell stores only a view pointer; don't pass it to the native image name reader.
+                            names.push_back({&place->second, nullptr, imageName});
                         }
                     std::ranges::sort(entry.own);
                     family(given->second);
@@ -1382,9 +1510,7 @@ namespace IWXMVM::T6::CampaignModels
                         if (const auto* text = *reinterpret_cast<const char* const*>(donor->second); text)
                             donorName = text;
                     }
-                    std::string ownNames;
-                    for (const auto& [hash, place] : entry.own)
-                        ownNames += std::format(" {:08x}={}", hash, ImageNameOf(reinterpret_cast<const std::uint8_t*>(place)));
+                    const auto ownNames = SurfaceSlotLabelText(entry.own, names, ImageNameOf);
                     surfaces.push_back(std::move(entry));
                     labels.push_back({record.name, static_cast<unsigned>(s), record.materials[s], donorName, ownNames});
                 }
@@ -1456,7 +1582,7 @@ namespace IWXMVM::T6::CampaignModels
         D3D11::SetSurfaceViews({}, {});
     }
 
-    std::string GiveTextures(const Donors& donors, const std::filesystem::path& zoneFolder)
+    std::string GiveTextures(const Donors& donors, const std::filesystem::path& zoneFolder, bool dumpImages)
     {
         const auto device = D3D11::GetDevice();
         if (!device)
@@ -1482,9 +1608,11 @@ namespace IWXMVM::T6::CampaignModels
             if (archive->Open(file))
                 archives.emplace_back(file.filename().string(), std::move(archive));
         }
-        if (archives.empty())
-            return std::format("no archive this reads in {}", zoneFolder.string());
         std::lock_guard lock(builtMutex);
+        if (archives.empty() && std::ranges::none_of(packImages, [](const auto& entry) {
+                return !entry.second.embeddedMips.empty() || entry.second.uploadedMipCount;
+            }))
+            return std::format("no archive this reads in {}", zoneFolder.string());
         if (records.empty())
             return "no campaign model is built yet";
         if (!crownNormal)
@@ -1551,6 +1679,39 @@ namespace IWXMVM::T6::CampaignModels
         {
             if (textures.contains(name))
                 continue;
+            int votes = 0, views = 0;
+            for (const auto hash : imageSlots[name])
+                if (const auto gamma = slotGamma.find(hash); gamma != slotGamma.end())
+                {
+                    ++views;
+                    votes += gamma->second;
+                }
+            if (name.starts_with("iris_"))
+            {
+                const bool srgb = votes > 0 && SrgbTwin(image.format) != image.format;
+                std::string why;
+                const auto view = MakeEmbeddedTexture(device, image, why, srgb);
+                if (!view)
+                {
+                    ++failed;
+                    LOG_INFO("T6: optional character image {} ({}x{}, DXGI {}): {}", name, image.width,
+                             image.height, image.format, why);
+                    continue;
+                }
+                textures[name] = view;
+                ++fromArchive["embedded"];
+                ++made;
+                if (srgb)
+                    ++srgbMade;
+                image.uploadedMipCount = static_cast<std::uint8_t>(image.embeddedMips.size());
+                LOG_INFO("T6: optional character image {} uploaded ({}x{}, DXGI {}, {} mips)", name, image.width,
+                         image.height, image.format, image.embeddedMips.size());
+                // The immutable view is retained across replay transitions; its CPU blocks are no longer needed.
+                for (const auto& mip : image.embeddedMips)
+                    retainedEmbeddedBytes -= mip.size();
+                image.embeddedMips.clear();
+                continue;
+            }
             if (image.hash == 0 && image.dataHash == 0)
                 continue;  // (the default image the pack's eye material had: the game's stays)
             std::vector<std::uint8_t> file;
@@ -1569,7 +1730,7 @@ namespace IWXMVM::T6::CampaignModels
             }
             // (the eyes' images, as the archive has them, next to the archives' folder for a look: the eyes come out wrong)
             // (not the zombies' pictures, which have nothing to look at)
-            if (!name.starts_with("c_zom_") &&
+            if (dumpImages && !name.starts_with("c_zom_") &&
                 (name.find("eye") != std::string::npos || name.find("hair") != std::string::npos ||
                  name.find("snow_c") != std::string::npos || name.find("head_c") != std::string::npos ||
                  name.find("shoes_1_c") != std::string::npos || name.find("shoes_2_c") != std::string::npos ||
@@ -1593,13 +1754,6 @@ namespace IWXMVM::T6::CampaignModels
             // what the file says of itself (its size, its sizes, and whether it is marked as sRGB: bit 30 of the word at 12)
             const auto note = CheckHeader(image, file);
             const bool marked = file.size() >= 16 && (file[15] & 0x40) != 0;
-            int votes = 0, views = 0;
-            for (const auto hash : imageSlots[name])
-                if (const auto gamma = slotGamma.find(hash); gamma != slotGamma.end())
-                {
-                    ++views;
-                    votes += gamma->second;
-                }
             // (the game's views for the sampler say how; where none could be read, the picture's own mark does)
             const bool srgb = (views ? votes > 0 : marked) && SrgbTwin(image.format) != image.format;
             std::string why;

@@ -3,6 +3,7 @@
 #include "Types/AnimationPose.hpp"
 
 #include <span>
+#include "FaceChannelLogic.hpp"
 
 namespace IWXMVM::PoseLogic
 {
@@ -108,8 +109,6 @@ namespace IWXMVM::PoseLogic
     // the bones of a dog's rig and of a face, by the start of their names
     inline constexpr std::array<std::string_view, 4> DOG_BONES = {"j_tail", "j_hip_base_", "j_shoulder_base_",
                                                                   "j_pelvis"};
-    inline constexpr std::array<std::string_view, 14> FACE_BONES = {
-        "j_brow",  "j_cheek", "j_eye",   "j_jaw",    "j_levator", "j_lip",     "j_mouth",
-        "j_nose",  "j_chin",  "j_tongue", "j_teeth", "tag_eye",   "j_forehead", "j_bridge"};
+    inline constexpr auto& FACE_BONES = FaceChannelLogic::Prefixes;
     bool StartsWithAny(std::string_view bone, std::span<const std::string_view> prefixes);
 }  // namespace IWXMVM::PoseLogic

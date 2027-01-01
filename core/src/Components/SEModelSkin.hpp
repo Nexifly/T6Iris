@@ -3,6 +3,8 @@
 #include <span>
 #include <stdexcept>
 #include <cmath>
+#include <string_view>
+#include <unordered_map>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 
@@ -23,7 +25,11 @@ namespace IWXMVM::Components::ExternalMesh::Skin
     {
         std::vector<unsigned> order;
         std::vector<int> parents;
+        std::vector<bool> uniqueTrackName; // Retarget by name only when it identifies one target bone.
         std::vector<glm::mat4> restLocal, inverseBind;
+        // Calibrated animation is defined for rigid bones in common model space only.
+        struct RestFrame { glm::vec3 position; glm::quat rotation; bool rigid; };
+        std::vector<RestFrame> worldRest;
     };
 
     inline Rig Prepare(const std::vector<Bone>& bones)
@@ -31,7 +37,19 @@ namespace IWXMVM::Components::ExternalMesh::Skin
         Rig rig;
         const auto n = bones.size();
         rig.parents.resize(n);
+        rig.uniqueTrackName.assign(n, false);
+        // Resolve once per imported rig, not once per animation sample.
+        std::unordered_map<std::string_view, std::size_t> firstByName;
+        firstByName.reserve(n);
+        for (std::size_t j = 0; j < n; ++j)
+        {
+            if (bones[j].name.empty()) continue;
+            const auto [first, inserted] = firstByName.emplace(bones[j].name, j);
+            rig.uniqueTrackName[j] = inserted;
+            if (!inserted) rig.uniqueTrackName[first->second] = false;
+        }
         rig.restLocal.resize(n);
+        rig.worldRest.resize(n);
         rig.inverseBind.resize(n);
         std::vector<glm::mat4> global(n);
         std::vector<unsigned char> state(n);
@@ -67,6 +85,15 @@ namespace IWXMVM::Components::ExternalMesh::Skin
                 const float determinant = glm::determinant(glm::mat3(global[j]));
                 if (!std::isfinite(determinant) || std::abs(determinant) < 1e-12f)
                     throw std::runtime_error("SEModel bind transform is singular.");
+                const glm::mat3 axes(global[j]);
+                constexpr float eps = 5.e-4f;
+                const bool rigid = (b.parent < 0 || rig.worldRest[b.parent].rigid) &&
+                    std::abs(determinant - 1.f) < eps &&
+                    std::abs(glm::dot(axes[0], axes[0]) - 1.f) < eps && std::abs(glm::dot(axes[1], axes[1]) - 1.f) < eps &&
+                    std::abs(glm::dot(axes[2], axes[2]) - 1.f) < eps &&
+                    std::abs(glm::dot(axes[0], axes[1])) < eps && std::abs(glm::dot(axes[0], axes[2])) < eps &&
+                    std::abs(glm::dot(axes[1], axes[2])) < eps;
+                rig.worldRest[j] = {glm::vec3(global[j][3]), rigid ? glm::normalize(glm::quat_cast(axes)) : glm::quat(1,0,0,0), rigid};
                 rig.inverseBind[j] = glm::inverse(global[j]);
                 rig.order.push_back(j);
                 state[j] = 2;

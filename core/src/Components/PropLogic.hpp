@@ -17,12 +17,48 @@ namespace IWXMVM::Components::PropLogic
 {
     // The values keys can change over time, each a property of its own per prop (Components::RuntimeProperties): where
     // it stands, and its turn (pitch, yaw, roll)
+    // A selected stock object keeps its native draw until an edit changes this pose.
+    inline bool NeedsStockReplacement(const Types::Actor& actor)
+    {
+        const auto& prop = *actor.placedProp;
+        if (!prop.replacesMapProp)
+            return true;
+        const auto& source = *prop.replacesMapProp;
+        if (actor.hidden || prop.model != source.model || prop.IsImage() || !prop.externalObj.empty() ||
+            actor.position != source.position)
+            return true;
+        if (!source.originalPose)
+            return true;
+        const auto& pose = *source.originalPose;
+        return glm::vec3(prop.pitch, actor.yaw, prop.roll) != pose.angles || prop.scale != pose.scale;
+    }
+
     enum class Channel
     {
         Position,
         Turn,
+        ImageOpacity,
+        PositionX,
+        PositionY,
+        PositionZ,
     };
-    inline constexpr std::array<Channel, 2> ALL_CHANNELS = {Channel::Position, Channel::Turn};
+    inline constexpr std::array TRANSFORM_CHANNELS{Channel::Position, Channel::Turn};
+    inline constexpr std::array POSITION_AXES{Channel::PositionX, Channel::PositionY, Channel::PositionZ};
+    inline constexpr std::array ALL_CHANNELS{Channel::Position, Channel::Turn, Channel::ImageOpacity,
+                                              Channel::PositionX, Channel::PositionY, Channel::PositionZ};
+
+    inline std::optional<int> PositionAxis(Channel channel)
+    {
+        if (channel < Channel::PositionX || channel > Channel::PositionZ) return {};
+        return static_cast<int>(channel) - static_cast<int>(Channel::PositionX);
+    }
+
+    inline bool Applies(const Types::ActorPlacedProp& prop, Channel channel)
+    {
+        if (channel == Channel::Position) return !prop.UsesSeparatePosition();
+        if (PositionAxis(channel)) return prop.UsesSeparatePosition();
+        return channel != Channel::ImageOpacity || prop.IsImage();
+    }
 
     // A property's id stays with the prop's: "prop/<id>/position"
     std::string GetPropertyId(std::uint32_t prop, Channel channel);
@@ -42,9 +78,19 @@ namespace IWXMVM::Components::PropLogic
 
     // A prop's keys, by channel
     using Keys = std::array<std::vector<Types::Keyframe>, ALL_CHANNELS.size()>;
+    // World origin only, for both scene drawing and camera aim, at an authored timeline tick.
+    glm::vec3 EvaluatePosition(glm::vec3 base, bool separate, const Keys& keys, double tick);
     // The actor with its prop's place as its keys have it at a tick. A turn goes the short way between two keys: each
     // key's angles are taken as those nearest the key's before it, so a yaw of 170 to -170 turns 20 degrees.
     Types::Actor ApplyKeys(Types::Actor actor, const Keys& keys, double tick);
+    using AxisSamples = std::array<std::vector<float>, 3>;
+    AxisSamples PreparePositionSamples(const Keys& keys);
+    glm::vec3 EvaluateSeparatePosition(glm::vec3 base, const Keys& keys, double tick,
+                                       const AxisSamples* prepared = nullptr);
+    // Bakes a swing around a vertical world-space hinge into the existing Position and Turn tracks.
+    Keys MakeHingeSwing(const Types::Actor& pose, glm::vec2 hinge, float degrees, std::uint32_t start,
+                       std::uint32_t end, const Types::KeyframeableProperty& position,
+                       const Types::KeyframeableProperty& turn);
     // The turn's keys with each angle nearest the one before it, as they turn
     std::vector<Types::Keyframe> UnwrapTurn(std::vector<Types::Keyframe> keys);
     // A turn as a key at a tick takes it (a change keys it there): its angles nearest the key before the tick, or the

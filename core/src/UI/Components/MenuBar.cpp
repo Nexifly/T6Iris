@@ -1,5 +1,6 @@
 #include "StdInclude.hpp"
 #include "MenuBar.hpp"
+#include "WorkspacePicker.hpp"
 
 #include "Version.hpp"
 #include "Mod.hpp"
@@ -11,15 +12,136 @@
 #include "UI/TimelineMath.hpp"
 #include "UI/Toasts.hpp"
 #include "Components/Actors.hpp"
+#include "Components/Playback.hpp"
 #include "Components/CaptureManager.hpp"
 #include "Components/DemoFile.hpp"
 #include "Components/KeyframeSerializer.hpp"
+#include "Components/CurrentSessionDiagnostics.hpp"
 #include "Components/UndoHistory.hpp"
 #include "Configuration/Configuration.hpp"
 #include "Configuration/PreferencesConfiguration.hpp"
+#include <ctime>
 
 namespace IWXMVM::UI
 {
+    namespace Session = Components::SessionDiagnostics;
+    namespace
+    {
+        bool showSessionDiagnostics = false;
+
+        std::string SaveTime(std::optional<std::chrono::system_clock::time_point> when)
+        {
+            if (!when) return "Not written in this session";
+            const auto raw = std::chrono::system_clock::to_time_t(*when);
+            std::tm utc{};
+            if (gmtime_s(&utc, &raw) != 0) return "Time unavailable";
+            char formatted[32]{};
+            if (!std::strftime(formatted, sizeof(formatted), "%Y-%m-%d %H:%M:%S UTC", &utc))
+                return "Time unavailable";
+            return formatted;
+        }
+
+        const char* AssetLabel(Session::Asset kind)
+        {
+            switch (kind)
+            {
+                case Session::Asset::Dds: return "Texture";
+                case Session::Asset::Prop: return "Local prop/image";
+                case Session::Asset::Clip: return "Clip";
+                case Session::Asset::NativeProp: return "Map model";
+            }
+            return "Asset";
+        }
+
+        void DrawSessionDiagnostics()
+        {
+            if (!showSessionDiagnostics) return;
+            ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 36, ImGui::GetFontSize() * 27),
+                                     ImGuiCond_FirstUseEver);
+            if (!ImGui::Begin("Session diagnostics", &showSessionDiagnostics))
+            {
+                ImGui::End();
+                return;
+            }
+            const auto game = Mod::GetGameInterface();
+            const auto state = game->GetGameState();
+            const auto replay = state == Types::GameState::InDemo;
+            const auto activeMap = state == Types::GameState::MainMenu ? std::nullopt : game->GetDvarText("mapname");
+            const auto map = activeMap && !activeMap->empty() ? Session::Leaf(*activeMap) : "Not identified";
+            const auto info = replay ? game->GetDemoInfo() : Types::DemoInfo{};
+            const auto title = !info.name.empty() ? Session::Leaf(info.name) : "No replay identified";
+            auto panel = Session::ledger.Read(Session::CurrentKey(*game));
+            std::string report;
+            const auto row = [&](std::string_view label, std::string_view value) {
+                const auto line = std::format("{}: {}", label, value);
+                ImGui::TextWrapped("%s", line.c_str());
+                report += line + '\n';
+            };
+
+            row("Current session", Types::ToString(state));
+            row("Map", map);
+            row("Replay", title);
+            if (replay)
+                row("Replay file", info.path.empty() ? "Still resolving" : Session::Leaf(info.path));
+            if (replay && (info.path.empty() || !activeMap || activeMap->empty()))
+                ImGui::TextDisabled("Replay identity is provisional while file or map metadata resolves.");
+            ImGui::SeparatorText("Available in this session");
+            row("Replay timeline", replay
+                ? (info.endTick > 0 ? "Replay bounds available" : "Waiting for replay bounds")
+                : "Load a replay");
+            const bool supportsActors = (game->GetSupportedFeatures() & Types::Features_Actors) != 0;
+            row("Replay scene editing", !supportsActors ? "Not supported by this game"
+                : !replay ? "Available in a replay"
+                : panel.findings ? "Scene preflight available" : "Waiting for scene inspection");
+            row("Private-match bot controls", state == Types::GameState::InGame && game->CanSpawnPrivateMatchBots()
+                ? "Supported in this local match" : "Not available in the current session");
+
+            ImGui::SeparatorText("Last local save");
+            if (replay)
+            {
+                row("Timeline, cameras, markers and project FX", SaveTime(panel.lastSaved[0]));
+                row("Scene, actors, props, player looks and world materials", SaveTime(panel.lastSaved[1]));
+                ImGui::TextDisabled("Confirmed local writes only; no claim the film embeds them.");
+            }
+            else
+                ImGui::TextDisabled("Load a replay to see save receipts.");
+
+            ImGui::SeparatorText("Scene asset preflight");
+            const auto& capture = Components::CaptureManager::Get();
+            ImGui::BeginDisabled(!replay || !supportsActors || !Components::Playback::IsPaused() ||
+                                 capture.IsCapturing() || capture.IsRestarting());
+            if (ImGui::SmallButton("Check current scene"))
+            {
+                if (Components::Actors::RefreshSceneAssetSummary())
+                    panel = Session::ledger.Read(Session::CurrentKey(*game));
+                else
+                    Toasts::Show("Wait for the paused scene to finish loading, then check again.");
+            }
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("Pause to recheck the scene's references without editing or saving it.");
+            if (!panel.findings)
+                ImGui::TextDisabled("No scene preflight recorded for this replay.");
+            else
+            {
+                if (panel.findings->list.empty() && !panel.findings->incomplete)
+                    row("Scene", "No unresolved references found by preflight");
+                for (const auto status : {Session::FindingStatus::Missing, Session::FindingStatus::Unchecked})
+                    for (const auto& finding : panel.findings->list)
+                        if (finding.status == status)
+                            row(std::format("{} {}", status == Session::FindingStatus::Missing ? "Missing" : "Not verified",
+                                            AssetLabel(finding.kind)), finding.name);
+                if (panel.findings->incomplete)
+                    row("Coverage", "Some references or results exceeded the preflight limit.");
+                if (!panel.findings->list.empty())
+                    ImGui::TextDisabled("Catalog gaps and uncheckable paths are not confirmed missing.");
+            }
+            if (ImGui::Button("Copy redacted report"))
+                ImGui::SetClipboardText(report.c_str());
+            ImGui::SetItemTooltip("Uses asset filenames only. No local directories are copied.");
+            ImGui::End();
+        }
+    }
+
     void MenuBar::Initialize()
     {
         SetPosition(0, 0);
@@ -54,10 +176,17 @@ namespace IWXMVM::UI
             },
             .run =
                 [] {
-                    // keys wait half a second after a change before they are written (KeyframeSerializer), actors are
-                    // written at once
-                    Components::KeyframeSerializer::WriteRecentIfChanged(true);
-                    Toasts::Show("Saved");
+                    // Flush both stores now. A write failure isn't a successful Save toast.
+                    const auto timeline = Components::KeyframeSerializer::WriteRecentIfChanged(true);
+                    const auto scene = Components::Actors::SaveIfChanged();
+                    if (timeline == Session::Attempt::Failed || scene == Session::Attempt::Failed)
+                        Toasts::Show("Some replay changes could not be saved. Check Session diagnostics.");
+                    else if (timeline == Session::Attempt::Waiting || scene == Session::Attempt::Waiting)
+                        Toasts::Show("The replay is still loading. Check Session diagnostics.");
+                    else if (timeline == Session::Attempt::Unchanged && scene == Session::Attempt::Unchanged)
+                        Toasts::Show("No replay changes to save");
+                    else
+                        Toasts::Show("Saved locally");
                 },
             .keywords = "write keys keyframes actors scene",
         });
@@ -111,6 +240,8 @@ namespace IWXMVM::UI
         }
         ImGui::Separator();
         CommandMenuItem("file.save");
+        if (ImGui::MenuItem("Session diagnostics...", nullptr, showSessionDiagnostics))
+            showSessionDiagnostics = !showSessionDiagnostics;
         CommandMenuItem("file.importKeys");
         CommandMenuItem("file.exportKeys");
         CommandMenuItem("campath.load");
@@ -161,13 +292,20 @@ namespace IWXMVM::UI
     namespace
     {
         bool showLayoutManager = false;
+        bool focusLayoutManager = false;
+        bool newLayoutRequested = false;
 
         void DrawLayoutManager()
         {
             if (!showLayoutManager)
                 return;
             ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 28.0f, 0.0f), ImGuiCond_Appearing);
-            if (!ImGui::Begin("Saved layouts", &showLayoutManager, ImGuiWindowFlags_AlwaysAutoResize))
+            if (focusLayoutManager)
+            {
+                ImGui::SetNextWindowFocus();
+                focusLayoutManager = false;
+            }
+            if (!ImGui::Begin("Saved workspaces", &showLayoutManager, ImGuiWindowFlags_AlwaysAutoResize))
             {
                 ImGui::End();
                 return;
@@ -180,13 +318,16 @@ namespace IWXMVM::UI
                 return !error;
             };
             static std::string selected;
+            static bool includeShortcuts = false;
             static char name[SavedLayouts::MAX_NAME_BYTES + 1]{};
-            const auto select = [](const std::string& key) {
+            const auto select = [&](const std::string& key) {
                 selected = key;
                 std::copy(key.begin(), key.end(), name);
                 name[key.size()] = '\0';
+                includeShortcuts = !key.empty() && layouts.contains(key) && layouts.at(key).shortcuts.has_value();
             };
-            if (ImGui::IsWindowAppearing())
+            const bool focusName = std::exchange(newLayoutRequested, false);
+            if (ImGui::IsWindowAppearing() || focusName)
             {
                 if (!Configuration::Get().ReloadSavedLayouts())
                     Toasts::Show("Could not read saved layouts. See IWXMVM.log.");
@@ -195,35 +336,40 @@ namespace IWXMVM::UI
             if (!selected.empty() && !layouts.contains(selected))
                 select({});
 
-            if (ImGui::BeginCombo("Layout", selected.empty() ? "New layout" : selected.c_str()))
+            if (ImGui::BeginCombo("Workspace", selected.empty() ? "New workspace" : selected.c_str()))
             {
-                if (ImGui::Selectable("New layout##create", selected.empty()))
+                if (ImGui::Selectable("New workspace##create", selected.empty()))
                     select({});
-                for (const auto& [key, sizes] : layouts)
+                for (const auto& [key, profile] : layouts)
                 {
-                    if (ImGui::Selectable(key.c_str(), selected == key))
+                    const auto label = key + (profile.shortcuts ? " (with shortcuts)" : "") + "###workspace_" + key;
+                    if (ImGui::Selectable(label.c_str(), selected == key))
                         select(key);
                 }
                 ImGui::EndCombo();
             }
-            ImGui::InputText("Name", name, sizeof(name));
-            const auto sizes = Layout::GetSizes();
+            if (focusName)
+                ImGui::SetKeyboardFocusHere();
+            ImGui::InputTextWithHint("Name", "e.g. Camera editing", name, sizeof(name));
+            ImGui::Checkbox("Include current shortcut overrides", &includeShortcuts);
+            ImGui::SetItemTooltip("Saving or updating can include your current shortcut choices. Applying those shortcuts replaces the active overrides.");
+            const auto profile = Layout::CaptureProfile(includeShortcuts);
             const bool creating = selected.empty();
             const char* error = SavedLayouts::NameError(name);
             if (!error && selected != name && layouts.contains(name))
                 error = "A layout with that name already exists.";
             if (creating && layouts.size() == SavedLayouts::MAX_LAYOUTS)
                 error = "Remove a saved layout before adding another.";
-            if (creating && !SavedLayouts::ValidSizes(sizes))
+            if (creating && !SavedLayouts::ValidSizes(profile.sizes))
                 error = "Resize the panels before saving this layout.";
-            if (error)
+            if (error && name[0])
                 ImGui::TextWrapped("%s", error);
             ImGui::BeginDisabled(error != nullptr || (!creating && selected == name));
-            if (ImGui::Button(creating ? "Save current layout" : "Rename"))
+            if (ImGui::Button(creating ? "Save current workspace" : "Rename"))
             {
                 auto next = layouts;
                 if (creating)
-                    next.emplace(name, sizes);
+                    next.emplace(name, profile);
                 else
                 {
                     next.emplace(name, layouts.at(selected));
@@ -237,14 +383,22 @@ namespace IWXMVM::UI
             if (!selected.empty() && layouts.contains(selected))
             {
                 ImGui::Separator();
-                if (ImGui::Button("Apply"))
-                    Layout::Apply(layouts.at(selected));
+                const auto& saved = layouts.at(selected);
+                WorkspacePicker::DrawPreview(saved);
+                if (ImGui::Button(saved.shortcuts ? "Apply workspace + shortcuts" : "Apply workspace"))
+                    Layout::ApplyProfile(saved);
+                if (saved.shortcuts)
+                {
+                    ImGui::SameLine();
+                    if (ImGui::Button("Apply layout only"))
+                        Layout::Apply(saved.sizes);
+                }
                 ImGui::SameLine();
-                ImGui::BeginDisabled(!SavedLayouts::ValidSizes(sizes) || sizes == layouts.at(selected));
+                ImGui::BeginDisabled(!SavedLayouts::ValidSizes(profile.sizes) || profile == saved);
                 if (ImGui::Button("Update from current"))
                 {
                     auto next = layouts;
-                    next.at(selected) = sizes;
+                    next.at(selected) = profile;
                     commit(next);
                 }
                 ImGui::EndDisabled();
@@ -271,6 +425,54 @@ namespace IWXMVM::UI
             ImGui::End();
         }
     }  // namespace
+
+    void WorkspacePicker::DrawPreview(const SavedLayouts::Profile& profile)
+    {
+        const auto layout = Layout::MeasureWorkspace(profile.sizes);
+        if (const auto fitted = MeasurePreview(layout, Layout::GetRailWidth()))
+        {
+            const auto em = ImGui::GetFontSize();
+            const auto origin = ImGui::GetCursorScreenPos();
+            const float width = std::min(16.0f * em, ImGui::GetIO().DisplaySize.x * 0.5f);
+            const float height = 6.0f * em;
+            if (width >= 3.0f * em)
+            {
+                ImGui::Dummy(ImVec2(width, height));
+                auto* draw = ImGui::GetWindowDrawList();
+                const auto point = [&](float x, float y) {
+                    return ImVec2(origin.x + x * width, origin.y + y * height);
+                };
+                const auto right = fitted->viewRight, panel = fitted->panelRight, top = fitted->timelineTop;
+                draw->AddRectFilled(origin, point(1, 1), ImGui::GetColorU32(ImGuiCol_WindowBg));
+                draw->AddRectFilled(point(right, 0), point(panel, top), ImGui::GetColorU32(ImGuiCol_Header));
+                draw->AddRectFilled(point(panel, 0), point(1, top), ImGui::GetColorU32(ImGuiCol_HeaderActive));
+                if (top < 1)
+                    draw->AddRectFilled(point(0, top), point(1, 1), ImGui::GetColorU32(ImGuiCol_FrameBg));
+                const auto border = ImGui::GetColorU32(ImGuiCol_Separator);
+                draw->AddRect(origin, point(1, 1), border);
+                draw->AddLine(point(right, 0), point(right, top), border);
+                if (top < 1)
+                    draw->AddLine(point(0, top), point(1, top), border);
+            }
+        }
+        ImGui::TextUnformatted(Description(profile).c_str());
+    }
+
+    void WorkspacePicker::DrawPreviewTooltip(const SavedLayouts::Profile& profile)
+    {
+        if (ImGui::BeginTooltip())
+        {
+            DrawPreview(profile);
+            ImGui::EndTooltip();
+        }
+    }
+
+    void WorkspacePicker::OpenManager(bool createNew)
+    {
+        showLayoutManager = true;
+        focusLayoutManager = true;
+        newLayoutRequested = createNew;
+    }
 
     void DrawViewMenu()
     {
@@ -303,19 +505,29 @@ namespace IWXMVM::UI
                 Toasts::Show("Could not read saved layouts. See IWXMVM.log.");
             CommandMenuItem("view.layoutDefault", "Default");
             CommandMenuItem("view.layoutEditing", "For editing: a tall timeline");
+            if (ImGui::MenuItem("Vegas timeline", nullptr, Layout::GetSizes() == WorkspacePicker::VEGAS))
+                Layout::Apply(WorkspacePicker::VEGAS);
+            ImGui::SetItemTooltip("Wider names and taller tracks. Wheel zooms at the pointer, Shift pans, Ctrl scrolls tracks.");
             CommandMenuItem("view.layoutWatching", "For watching: a big view");
+            if (ImGui::MenuItem("Reset panel geometry only"))
+                Layout::ResetGeometry();
+            ImGui::SetItemTooltip("Resets widths and heights only. Timeline behavior, shortcuts and scene edits stay unchanged.");
             ImGui::Separator();
-            if (ImGui::BeginMenu("Saved layouts", !preferences.savedLayouts.empty()))
+            if (ImGui::BeginMenu("Saved workspaces", !preferences.savedLayouts.empty()))
             {
-                for (const auto& [name, sizes] : preferences.savedLayouts)
+                for (const auto& [name, profile] : preferences.savedLayouts)
                 {
-                    if (ImGui::MenuItem(name.c_str()))
-                        Layout::Apply(sizes);
+                    const auto label = name + (profile.shortcuts ? " (with shortcuts)" : "") + "###workspace_" + name;
+                    const bool active = profile.sizes == Layout::GetSizes() && Layout::ShortcutsMatch(profile);
+                    if (ImGui::MenuItem(label.c_str(), nullptr, active))
+                        Layout::ApplyProfile(profile);
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+                        WorkspacePicker::DrawPreviewTooltip(profile);
                 }
                 ImGui::EndMenu();
             }
-            if (ImGui::MenuItem("Save or manage layouts..."))
-                showLayoutManager = true;
+            if (ImGui::MenuItem("Save or manage workspaces..."))
+                WorkspacePicker::OpenManager(false);
             ImGui::Separator();
             ImGui::TextDisabled("Drag the edges between the view, the panel and the timeline to size them");
             ImGui::EndMenu();
@@ -417,12 +629,19 @@ namespace IWXMVM::UI
             DrawHelpMenu();
 
             // the demo and how long it is, then the version, on the right
-            const auto version = std::format("{} {}", ModName(Mod::GetGameInterface()->GetGame()), IWXMVM_VERSION);
+            const auto game = Mod::GetGameInterface();
+            const auto version = std::format("{} {}", ModName(game->GetGame()), IWXMVM_VERSION);
             std::string demo;
-            if (Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo)
+            const auto key = Session::CurrentKey(*game);
+            // Clear the previous replay receipt when leaving Theater, not when merely closing the diagnostics panel.
+            Session::ledger.SetCurrent(key);
+            if (game->GetGameState() == Types::GameState::InDemo)
             {
-                const auto info = Mod::GetGameInterface()->GetDemoInfo();
-                demo = std::format("{} \xC2\xB7 {}", info.name, TimelineMath::FormatTime(info.endTick));
+                const auto info = game->GetDemoInfo();
+                const auto map = game->GetDvarText("mapname").value_or("");
+                demo = std::format("{} | {} | {}", map.empty() ? "Map unknown" : Session::Leaf(map),
+                                   info.name.empty() ? "Replay resolving" : Session::Leaf(info.name),
+                                   TimelineMath::FormatTime(info.endTick));
             }
             const auto space = ImGui::CalcTextSize(" ").x;
             const auto versionWidth = ImGui::CalcTextSize(version.c_str()).x;
@@ -442,6 +661,7 @@ namespace IWXMVM::UI
             ImGui::EndMainMenuBar();
         }
         DrawLayoutManager();
+        DrawSessionDiagnostics();
     }
 
     void MenuBar::Release()

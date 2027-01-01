@@ -12,6 +12,7 @@
 #include "UI/ImGuiEx/ImGuiExtensions.hpp"
 #include "UI/ImGuiEx/KeyframeableControls.hpp"
 #include "Components/Actors.hpp"
+#include "Components/Props.hpp"
 #include "Components/BoneCameraLogic.hpp"
 #include "Components/KillstreakLogic.hpp"
 #include "Components/CaptureManager.hpp"
@@ -37,6 +38,7 @@ namespace IWXMVM::UI
             {Tab::ReShade, ICON_FA_WAND_MAGIC_SPARKLES, "ReShade", "reshade"},
             {Tab::Record, ICON_FA_CIRCLE, "Record", "record"},
             {Tab::Addons, ICON_FA_PUZZLE_PIECE, "Addons", "addons"},
+            {Tab::PrivateMatch, ICON_FA_GAMEPAD, "Private match", "privateMatch"},
         }};
 
         struct PageButton
@@ -88,6 +90,124 @@ namespace IWXMVM::UI
         bool IsInDemo()
         {
             return Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo;
+        }
+
+        void RenderPrivateMatchControls()
+        {
+            auto* const game = Mod::GetGameInterface();
+            ImGui::SeparatorText("Bots");
+            if (game->CanSpawnPrivateMatchBots())
+            {
+                static int botCount = 1;
+                ImGui::SliderInt("Bot count", &botCount, 1, 12, "%d", ImGuiSliderFlags_AlwaysClamp);
+                if (ImGui::Button("Add bots") && game->SpawnPrivateMatchBots(botCount))
+                    Toasts::Show("Bot spawn requested");
+            }
+            else
+            {
+                ImGui::TextDisabled("Redacted's ExtendedBots plugin is unavailable.");
+            }
+            if (const auto difficulty = game->GetPrivateMatchBotDifficulty())
+            {
+                constexpr std::array levels{"Recruit", "Regular", "Hardened", "Veteran"};
+                int selected = *difficulty;
+                if (ImGui::Combo("Difficulty", &selected, levels.data(), static_cast<int>(levels.size())))
+                    game->SetPrivateMatchBotDifficulty(selected);
+            }
+
+            ImGui::SeparatorText("Loadout");
+            if (ImGui::Button("Open game pause menu") && game->OpenPrivateMatchPauseMenu())
+                UIManager::Get().ToggleOverlay();
+            ImGui::SetItemTooltip("Use Change Class in the game menu to choose a weapon loadout for your next spawn.");
+        }
+
+        bool ShowPrivateMatchTab()
+        {
+            return Mod::GetGameInterface()->GetGame() == Types::Game::T6 && Components::Props::HasMatchStage();
+        }
+
+        void RenderPrivateMatch()
+        {
+            namespace Stage = Components::Props;
+            const auto flags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoTitleBar |
+                               ImGuiWindowFlags_NoBringToFrontOnFocus;
+            if (ImGui::Begin("PrivateMatch", nullptr, flags))
+            {
+                const auto catalog = Components::Actors::GetCatalog();
+                if (!Stage::HasMatchStage())
+                    ImGui::TextWrapped("Start a local or private match on this PC to place scenery.");
+                else if (!catalog)
+                    ImGui::TextWrapped("Finding props and characters for this map...");
+                else
+                {
+                    RenderPrivateMatchControls();
+                    ImGui::SeparatorText("Scenery");
+                    ImGui::TextWrapped("Actors and props are visible on this PC until the map closes.");
+                    static std::uint32_t selected = 0;
+                    if (ImGui::BeginCombo("##matchAddActor", "Place an actor at the crosshair"))
+                    {
+                        for (const auto& character : catalog->characters)
+                        {
+                            if (!character.original || (character.kind != Types::Character::Kind::Human &&
+                                                        character.kind != Types::Character::Kind::Zombie))
+                                continue;
+                            ImGui::PushID(character.id.c_str());
+                            if (ImGui::Selectable(character.name.c_str()))
+                            {
+                                auto models = character.GetModels();
+                                Types::Actor actor;
+                                actor.character = character.id;
+                                actor.models = models;
+                                selected = Stage::AddMatchObject({.name = character.name, .models = std::move(models),
+                                                                  .idle = Components::Actors::GetIdleAnimation(actor)});
+                            }
+                            ImGui::PopID();
+                        }
+                        ImGui::EndCombo();
+                    }
+                    if (ImGui::BeginCombo("##matchAddProp", "Place a prop at the crosshair"))
+                    {
+                        static ImGuiTextFilter filter;
+                        filter.Draw("Filter props");
+                        const auto& models = catalog->mapProps.empty() ? catalog->props : catalog->mapProps;
+                        for (const auto& model : models)
+                            if (filter.PassFilter(model.c_str()) && ImGui::Selectable(model.c_str()))
+                                selected = Stage::AddMatchObject({.name = model, .models = {model}});
+                        ImGui::EndCombo();
+                    }
+
+                    auto objects = Stage::GetMatchObjects();
+                    for (const auto& object : objects)
+                    {
+                        ImGui::PushID(static_cast<int>(object.id));
+                        if (ImGui::Selectable(object.name.c_str(), object.id == selected))
+                            selected = object.id;
+                        ImGui::PopID();
+                    }
+
+                    const auto object = std::ranges::find(objects, selected, &Stage::MatchObject::id);
+                    if (object != objects.end())
+                    {
+                        ImGui::SeparatorText("Placement");
+                        const bool move = ImGui::Button("Move to crosshair");
+                        ImGui::SameLine();
+                        if (ImGui::Button("Remove"))
+                            Stage::RemoveMatchObject(object->id);
+                        else
+                        {
+                            bool changed = ImGui::DragFloat3("Position", &object->position.x, 1.0f);
+                            changed |= ImGui::DragFloat3("Rotation", &object->angles.x, 1.0f);
+                            changed |= ImGui::DragFloat("Scale", &object->scale, 0.01f, 0.05f, 10.0f, "%.2f",
+                                                       ImGuiSliderFlags_AlwaysClamp);
+                            if (move)
+                                object->placeAtCrosshair = true;
+                            if (changed || move)
+                                Stage::EditMatchObject(*object);
+                        }
+                    }
+                }
+            }
+            ImGui::End();
         }
 
         const Types::KeyframeableProperty& GetCampathProperty()
@@ -328,6 +448,9 @@ namespace IWXMVM::UI
             case Tab::ReShade:
                 UIManager::Get().GetUIComponent<VisualsMenu>(UI::Component::VisualsMenu)->RenderReShadeTab();
                 break;
+            case Tab::PrivateMatch:
+                RenderPrivateMatch();
+                break;
             case Tab::Record:
                 UIManager::Get().GetUIComponent(UI::Component::CaptureMenu)->Render();
                 break;
@@ -552,14 +675,15 @@ namespace IWXMVM::UI
                                                               : ImGui::GetStyle().FrameRounding + fontSize * 0.1f;
             // the icons spread down the rail, each in an even share of its height (the icon at the share's middle)
             const auto padding = ImGui::GetStyle().WindowPadding.y;
+            const auto tabCount = ShowPrivateMatchTab() ? TABS.size() : TABS.size() - 1;
             const auto share =
-                std::max((rail.GetHeight() - padding * 2) / static_cast<float>(TABS.size()), size + fontSize * 0.35f);
+                std::max((rail.GetHeight() - padding * 2) / static_cast<float>(tabCount), size + fontSize * 0.35f);
             const auto top = [&](std::size_t i) {
                 return std::floor(padding + share * static_cast<float>(i) + (share - size) * 0.5f);
             };
             // the selected pill slides from the tab it was on to the one clicked, with a little stretch as it moves
             std::size_t selectedIndex = 0;
-            for (std::size_t i = 0; i < TABS.size(); i++)
+            for (std::size_t i = 0; i < tabCount; i++)
             {
                 if (UIManager::Get().GetSelectedTab() == TABS[i].tab)
                     selectedIndex = i;
@@ -633,7 +757,7 @@ namespace IWXMVM::UI
                 }
             }
             auto* font = UIManager::Get().GetIconFont();
-            for (std::size_t i = 0; i < TABS.size(); i++)
+            for (std::size_t i = 0; i < tabCount; i++)
             {
                 const auto& button = TABS[i];
                 ImGui::SetCursorPos(ImVec2(left, top(i)));
@@ -720,6 +844,8 @@ namespace IWXMVM::UI
         wasLive = live;
 
         FollowPicks();
+        if (UIManager::Get().GetSelectedTab() == Tab::PrivateMatch && !ShowPrivateMatchTab())
+            UIManager::Get().SelectTab(Tab::Demo);
 
         DrawRail();
 

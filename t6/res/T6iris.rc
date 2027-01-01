@@ -2,7 +2,7 @@
 // version is core/src/Version.hpp's IWXMVM_VERSION, to change here with it.
 #include <winver.h>
 
-#define T6IRIS_VERSION_STRING "1.5.1"
+#define T6IRIS_VERSION_STRING "1.5.1-nexifly"
 
 LANGUAGE 9, 1
 

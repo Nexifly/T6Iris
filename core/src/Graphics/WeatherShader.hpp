@@ -45,10 +45,17 @@ R"(cbuffer Weather : register(b0)
     float4 flashDir;       // lightning: which way its light comes from (a unit vector)
     float4 boltPlane;      // the bolt: the cosine and sine of the way round it lies
     float4 boltSeg[56];    // the bolt's lines: x0, y0, x1, y1 in the plane across the way it lies (see WeatherMath.hpp)
+    float4 dryCenter;      // dry zone center relative to the view, with an enable flag in w
+    float4 dryHalfSize;
+    float4 roofBounds;     // world XY origin, cells X and Y; width zero when absent
+    float4 roofScale;      // inverse spacing; y preserves non-falling particles
 };
 Texture2D frame : register(t0);
 Texture2D<float> depthBuffer : register(t1);
 SamplerState pointSampler : register(s0);
+Texture2D weatherMask : register(t2);
+Texture2D<int> roofHeight : register(t3);
+SamplerState maskSampler : register(s1);
 struct VS_OUTPUT { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
 VS_OUTPUT vs(uint id : SV_VertexID)
 {
@@ -113,6 +120,26 @@ float coveredAt(float3 rel)
         }
     }
     return covered;
+}
+// A map-authored solid roof is independent of camera direction and the optional
+// depth estimate. Never clamp outside the grid or cross-filter into an opening.
+float mapSkyVisibility(float3 rel)
+{
+    if (roofBounds.z <= 0.0f) return 1.0f;
+    float3 world=camPos.xyz+rel;
+    int2 cell=(int2)floor((world.xy-roofBounds.xy)*roofScale.x);
+    if (any(cell < 0) || any(cell >= (int2)roofBounds.zw)) return 1.0f;
+    int height=roofHeight.Load(int3(cell,0));
+    if (height == -32768) return 1.0f;
+    // Quantized heights and the actual top of the roof must not dry its own upper face.
+    return smoothstep((float)height-2.0f, (float)height-0.5f, world.z);
+}
+float dryZoneVisibility(float3 rel)
+{
+    if (dryCenter.w == 0.0f)
+        return 1.0f;
+    const float3 outside = abs(rel - dryCenter.xyz) - dryHalfSize.xyz;
+    return smoothstep(0.0f, 12.0f, max(outside.x, max(outside.y, outside.z)));
 }
 float sq(float x) { return x * x; }
 float hash21(int2 c, uint salt)
@@ -450,7 +477,7 @@ float3 groundOf(float3 color, float2 uv, float3 dir, float t, float ambient, flo
     float fade = (1.0f - smoothstep(2200.0f, 3600.0f, t)) * nearFade;
     if (fade <= 0.0f)
         return color;
-    fade *= 1.0f - peopleAt(camPos.xyz + dir * t);
+    fade *= mapSkyVisibility(dir * t) * dryZoneVisibility(dir * t) * (1.0f - peopleAt(camPos.xyz + dir * t));
     if (fade <= 0.0f)
         return color;
     float4 surface = surfaceAt(uv, dir, t);
@@ -620,6 +647,8 @@ void walk(int band, float3 dir, float sceneT, inout float3 acc, inout float3 hot
             {
                 if (grade.y > 0.0f)
                     alpha *= 1.0f - grade.y * coveredAt(dir * t - off * size);
+                alpha *= (roofScale.y < 0.5f ? mapSkyVisibility(dir * t) : 1.0f) *
+                         dryZoneVisibility(dir * t - off * size);
                 float glint = lerp(grade.w, 1.0f, r2.w);
                 acc.x = 1.0f - (1.0f - acc.x) * (1.0f - alpha);
                 acc.y += alpha * glint;

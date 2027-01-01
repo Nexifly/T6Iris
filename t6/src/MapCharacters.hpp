@@ -365,7 +365,7 @@ namespace IWXMVM::T6::MapCharacters
             }
             if (list.empty())
                 continue;
-            result.maps.push_back({std::format("campaign/{}", mission.ref), std::string(mission.name), "Campaign"});
+            result.maps.push_back({std::format("campaign/{}", mission.ref), std::string(mission.name), std::string(mission.group)});
             for (auto& each : list)
                 result.entries.push_back(std::move(each));
         }

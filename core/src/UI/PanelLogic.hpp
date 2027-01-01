@@ -15,6 +15,7 @@ namespace IWXMVM::UI::PanelLogic
         ReShade, // ReShade's effects: on and off, their values and keys
         Record,
         Addons,  // the features that are downloaded when they are wanted (Ray Tracing is the first)
+        PrivateMatch,
 
         Count,
     };

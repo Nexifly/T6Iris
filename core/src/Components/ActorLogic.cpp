@@ -1,9 +1,15 @@
 #include "StdInclude.hpp"
 #include "ActorLogic.hpp"
+#include "Types/PropNote.hpp"
+#include "Types/TrackFolderMembership.hpp"
+#include "Types/PropPositionMode.hpp"
 
 #include <complex>
 
 #include "CharacterLogic.hpp"
+#include "ClipClock.hpp"
+#include "ClipRateArchive.hpp"
+#include "ClipTakeArchive.hpp"
 #include "KillstreakLogic.hpp"
 #include "LightLogic.hpp"
 #include "TransitionLogic.hpp"
@@ -130,6 +136,40 @@ namespace IWXMVM::ActorLogic
         FitStretches(actor);
     }
 
+    namespace
+    {
+        // Touching/overlapping clips keep the outgoing performance moving through the next blend.
+        // A gap has already held its final authored frame; neither pose nor its motion may restart it.
+        std::uint32_t BodyBlendElapsedLimit(const Types::ActorClip& clip, const Types::ActorClip* next)
+        {
+            if (!next || next->start < clip.start) return clip.length;
+            const auto join = next->start - clip.start;
+            if (join > clip.length) return clip.length;
+            return join + std::min(next->blendIn, UINT32_MAX - join);
+        }
+    }
+
+    namespace
+    {
+        // Same normalized blend for drawn poses, path heading and integrated root motion.
+        // Preserve exact linear arithmetic at 0%, and the exact start/end at any easing.
+        template<class Real>
+        constexpr Real BodyBlendWeight(const Types::ActorClip& clip, Real elapsed)
+        {
+            if (!clip.blendIn) return Real{1};
+            const auto t = std::clamp(elapsed / static_cast<Real>(clip.blendIn), Real{0}, Real{1});
+            const auto ease = std::min<unsigned>(clip.bodyBlendEase, 100);
+            if (!ease || t == Real{0} || t == Real{1}) return t;
+            const auto smooth = t * t * (Real{3} - Real{2} * t);
+            return std::lerp(t, smooth, static_cast<Real>(ease) / Real{100});
+        }
+
+        constexpr std::uint32_t BodyBlendEnd(const Types::ActorClip& clip)
+        {
+            return clip.start + std::min(clip.blendIn, UINT32_MAX - clip.start);
+        }
+    }
+
     std::size_t Sample(const Types::Actor& actor, std::uint32_t tick, std::array<Types::ActorAnimationSample, 2>& out)
     {
         const auto& clips = actor.clips;
@@ -139,8 +179,8 @@ namespace IWXMVM::ActorLogic
         const auto current = std::ranges::find_if(clips.rbegin(), clips.rend(),
                                                   [&](const Types::ActorClip& clip) { return clip.start <= tick; });
         auto timeOf = [&](const Types::ActorClip& clip, std::uint32_t limit) {
-            const auto elapsed = tick >= clip.start ? std::min(tick - clip.start, limit) : 0;
-            return clip.offset + elapsed / 1000.0f * std::max(clip.speed, 0.0f);
+            const auto elapsed = ClipClock::CappedElapsed(tick, clip.start, limit);
+            return ClipClock::PoseSeconds(clip.offset, clip.speed, elapsed);
         };
         if (current == clips.rend())
         {
@@ -154,12 +194,9 @@ namespace IWXMVM::ActorLogic
         const auto sinceStart = tick - clip.start;
         if (previous != clips.rend() && clip.blendIn > 0 && sinceStart < clip.blendIn)
         {
-            const auto weight = static_cast<float>(sinceStart) / clip.blendIn;
+            const auto weight = BodyBlendWeight(clip, static_cast<float>(sinceStart));
             out[0].weight = weight;
-            // A gap already held the outgoing pose at its end. Keep it there as it fades.
-            // At a touching or overlapping join the outgoing animation is still moving.
-            const bool held = clip.start - previous->start > previous->length;
-            const auto outgoingLimit = held ? previous->length : tick - previous->start;
+            const auto outgoingLimit = BodyBlendElapsedLimit(*previous, &clip);
             out[1] = {&*previous, timeOf(*previous, outgoingLimit), 1.0f - weight};
             return 2;
         }
@@ -1118,11 +1155,9 @@ namespace IWXMVM::ActorLogic
         float GetShownTime(const std::vector<Types::ActorClip>& clips, std::size_t index, std::uint32_t tick)
         {
             const auto& clip = clips[index];
-            auto limit = clip.length;
-            if (index + 1 < clips.size() && tick >= clips[index + 1].start)
-                limit += clips[index + 1].blendIn;
-            const auto elapsed = tick >= clip.start ? std::min(tick - clip.start, limit) : 0u;
-            return clip.offset + elapsed / 1000.0f * std::max(clip.speed, 0.0f);
+            const auto* next = index + 1 < clips.size() ? &clips[index + 1] : nullptr;
+            const auto elapsed = ClipClock::CappedElapsed(tick, clip.start, BodyBlendElapsedLimit(clip, next));
+            return ClipClock::PoseSeconds(clip.offset, clip.speed, elapsed);
         }
 
         // the angle (as ClipWalk::angle) a clip's direction walks it at; none for Auto (as its animation goes)
@@ -1481,7 +1516,7 @@ namespace IWXMVM::ActorLogic
                 if (!fact.walk || sample.weight <= 0.0f || tick < clip.start)
                     continue;
                 const auto elapsed = tick - clip.start;
-                const auto limit = i == 0 ? clip.length : clip.length + samples[0].clip->blendIn;
+                const auto limit = BodyBlendElapsedLimit(clip, i == 0 ? nullptr : samples[0].clip);
                 const auto duration = fact.animation ? fact.animation->duration : 0.0f;
                 if (elapsed >= limit || (!fact.walksToEnd && !clip.loop && duration > 0.0f && sample.time >= duration))
                     continue;
@@ -2284,8 +2319,8 @@ namespace IWXMVM::ActorLogic
                                          ? std::min(since(tick), shownFor)
                                          : std::min(since(stretch.handOver), shownFor) +
                                                std::min(tick - stretch.handOver, stretch.handOverTime);
-                sample.time = clip.offset + elapsed / 1000.0f * std::max(clip.speed, 0.0f);
-                sample.rate = std::max(clip.speed, 0.0f);
+                sample.time = ClipClock::PoseSeconds(clip.offset, clip.speed, elapsed);
+                sample.rate = ClipClock::Rate(clip.speed);
             }
             else if (part.gait != Gait::Idle)
             {
@@ -2300,7 +2335,7 @@ namespace IWXMVM::ActorLogic
         return layers;
     }
 
-    TreeWeights WeighLayers(const Layers& layers, const SpineLookup& spines)
+    TreeWeights WeighLayers(const Layers& layers, const SpineLookup& spines, bool hasFallbackIdle)
     {
         TreeWeights weights;
         float upper = 0.0f, full = 0.0f, locomotion = 0.0f;
@@ -2387,8 +2422,9 @@ namespace IWXMVM::ActorLogic
                     weights.lined += legsWeight * locomotion * part.weight;
             }
 
-        // the face, as much as the clips together (whatever the legs weigh: it moves bones they don't)
-        float clips = 0.0f;
+        // The face is independent of leg motion. A stock idle counts as a unit body weight,
+        // but never competes with or alters the mix of any authored body clips.
+        float clips = hasFallbackIdle && layers.clipCount == 0 ? 1.0f : 0.0f;
         for (std::size_t i = 0; i < layers.clipCount; ++i)
             clips += layers.clips[i].weight;
         for (const auto& sample : layers.face)
@@ -2791,9 +2827,10 @@ namespace IWXMVM::ActorLogic
             // how far a clip has blended in (the first doesn't blend)
             const auto blended = [&](std::size_t k, std::uint32_t t) {
                 const auto& clip = clips[k];
-                if (k == 0 || clip.blendIn == 0 || t >= clip.start + clip.blendIn)
+                if (k == 0)
                     return 1.0f;
-                return t <= clip.start ? 0.0f : static_cast<float>(t - clip.start) / clip.blendIn;
+                const auto elapsed = t > clip.start ? t - clip.start : 0u;
+                return BodyBlendWeight(clip, static_cast<float>(elapsed));
             };
             const auto turn = [](float from, float to, float amount) {
                 return from + std::remainder(to - from, 360.0f) * amount;
@@ -3008,21 +3045,17 @@ namespace IWXMVM::ActorLogic
             const auto* next = index + 1 < clips.size() ? &clips[index + 1] : nullptr;
             const auto weight = [&](double t) {
                 if (next && t >= next->start)
-                    return next->blendIn > 0 && t < next->start + next->blendIn
-                               ? 1.0 - (t - next->start) / next->blendIn
-                               : 0.0;
-                if (index > 0 && clip.blendIn > 0 && t < clip.start + clip.blendIn)
-                    return (t - clip.start) / clip.blendIn;
-                return 1.0;
+                    return 1.0 - BodyBlendWeight(*next, t - next->start);
+                return index > 0 ? BodyBlendWeight(clip, t - clip.start) : 1.0;
             };
             // where the weight changes how it changes: blending in, the next clip starting and blended in
             std::vector<std::uint32_t> edges{clip.start, tick};
             if (index > 0 && clip.blendIn > 0)
-                edges.push_back(clip.start + clip.blendIn);
+                edges.push_back(BodyBlendEnd(clip));
             if (next)
             {
                 edges.push_back(next->start);
-                edges.push_back(next->start + next->blendIn);
+                edges.push_back(BodyBlendEnd(*next));
             }
             std::ranges::sort(edges);
             edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
@@ -3041,13 +3074,14 @@ namespace IWXMVM::ActorLogic
                 }
                 if (weight(middle) <= 0.0)
                     continue;
-                for (auto t = from; t < to; t += WALK_STEP)
+                for (auto t = from; t < to;)
                 {
-                    const auto stepEnd = std::min(t + WALK_STEP, to);
+                    const auto stepEnd = t + std::min(WALK_STEP, to - t);
                     const auto step = motion(t, stepEnd);
                     const auto amount = weight((static_cast<double>(t) + static_cast<double>(stepEnd)) / 2.0);
                     // (a transition turning the actor turns it all the way, as the game turns its AI in code)
                     moved = Then(moved, {step.position * amount, clip.turn ? step.yaw : step.yaw * amount});
+                    t = stepEnd;
                 }
             }
             return moved;
@@ -3983,7 +4017,7 @@ namespace IWXMVM::ActorLogic
         return actor;
     }
 
-    std::string GetPropBaseName(std::string_view model)
+    static std::string LegacyPropBaseName(std::string_view model)
     {
         auto name = std::string(model);
         // (p_..., t5_..., and their p_glo_ family of everyday things)
@@ -3994,6 +4028,52 @@ namespace IWXMVM::ActorLogic
         if (!name.empty())
             name[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(name[0])));
         return name.empty() ? "Prop" : name;
+    }
+
+    std::string GetPropBaseName(std::string_view model)
+    {
+        const auto leaf = model.substr(model.find_last_of("/\\") + 1);
+        for (const auto& streak : Components::KillstreakLogic::GetAll())
+            if (std::ranges::find(streak.models, leaf) != streak.models.end())
+                return std::string(streak.name);
+
+        constexpr std::array named{
+            std::pair{"veh_t6_dlc_civ_bus_paint_mp_dead", "Paintball Bus"},
+            std::pair{"veh_t6_dlc_civ_truck_dead_red", "Red Delivery Truck"},
+            std::pair{"p6_bri_brokenglass_pile08_no_alpha", "Broken Glass"},
+            std::pair{"p6_pai_scoreboard", "Paintball Scoreboard"},
+            std::pair{"p6_pai_stadium_scoreboard", "Arena Scoreboard"},
+            std::pair{"dh_booth_scaffolding_02", "Scaffolding Booth"},
+        };
+        const auto namedModel = std::ranges::find_if(named, [leaf](const auto& entry) { return leaf == entry.first; });
+        if (namedModel != named.end())
+            return namedModel->second;
+
+        auto clean = leaf;
+        for (const auto suffix : {std::string_view("_no_alpha"), std::string_view("_noalpha")})
+            if (clean.ends_with(suffix))
+                clean.remove_suffix(suffix.size());
+        for (const std::string_view prefix : {"veh_", "p6_", "p5_", "t6_", "t5_", "dlc_", "civ_", "mp_",
+                                              "p_", "glo_", "rus_", "bri_", "pai_", "dh_"})
+            if (clean.starts_with(prefix) && clean.size() > prefix.size())
+                clean.remove_prefix(prefix.size());
+
+        std::string name;
+        while (!clean.empty())
+        {
+            const auto delimiter = clean.find('_');
+            auto word = clean.substr(0, delimiter);
+            clean = delimiter == clean.npos ? std::string_view{} : clean.substr(delimiter + 1);
+            if (word.empty() || word == "mp" || word == "dlc" || word == "model")
+                continue;
+            if (!name.empty())
+                name += ' ';
+            if (word == "dead")
+                word = "wreck";
+            name += static_cast<char>(std::toupper(static_cast<unsigned char>(word.front())));
+            name.append(word.substr(1));
+        }
+        return name.empty() ? "Map Model" : name;
     }
 
     std::string GetEffectBaseName(std::string_view effect)
@@ -4136,8 +4216,8 @@ namespace IWXMVM::ActorLogic
         // seconds into its animation a clip is at a tick, as it plays it (not wrapped by loops)
         float GetClipTime(const Types::ActorClip& clip, std::uint32_t tick)
         {
-            const auto elapsed = tick >= clip.start ? std::min(tick - clip.start, clip.length) : 0;
-            return clip.offset + elapsed / 1000.0f * std::max(clip.speed, 0.0f);
+            const auto elapsed = ClipClock::CappedElapsed(tick, clip.start, clip.length);
+            return ClipClock::PoseSeconds(clip.offset, clip.speed, elapsed);
         }
     }  // namespace
 
@@ -4278,7 +4358,7 @@ namespace IWXMVM::ActorLogic
                     if (!picks(notetrack.name) || at < clip.offset)
                         continue;
                     const auto tick = clip.start + static_cast<std::uint32_t>(
-                                                       std::ceil((at - clip.offset) / clip.speed * 1000.0f - 1e-3f));
+                                                       ClipClock::FirstCueOffsetMs(at - clip.offset, clip.speed));
                     if (tick >= low && tick <= high)
                         ticks.push_back(tick);
                 }
@@ -4373,9 +4453,16 @@ namespace IWXMVM::ActorLogic
             return found;
         }
 
-        // The Face row's clips at a tick: the last to start by then while it plays, blending in over its blend in from
-        // the one before it if that one played up to its start (else from what the face plays without them), and
-        // after it ends, blending out over FACE_BLEND
+        auto GetFaceRateCurve(const Types::ActorClip& clip) -> std::optional<ClipClock::RateCurve>
+        {
+            if (clip.faceRatePoints.empty())
+                return std::nullopt;
+            return ClipClock::RateCurve::Build(clip.faceRatePoints, clip.faceRatePoints.back().elapsedMs);
+        }
+
+        // Each new expression fades in from the facial mix present at its start. If it interrupts
+        // an unfinished transition, retain both earlier expressions while fading that mix out.
+        // With no preceding expression, the remainder belongs to the rest or automatic face.
         std::vector<FaceSample> GetFaceClips(const Types::Actor& actor, std::uint32_t tick)
         {
             std::vector<FaceSample> samples;
@@ -4385,25 +4472,48 @@ namespace IWXMVM::ActorLogic
             if (current == clips.rend())
                 return samples;
             const auto timeOf = [&](const Types::ActorClip& clip, std::uint32_t limit) {
-                return clip.offset + std::min(tick - clip.start, limit) / 1000.0f * std::max(clip.speed, 0.0f);
+                const auto elapsed = std::min(tick - clip.start, limit);
+                if (const auto clock = GetFaceRateCurve(clip))
+                {
+                    const auto duration = clip.faceRatePoints.back().elapsedMs;
+                    const auto tail = elapsed - std::min(elapsed, duration);
+                    return static_cast<float>(clip.offset +
+                        (clock->SourceElapsedMs(elapsed) + tail * clock->RateAt(duration)) / 1000.0);
+                }
+                return ClipClock::PoseSeconds(clip.offset, clip.speed, elapsed);
             };
-            const auto& clip = *current;
-            if (tick >= clip.End())
+            const auto fadeLimit = [](std::uint32_t length, std::uint32_t blend) {
+                return length + std::min(blend, UINT32_MAX - length);
+            };
+            auto mixTick = tick;
+            float remaining = 1.0f;
+            auto limit = tick - current->start >= current->length
+                ? fadeLimit(current->length, FACE_BLEND) : current->length;
+            for (auto it = current; it != clips.rend(); ++it)
             {
-                const auto since = tick - clip.End();
-                if (since < FACE_BLEND)
-                    samples.push_back({&clip, clip.animation, timeOf(clip, clip.length + FACE_BLEND), clip.loop,
-                                       1.0f - static_cast<float>(since) / FACE_BLEND});
-                return samples;
+                const auto& clip = *it;
+                const auto since = mixTick - clip.start; // face clips are authored in start order
+                const auto entering = std::min(since, clip.length);
+                const auto after = since - entering;
+                if (after >= FACE_BLEND) break;
+                const float tail = 1.0f - static_cast<float>(after) / FACE_BLEND;
+                auto weight = clip.blendIn && entering < clip.blendIn
+                    ? static_cast<float>(entering) / clip.blendIn : 1.0f;
+                if (clip.smoothFaceBlend)
+                    weight *= weight * (3.0f - 2.0f * weight);
+                remaining *= tail;
+                const float contribution = remaining * weight * (std::min<unsigned>(clip.faceStrength, 100) / 100.0f);
+                if (contribution > 0.0f || it == current)
+                    samples.push_back({&clip, clip.animation, timeOf(clip, limit), clip.loop, contribution});
+                remaining *= 1.0f - weight;
+                const auto previous = std::next(it);
+                if (remaining <= 1e-6f || previous == clips.rend()) break;
+                mixTick = clip.start;
+                // If the new clip starts inside a prior clip's tail, continue that tail's
+                // source time instead of rewinding it to the new clip's shorter blend.
+                limit = fadeLimit(previous->length,
+                    mixTick - previous->start > previous->length ? FACE_BLEND : clip.blendIn);
             }
-            const auto since = tick - clip.start;
-            const auto weight =
-                clip.blendIn > 0 && since < clip.blendIn ? static_cast<float>(since) / clip.blendIn : 1.0f;
-            samples.push_back({&clip, clip.animation, timeOf(clip, clip.length), clip.loop, weight});
-            const auto previous = std::next(current);
-            if (weight < 1.0f && previous != clips.rend() && previous->End() >= clip.start)
-                samples.push_back({&*previous, previous->animation, timeOf(*previous, previous->length + clip.blendIn),
-                                   previous->loop, 1.0f - weight});
             return samples;
         }
 
@@ -4513,19 +4623,64 @@ namespace IWXMVM::ActorLogic
         return name == "melee" || name.starts_with("melee_");
     }
 
+    namespace
+    {
+        void BlendRepeatedFaceSourceTime(std::vector<FaceSample>& faces, const AnimationLookup& animations,
+                                         bool automatic)
+        {
+            if (!animations || faces.size() < 2)
+                return;
+            // The native tree has one entry per animation, not a separate playhead per take.
+            // For authored one-shot repeats, blend their source times instead of cutting to
+            // the strongest clip's playhead. Keep loop/Auto/unknown source behavior unchanged.
+            for (auto first = faces.begin(); first != faces.end(); ++first)
+            {
+                if (!first->clip || first->loop || first->weight <= 0.0f ||
+                    (automatic && std::ranges::find(FACE_ANIMATIONS, first->animation) != FACE_ANIMATIONS.end()))
+                    continue;
+                const auto contributes = [&](const FaceSample& sample) {
+                    return sample.animation == first->animation && sample.weight > 0.0f;
+                };
+                if (std::any_of(faces.begin(), first, contributes) ||
+                    std::ranges::count_if(faces, contributes) < 2 ||
+                    std::ranges::any_of(faces, [&](const auto& sample) {
+                        return contributes(sample) && (!sample.clip || sample.loop ||
+                            !std::isfinite(sample.weight) || !std::isfinite(sample.time));
+                    }))
+                    continue;
+
+                const auto info = animations(first->animation);
+                if (!info || !std::isfinite(info->duration) || info->duration <= 0.0f)
+                    continue;
+                double time = 0.0, weight = 0.0;
+                for (const auto& sample : faces)
+                    if (contributes(sample))
+                    {
+                        time += static_cast<double>(sample.weight) * std::clamp(sample.time, 0.0f, info->duration);
+                        weight += sample.weight;
+                    }
+                const auto mixed = static_cast<float>(time / weight);
+                // Preserve every clip's authored weight, timing keys, and source samples outside the overlap.
+                for (auto& sample : faces)
+                    if (contributes(sample))
+                        sample.time = mixed;
+            }
+        }
+    }  // namespace
+
     std::vector<FaceSample> GetFace(const Types::Actor& actor, std::uint32_t tick, const AnimationLookup& animations)
     {
         auto face = GetFaceClips(actor, tick);
         float clips = 0.0f;
         for (const auto& sample : face)
             clips += sample.weight;
-        if (actor.face != Types::ActorFace::Auto || clips >= 1.0f - 1e-6f)
-            return face;
-        for (auto sample : GetAutomaticFace(actor, tick, animations))
-        {
-            sample.weight *= 1.0f - clips;
-            face.push_back(std::move(sample));
-        }
+        if (actor.face == Types::ActorFace::Auto && clips < 1.0f - 1e-6f)
+            for (auto sample : GetAutomaticFace(actor, tick, animations))
+            {
+                sample.weight *= 1.0f - clips;
+                face.push_back(std::move(sample));
+            }
+        BlendRepeatedFaceSourceTime(face, animations, actor.face == Types::ActorFace::Auto);
         return face;
     }
 
@@ -4569,7 +4724,7 @@ namespace IWXMVM::ActorLogic
             // it; a clip that doesn't loop plays it once
             const auto lastTick = std::min<std::uint32_t>(until, end);
             const auto lastPlay = static_cast<std::int64_t>(
-                std::floor(((lastTick - clip.start) / 1000.0 * clip.speed + clip.offset) / duration));
+                std::floor((ClipClock::ReloadWindowSeconds(clip.offset, clip.speed, lastTick - clip.start)) / duration));
             const auto fromPlay = clip.loop ? std::max(firstPlay, lastPlay - RECENT_RELOAD_PLAYS) : firstPlay;
             const auto toPlay = clip.loop ? lastPlay + 1 : firstPlay;
             for (auto play = fromPlay; play <= toPlay; ++play)
@@ -4594,7 +4749,7 @@ namespace IWXMVM::ActorLogic
         if (!clip.loop || duration <= 0.0f)
             return 0;
         const auto playing = tick >= clip.start && tick < clip.End();
-        const auto seconds = clip.offset + (playing ? tick - clip.start : 0) / 1000.0 * std::max(clip.speed, 0.0f);
+        const auto seconds = ClipClock::LoopSeconds(clip.offset, clip.speed, playing ? tick - clip.start : 0u);
         return static_cast<std::int64_t>(std::floor(seconds / duration));
     }
 
@@ -4602,8 +4757,8 @@ namespace IWXMVM::ActorLogic
     {
         if (duration <= 0.0f)
             return 0.0f;
-        const auto elapsed = (static_cast<double>(tick) - static_cast<double>(clip.start)) / 1000.0;
-        return static_cast<float>((clip.offset + elapsed * std::max(clip.speed, 0.0f)) / duration -
+        const auto elapsed = static_cast<double>(tick) - static_cast<double>(clip.start);
+        return static_cast<float>(ClipClock::LoopSeconds(clip.offset, clip.speed, elapsed) / duration -
                                   static_cast<double>(play));
     }
 
@@ -4615,7 +4770,7 @@ namespace IWXMVM::ActorLogic
         const auto seconds = (static_cast<float>(play) + time) * duration - clip.offset;
         if (seconds < 0.0f)
             return std::nullopt;
-        return clip.start + static_cast<std::uint32_t>(std::ceil(seconds / clip.speed * 1000.0f - 0.001f));
+        return clip.start + static_cast<std::uint32_t>(ClipClock::FirstCueOffsetMs(seconds, clip.speed));
     }
 
     ReloadState GetReloadState(const Reload& reload, std::uint32_t tick)
@@ -4809,6 +4964,54 @@ namespace IWXMVM::ActorLogic
         Normalize(actor);
     }
 
+    bool SetFaceSpeedRamp(Types::ActorClip& clip, double startRate, double middleRate, double endRate)
+    {
+        if (clip.anchor != Types::ActorAnchor::Time || clip.chain != Types::ActorChain::None ||
+            clip.length < 2 || clip.length > ClipClock::RateCurve::MaxDurationMs)
+            return false;
+        const std::array points{ClipClock::RatePoint{0, startRate},
+                                ClipClock::RatePoint{clip.length / 2, middleRate},
+                                ClipClock::RatePoint{clip.length, endRate}};
+        if (!ClipClock::RateCurve::Build(points, clip.length))
+            return false;
+        clip.faceRatePoints.assign(points.begin(), points.end());
+        return true;
+    }
+
+    std::optional<std::uint32_t> GetFaceOnceLength(const Types::ActorClip& clip, float sourceDuration)
+    {
+        const auto remaining = (static_cast<double>(sourceDuration) - clip.offset) * 1000.0;
+        if (!std::isfinite(remaining) || remaining <= 0.0)
+            return std::nullopt;
+
+        double elapsed = 0;
+        if (const auto curve = GetFaceRateCurve(clip))
+        {
+            if (const auto within = curve->FirstTickAt(remaining))
+                elapsed = *within;
+            else
+            {
+                // Playback continues at the final rate when the clip extends past its ramp.
+                const auto end = clip.faceRatePoints.back().elapsedMs;
+                const auto rate = curve->RateAt(end);
+                if (rate <= 0.0)
+                    return std::nullopt;
+                elapsed = end + (remaining - curve->SourceElapsedMs(end)) / rate;
+            }
+        }
+        else
+        {
+            if (!std::isfinite(clip.speed) || clip.speed <= 0.0f)
+                return std::nullopt;
+            elapsed = remaining / clip.speed;
+        }
+
+        // Keep the clip end and its normal fade-out window representable.
+        const auto limit = UINT32_MAX - std::max(clip.start, FACE_BLEND);
+        const auto rounded = std::max(1.0, std::ceil(elapsed));
+        return rounded <= limit ? std::optional(static_cast<std::uint32_t>(rounded)) : std::nullopt;
+    }
+
     Types::ActorClip TrimClipStart(const Types::ActorClip& clip, std::int64_t start, std::uint32_t minLength)
     {
         const auto end = static_cast<std::int64_t>(clip.End());
@@ -4817,6 +5020,31 @@ namespace IWXMVM::ActorLogic
         // the animation stays where it was on the timeline
         trimmed.offset =
             std::max(0.0f, clip.offset + (start - static_cast<std::int64_t>(clip.start)) / 1000.0f * clip.speed);
+        if (!clip.faceRatePoints.empty())
+        {
+            // No implicit negative-time extrapolation for authored source curves.
+            start = std::max(start, static_cast<std::int64_t>(clip.start));
+            const auto windowStart = static_cast<std::uint32_t>(start - clip.start);
+            const auto duration = clip.faceRatePoints.back().elapsedMs;
+            if (windowStart == 0)
+                trimmed.offset = clip.offset;
+            else if (windowStart < duration)
+            {
+                if (const auto slice = ClipClock::CropRateCurve(clip.faceRatePoints, duration, windowStart, duration))
+                {
+                    trimmed.offset = static_cast<float>(clip.offset + slice->sourceAdvanceMs / 1000.0);
+                    trimmed.faceRatePoints = slice->points;
+                }
+            }
+            else if (const auto clock = ClipClock::RateCurve::Build(clip.faceRatePoints, duration))
+            {
+                const auto lastRate = clock->RateAt(duration);
+                trimmed.offset = static_cast<float>(clip.offset +
+                    (clock->SourceElapsedMs(duration) + (windowStart - duration) * lastRate) / 1000.0);
+                const auto remaining = static_cast<std::uint32_t>(std::max<std::int64_t>(end - start, 1));
+                trimmed.faceRatePoints = {{0, lastRate}, {std::min(remaining, ClipClock::RateCurve::MaxDurationMs), lastRate}};
+            }
+        }
         trimmed.start = static_cast<std::uint32_t>(start);
         trimmed.length = static_cast<std::uint32_t>(std::max<std::int64_t>(end - start, 1));
         return trimmed;
@@ -6262,7 +6490,7 @@ namespace IWXMVM::ActorLogic
 
     namespace
     {
-        nlohmann::json ClipToJson(const Types::ActorClip& clip)
+        nlohmann::json ClipToJson(const Types::ActorClip& clip, bool face = false)
         {
             auto node = nlohmann::json{
                 {"animation", clip.animation},
@@ -6299,12 +6527,33 @@ namespace IWXMVM::ActorLogic
                 node["anchorOffset"] = clip.anchorOffset;
                 node["anchorPoint"] = clip.anchorPoint;
             }
+            if (face && clip.smoothFaceBlend)
+                node["smoothFaceBlend"] = true;
+            if (!face && clip.bodyBlendEase)
+                node["bodyBlendEase"] = clip.bodyBlendEase;
+            if (face && clip.faceStrength != 100)
+                node["faceStrength"] = clip.faceStrength;
+            if (!clip.faceRatePoints.empty())
+                if (auto encoded = ClipClock::RateCurveToJson(clip.faceRatePoints, clip.faceRatePoints.back().elapsedMs))
+                    node[ClipClock::RateCurveField] = std::move(*encoded);
             return node;
         }
 
-        Types::ActorClip ClipFromJson(const nlohmann::json& node)
+        Types::ActorClip ClipFromJson(const nlohmann::json& node, bool face = false)
         {
             Types::ActorClip clip;
+            if (const auto data = node.find(ClipClock::RateCurveField); face && data != node.end() && data->is_object())
+            {
+                const auto points = data->find("points");
+                if (points != data->end() && points->is_array() && !points->empty() &&
+                    points->back().is_array() && points->back().size() == 2 && (*points).back()[0].is_number_integer())
+                {
+                    const auto end = points->back()[0].get<double>();
+                    if (end > 0 && end <= ClipClock::RateCurve::MaxDurationMs)
+                        if (auto loaded = ClipClock::RateCurveFromJson(*data, static_cast<std::uint32_t>(end)))
+                            clip.faceRatePoints = std::move(loaded->points);
+                }
+            }
             clip.animation = node.value("animation", "");
             clip.start = node.value("start", 0u);
             clip.length = std::max(node.value("length", 3000u), 1u);
@@ -6312,6 +6561,12 @@ namespace IWXMVM::ActorLogic
             clip.offset = node.value("offset", 0.0f);
             clip.loop = node.value("loop", true);
             clip.blendIn = node.value("blendIn", 250u);
+            if (const auto curve = node.find("smoothFaceBlend"); face && curve != node.end() && curve->is_boolean())
+                clip.smoothFaceBlend = curve->get<bool>();
+            if (const auto curve = node.find("bodyBlendEase"); !face && curve != node.end() && curve->is_number_integer())
+                clip.bodyBlendEase = static_cast<std::uint8_t>(std::clamp(curve->get<double>(), 0.0, 100.0));
+            if (const auto strength = node.find("faceStrength"); face && strength != node.end() && strength->is_number_integer())
+                clip.faceStrength = static_cast<std::uint8_t>(std::clamp(strength->get<double>(), 0.0, 100.0));
             clip.moves = node.value("moves", true);
             clip.direction = static_cast<Types::ActorWalkDirection>(
                 std::clamp(node.value("direction", 0), 0, static_cast<int>(Types::ActorWalkDirection::Right)));
@@ -6439,11 +6694,47 @@ namespace IWXMVM::ActorLogic
         }
     }  // namespace
 
+    namespace
+    {
+        std::optional<int> ReadBlinkStrength(const nlohmann::json& node, const char* field)
+        {
+            if (const auto found = node.find(field); found != node.end() && found->is_number_integer())
+                return static_cast<int>(std::clamp(found->get<double>(), 0.0, 100.0));
+            return std::nullopt;
+        }
+
+        void WriteBlink(nlohmann::json& node, const ActorBlink::Settings& blink)
+        {
+            if (blink.strength != 100 || blink.seed)
+            {
+                auto& saved = node["blink"];
+                saved = {{"strength", blink.strength}};
+                if (blink.seed)
+                    saved["seed"] = *blink.seed;
+            }
+        }
+
+        ActorBlink::Settings ReadBlink(const nlohmann::json& node)
+        {
+            ActorBlink::Settings blink;
+            if (const auto saved = node.find("blink"); saved != node.end() && saved->is_object())
+            {
+                if (auto strength = ReadBlinkStrength(*saved, "strength"))
+                    blink.strength = static_cast<std::uint8_t>(*strength);
+                if (const auto seed = saved->find("seed"); seed != saved->end() && seed->is_number_integer())
+                    if (const auto value = seed->get<double>(); value >= 0 && value <= UINT32_MAX)
+                        blink.seed = static_cast<std::uint32_t>(value);
+            }
+            return blink;
+        }
+    }
+
     nlohmann::json LookToJson(const Types::Actor& actor)
     {
         return {{"models", actor.models}, {"character", actor.character},
                 {"weapon", actor.weapon}, {"attachments", actor.attachments},
                 {"camo", actor.camo},     {"facePaint", actor.facePaint},
+                {"blinkStrength", actor.blink.strength},
                 {"laserColor", actor.laserColor},
                 {"laserBeam", actor.laserBeam},
                 {"laserRange", actor.laserRange},
@@ -6471,6 +6762,9 @@ namespace IWXMVM::ActorLogic
         actor.gunOffset = VectorFromJson(look, "gunOffset");
         actor.gunAngles = VectorFromJson(look, "gunAngles");
         actor.facePaint = look.value("facePaint", 0);
+        // Presets carry the strength, not another actor's phase. Older presets leave it as it is.
+        if (const auto blink = ReadBlinkStrength(look, "blinkStrength"))
+            ActorBlink::SetStrength(actor.blink, actor.id, *blink);
         actor.stowedWeapon = look.value("stowedWeapon", "");
         actor.stowedAttachments = look.value("stowedAttachments", std::vector<std::string>{});
         actor.stowedCamo = look.value("stowedCamo", 0);
@@ -6484,16 +6778,16 @@ namespace IWXMVM::ActorLogic
         for (const auto* row : {&actor.clips, &actor.faceClips})
             if (!row->empty())
                 first = std::min(first, row->front().start);
-        const auto list = [&](const std::vector<Types::ActorClip>& clips) {
+        const auto list = [&](const std::vector<Types::ActorClip>& clips, bool face) {
             auto list = nlohmann::json::array();
             for (auto clip : clips)
             {
                 clip.start -= first;
-                list.push_back(ClipToJson(clip));
+                list.push_back(ClipToJson(clip, face));
             }
             return list;
         };
-        return {{"clips", list(actor.clips)}, {"faceClips", list(actor.faceClips)}};
+        return {{"clips", list(actor.clips, false)}, {"faceClips", list(actor.faceClips, true)}};
     }
 
     void ApplyClips(Types::Actor& actor, const nlohmann::json& clips, std::uint32_t tick)
@@ -6502,7 +6796,7 @@ namespace IWXMVM::ActorLogic
         const auto add = [&](const nlohmann::json& list, bool face) {
             for (const auto& node : list)
             {
-                auto clip = ClipFromJson(node);
+                auto clip = ClipFromJson(node, face);
                 clip.start += tick;
                 if (face)
                     AddFaceClip(actor, std::move(clip));
@@ -6569,18 +6863,41 @@ namespace IWXMVM::ActorLogic
         return copies;
     }
 
-    nlohmann::json SceneToJson(const Scene& scene, const std::string& demoName)
+    bool SwitchClipTake(Types::ActorClip& clip, std::string_view animation, bool defaultLoop)
+    {
+        if (clip.chain != Types::ActorChain::None)
+            return false;
+        const ClipTakeArchive::Choice current{clip.animation, clip.offset, clip.loop};
+        auto selected = ClipTakeArchive::Select(current, clip.alternateTakes, animation, defaultLoop);
+        if (!selected)
+            return false;
+        clip.animation = std::move(selected->selected.animation);
+        clip.offset = selected->selected.offset;
+        clip.loop = selected->selected.loop;
+        clip.alternateTakes = std::move(selected->alternates);
+        return true;
+    }
+
+    nlohmann::json SceneToJson(const Scene& scene, const std::string& demoName, std::string_view clipTakeScope)
     {
         using json = nlohmann::json;
+        const bool saveTakes = ClipTakeArchive::ValidKey(clipTakeScope);
+        ClipTakeArchive::Budget takes;
+        const auto encodeClip = [&](const Types::ActorClip& clip, ClipTakeArchive::Track track) {
+            auto node = ClipToJson(clip, track == ClipTakeArchive::Track::Face);
+            if (saveTakes && clip.chain == Types::ActorChain::None && !clip.alternateTakes.empty())
+                ClipTakeArchive::Write(node, track, clip.animation, clip.alternateTakes, takes);
+            return node;
+        };
         json list = json::array();
         for (const auto& actor : scene.actors)
         {
             json clips = json::array();
             for (const auto& clip : actor.clips)
-                clips.push_back(ClipToJson(clip));
+                clips.push_back(encodeClip(clip, ClipTakeArchive::Track::Body));
             json faceClips = json::array();
             for (const auto& clip : actor.faceClips)
-                faceClips.push_back(ClipToJson(clip));
+                faceClips.push_back(encodeClip(clip, ClipTakeArchive::Track::Face));
             json keys = json::array();
             for (const auto& key : actor.keys)
                 keys.push_back({{"tick", key.tick},
@@ -6700,6 +7017,8 @@ namespace IWXMVM::ActorLogic
                   {"offset", {attachment.offset.x, attachment.offset.y, attachment.offset.z}},
                   {"yaw", attachment.yaw}}},
             });
+            WriteBlink(list.back(), actor.blink);
+            Types::TrackFolderMembership::Write(list.back(), actor.timelineFolder);
             // (a flying killstreak's alone: scenes of others stay as they were)
             if (actor.flyHeight > 0.0f)
                 list.back()["flyHeight"] = actor.flyHeight;
@@ -6828,6 +7147,29 @@ namespace IWXMVM::ActorLogic
                 if (!prop->baseClip.empty()) placement["baseClip"] = prop->baseClip;
                 if (!prop->upperClip.empty()) placement["upperClip"] = prop->upperClip;
                 if (!prop->materialTextures.empty()) placement["materialTextures"] = prop->materialTextures;
+                if (!prop->materialUv.empty()) placement["materialUv"] = prop->materialUv;
+                if (!prop->materialOpacity.empty()) placement["materialOpacity"] = prop->materialOpacity;
+                if (!prop->materialNormals.empty()) placement["materialNormals"] = prop->materialNormals;
+                if (!prop->stockImages.empty()) placement["stockImages"] = prop->stockImages;
+                Types::PropPositionMode::Write(placement, *prop);
+                if (!prop->note.empty()) placement["note"] = Types::PropNote::Trim(prop->note);
+                const auto pivot = prop->rotationPivot;
+                if (pivot != glm::vec3(0.0f) && Types::ActorPlacedProp::ValidGizmoPivot(pivot))
+                    placement["rotationPivot"] = {pivot.x, pivot.y, pivot.z};
+                if (const auto& source = prop->replacesMapProp)
+                {
+                    const auto& pos = source->position;
+                    placement["replacesMapProp"] = {{"world", source->world}, {"index", source->index},
+                                                    {"model", source->model}, {"position", {pos.x, pos.y, pos.z}}};
+                    if (source->parentIndex)
+                        placement["replacesMapProp"]["parentIndex"] = *source->parentIndex;
+                    if (const auto& pose = source->originalPose)
+                    {
+                        auto& saved = placement["replacesMapProp"];
+                        saved["angles"] = {pose->angles.x, pose->angles.y, pose->angles.z};
+                        saved["scale"] = pose->scale;
+                    }
+                }
                 if (!prop->materialTints.empty())
                     list.back()["placedProp"]["materialTints"] = prop->materialTints;
             }
@@ -6836,6 +7178,8 @@ namespace IWXMVM::ActorLogic
             {
                 auto& node = list.back()["placedProp"];
                 node["image"] = prop->image;
+                if (prop->imageSheet && Types::ImageSheet::Valid(*prop->imageSheet))
+                    node["imageSheet"] = Types::ImageSheet::Write<json>(*prop->imageSheet);
                 node["imageOpacity"] = prop->imageOpacity;
                 node["imageBrightness"] = prop->imageBrightness;
                 node["imageFacesCamera"] = prop->imageFacesCamera;
@@ -6865,26 +7209,42 @@ namespace IWXMVM::ActorLogic
                 list.back()["looks"] = looks;
             }
         }
-        return {{"demo", demoName}, {"pack", scene.pack}, {"players", scene.players}, {"actors", list}};
+        nlohmann::json root{{"demo", demoName}, {"pack", scene.pack}, {"players", scene.players}, {"actors", list}};
+        if (!scene.worldMaterials.empty())
+            root["worldMaterials"] = scene.worldMaterials;
+        if (takes.remaining < ClipTakeArchive::MaxSceneChoices)
+            ClipTakeArchive::StampScope(root, clipTakeScope);
+        return root;
     }
 
-    Scene SceneFromJson(const nlohmann::json& root, std::uint32_t demoEndTick)
+    Scene SceneFromJson(const nlohmann::json& root, std::uint32_t demoEndTick, std::string_view clipTakeScope)
     {
         using json = nlohmann::json;
+        const bool loadTakes = ClipTakeArchive::ScopeMatches(root, clipTakeScope);
+        ClipTakeArchive::Budget takes;
+        const auto decodeClip = [&](const json& node, ClipTakeArchive::Track track) {
+            auto clip = ClipFromJson(node, track == ClipTakeArchive::Track::Face);
+            if (loadTakes && clip.chain == Types::ActorChain::None)
+                clip.alternateTakes = ClipTakeArchive::Read(node, loadTakes, track, clip.animation, takes);
+            return clip;
+        };
         Scene scene;
         scene.pack = root.value("pack", "");
         scene.players = root.value("players", json::object());
+        if (const auto materials = root.find("worldMaterials"); materials != root.end() && materials->is_object())
+            scene.worldMaterials = *materials;
         for (const auto& node : root.at("actors"))
         {
             Types::Actor actor;
             actor.id = static_cast<std::uint32_t>(scene.actors.size() + 1);
             actor.name = node.value("name", "");
+            actor.timelineFolder = Types::TrackFolderMembership::Read(node);
             actor.models = node.value("models", std::vector<std::string>{});
             actor.character = node.value("character", "");
             // (a map character saved with its faction's head_1 gets its body's own: see CharacterLogic::GiveOwnHead)
             Components::CharacterLogic::GiveOwnHead(actor.models, actor.character);
             for (const auto& clipNode : node.value("clips", json::array()))
-                actor.clips.push_back(ClipFromJson(clipNode));
+                actor.clips.push_back(decodeClip(clipNode, ClipTakeArchive::Track::Body));
             if (const auto overlay = node.find("upperBodyOverlay"); overlay != node.end() && overlay->is_object())
                 actor.upperBodyOverlay = ClipFromJson(*overlay);
             if (const auto mask = node.find("overlayMask"); mask != node.end() && mask->is_string())
@@ -6911,8 +7271,9 @@ namespace IWXMVM::ActorLogic
             // (scenes from before faces keep them still, as they were)
             actor.face = static_cast<Types::ActorFace>(
                 std::clamp(node.value("face", 0), 0, static_cast<int>(Types::ActorFace::Auto)));
+            actor.blink = ReadBlink(node);
             for (const auto& clipNode : node.value("faceClips", json::array()))
-                actor.faceClips.push_back(ClipFromJson(clipNode));
+                actor.faceClips.push_back(decodeClip(clipNode, ClipTakeArchive::Track::Face));
             const auto position = node.value("position", std::vector<float>{0, 0, 0});
             if (position.size() == 3)
                 actor.position = {position[0], position[1], position[2]};
@@ -7090,12 +7451,71 @@ namespace IWXMVM::ActorLogic
                                                           .clipRig = prop->value("clipRig", ""),
                                                           .baseClip = prop->value("baseClip", ""),
                                                           .upperClip = prop->value("upperClip", ""),
-                                                          .materialTextures = prop->value("materialTextures", decltype(Types::ActorPlacedProp::materialTextures){})};
+                                                          .materialTextures = prop->value("materialTextures", decltype(Types::ActorPlacedProp::materialTextures){}),
+                                                          .materialOpacity = prop->value("materialOpacity", decltype(Types::ActorPlacedProp::materialOpacity){}),
+                                                          .materialNormals = prop->value("materialNormals", decltype(Types::ActorPlacedProp::materialNormals){})};
+            if (actor.placedProp)
+            {
+                const auto& prop = node["placedProp"];
+                if (const auto note = prop.find("note"); note != prop.end() && note->is_string())
+                    actor.placedProp->note = Types::PropNote::Trim(note->get_ref<const std::string&>());
+                if (const auto pivot = prop.find("rotationPivot"); pivot != prop.end() && pivot->is_array() &&
+                    pivot->size() == 3 && std::ranges::all_of(*pivot, [](const auto& v) { return v.is_number(); }))
+                {
+                    const auto value = VectorFromJson(prop, "rotationPivot");
+                    if (Types::ActorPlacedProp::ValidGizmoPivot(value))
+                        actor.placedProp->rotationPivot = value;
+                }
+                if (const auto uv = prop.find("materialUv"); uv != prop.end())
+                    actor.placedProp->materialUv = Types::MaterialUv::Read(*uv);
+                if (const auto saved = prop.find("stockImages"); saved != prop.end() && saved->is_object())
+                    for (const auto& item : saved->items())
+                        if (item.key().size() <= 512 && item.value().is_string() &&
+                            item.value().get_ref<const std::string&>().size() <= 512 &&
+                            actor.placedProp->stockImages.size() < 32)
+                            actor.placedProp->stockImages.emplace(item.key(), item.value().get<std::string>());
+                if (const auto source = prop.find("replacesMapProp"); source != prop.end() && source->is_object())
+                {
+                    const auto world = source->value("world", "");
+                    const auto model = source->value("model", "");
+                    const auto index = source->value("index", UINT32_MAX);
+                    const auto pos = source->find("position");
+                    if (!world.empty() && !model.empty() && index < UINT16_MAX && pos != source->end() &&
+                        pos->is_array() && pos->size() == 3)
+                    {
+                        Types::BakedPropSource original{world, index, model, VectorFromJson(*source, "position")};
+                        const auto parent = source->find("parentIndex");
+                        if (parent != source->end() && parent->is_number_unsigned() && *parent < UINT16_MAX &&
+                            *parent != index)
+                            original.parentIndex = parent->get<std::uint32_t>();
+                        const auto angles = source->find("angles");
+                        const auto scale = source->value("scale", 0.0f);
+                        if (angles != source->end() && angles->is_array() && angles->size() == 3 &&
+                            scale >= MIN_PROP_SCALE && scale <= MAX_PROP_SCALE)
+                            original.originalPose = Types::BakedPropPose{VectorFromJson(*source, "angles"), scale};
+                        // Migrate the generated labels from older scenes while leaving user names intact.
+                        auto legacy = LegacyPropBaseName(model);
+                        while (!legacy.empty() && (std::isdigit(static_cast<unsigned char>(legacy.back())) ||
+                                                   legacy.back() == ' '))
+                            legacy.pop_back();
+                        const auto prefix = legacy + ' ';
+                        if (actor.name.starts_with(prefix) && actor.name.size() > prefix.size())
+                        {
+                            const auto number = std::string_view(actor.name).substr(prefix.size());
+                            if (std::ranges::all_of(number, [](unsigned char c) { return std::isdigit(c) != 0; }))
+                                actor.name = std::format("{} {}", GetPropBaseName(model), number);
+                        }
+                        actor.placedProp->replacesMapProp = std::move(original);
+                    }
+                }
+            }
             if (const auto prop = node.find("placedProp");
                 prop != node.end() && prop->is_object() && actor.placedProp && prop->contains("image"))
             {
                 auto& placed = *actor.placedProp;
                 placed.image = prop->value("image", "");
+                if (const auto sheet = prop->find("imageSheet"); sheet != prop->end())
+                    placed.imageSheet = Types::ImageSheet::Read(*sheet);
                 placed.imageOpacity = std::clamp(prop->value("imageOpacity", 1.0f), 0.0f, 1.0f);
                 placed.imageBrightness = std::clamp(prop->value("imageBrightness", 1.0f), 0.0f, 20.0f);
                 placed.imageFacesCamera = prop->value("imageFacesCamera", false);
@@ -7111,6 +7531,8 @@ namespace IWXMVM::ActorLogic
                     placed.imageOffset = {(*offset)[0].get<float>(), (*offset)[1].get<float>(),
                                           (*offset)[2].get<float>()};
             }
+            if (actor.placedProp)
+                Types::PropPositionMode::Read(node["placedProp"], *actor.placedProp);
             if (const auto damage = node.find("damage"); damage != node.end() && damage->is_object())
             {
                 actor.damage = static_cast<Types::ActorDamage>(

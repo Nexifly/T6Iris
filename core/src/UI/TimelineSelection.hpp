@@ -39,6 +39,12 @@ namespace IWXMVM::UI::TimelineSelection
     Item KeyItem(Types::KeyframeablePropertyType property, std::int32_t keyframeId);
     Item BarItem(const Types::Actor& actor);
     bool IsBar(const Item& item);
+    // Session-only protection for actor clip, event and placement edits made from the timeline.
+    void SetActorLocked(std::uint32_t actor, bool locked);
+    bool IsActorLocked(std::uint32_t actor);
+    void ClearActorLocks();
+    bool IsLocked(const Item& item);
+    bool HasLockedSelection();
     // what an item is to the side panel, which shows it (a key of the campath is a node)
     PanelLogic::Kind GetPanelKind(const Item& item);
 
@@ -71,6 +77,7 @@ namespace IWXMVM::UI::TimelineSelection
     // The copies and pasted items become the selection.
     std::size_t Delete();
     std::size_t Duplicate();
+    std::size_t DuplicateKeyRangeTo(std::uint32_t playhead, std::uint32_t endTick);
     std::size_t Copy();
     std::size_t Paste(std::uint32_t tick);
     std::size_t CountCopied();
