@@ -6,10 +6,13 @@
 #include "Components/AnimationCatalogLogic.hpp"
 #include "Components/TransitionLogic.hpp"
 #include "Components/VehicleLogic.hpp"
+#include "Components/SessionDiagnostics.hpp"
 
+#include <array>
 #include <set>
 
 namespace IWXMVM::Components::Props { struct HeldPose; }
+namespace IWXMVM::Components::ActorClipTimingBatch { struct Edit; }
 
 namespace IWXMVM::Components::Actors
 {
@@ -19,7 +22,16 @@ namespace IWXMVM::Components::Actors
 
     void Initialize();
     // saves a change made in the last moment, which is saved 500 ms after the last one otherwise (as the mod unloads)
-    void SaveIfChanged();
+    SessionDiagnostics::Attempt SaveIfChanged();
+    bool RefreshSceneAssetSummary();
+    enum class VariantSlot { Unknown, Empty, Legacy, Combined };
+    struct VariantSlots
+    {
+        std::uint64_t replayEpoch = 0;
+        std::array<VariantSlot, 6> slots{};
+    };
+    std::optional<VariantSlots> GetSceneVariantSlots();
+    std::string PropVariant(unsigned slot, bool store, std::optional<std::uint64_t> replaceEpoch = {});
 
     // The game sets what it offers whenever it changes (another map or pack), on its own thread
     void SetCatalog(std::shared_ptr<const Types::ActorCatalog> catalog);
@@ -30,6 +42,8 @@ namespace IWXMVM::Components::Actors
 
     // Adds an actor (its id and, if empty, its name are given here) and returns its id
     std::uint32_t Add(Types::Actor actor);
+    // UI-thread: prepare existing Rush stock group from genuine picker hits. Selection alone never edits the pins.
+    void ArmRushStockGroup(std::uint32_t id, void (*notify)(const char*));
     // Ends a held prop and begins an independent world prop in one history entry.
     bool HandOffProp(const Types::Actor& giver, const Types::Actor& receiver, std::size_t slot,
                      std::uint32_t tick, bool rightHand);
@@ -42,10 +56,15 @@ namespace IWXMVM::Components::Actors
     // with sameStep, the change is part of the last undo step (the game placing what the UI asked for); the step is
     // named by the label ("delete clip"), else "change" and the actor's name
     void Update(const Types::Actor& actor, bool sameStep = false, std::string_view label = {});
+    // One undo step or no changes, including when the replay or any affected row became stale.
+    bool CommitClipTimingBatch(std::uint32_t expectedGeneration, std::uint32_t endTick,
+                               std::span<const ActorClipTimingBatch::Edit> edits);
     void Remove(std::uint32_t id);
     void Clear();
     // puts the actors in that order of their ids, which all of them are in, as a step to undo
     void Reorder(std::span<const std::uint32_t> order);
+    // Move one scene row into a named folder within its native timeline group. An empty name unfiles it.
+    bool SetTimelineFolder(std::uint32_t actor, std::string_view folder);
 
     // Undoes or redoes the last step of changes to the actors; returns whether there was one. The changes made until
     // EndEditStep are one step: the UI ends it whenever nothing is being dragged or typed. Each step is one of the
@@ -283,11 +302,14 @@ namespace IWXMVM::Components::Actors
         // the ground nearest the origin, up or down (Clip to nearest ground), not where a ray from it hits first:
         // the game looks from a little above, and from higher while that is inside something solid
         bool clip = false;
+        // For a 3D prop, align local up to the hit normal instead of keeping it upright.
+        bool alignPropToSurface = false;
     };
     // (where it stands at the timeline's tick, or the tick given)
     void RequestPlacement(std::uint32_t id, glm::vec3 origin, glm::vec3 direction,
                           std::optional<std::size_t> waypoint = std::nullopt, std::optional<float> yaw = std::nullopt,
                           std::optional<std::uint32_t> tick = std::nullopt);
+    void RequestPropSurfaceAlignment(std::uint32_t id, glm::vec3 origin, glm::vec3 direction);
     // Clip to nearest ground: the actor (or the point of its path) at a place goes to the map's ground nearest it, a
     // floor it has sunk into as well as one below it, keeping its facing; where the game finds none it stays
     void RequestClipToGround(std::uint32_t id, glm::vec3 position, std::optional<std::size_t> waypoint = std::nullopt);

@@ -1,5 +1,6 @@
 #pragma once
 #include "UI/LayoutMath.hpp"
+#include "UI/SavedLayouts.hpp"
 
 #include <imgui_internal.h>
 
@@ -35,8 +36,15 @@ namespace IWXMVM::UI::Layout
     };
     void Apply(Preset preset);
     void Apply(const LayoutMath::Sizes& sizes);
+    void ApplyProfile(const SavedLayouts::Profile& profile);
+    SavedLayouts::Profile CaptureProfile(bool includeShortcuts);
+    bool ShortcutsMatch(const SavedLayouts::Profile& profile);
+    // Reset only pane dimensions; preserve Vegas behavior and loaded project/shortcut overrides.
+    void ResetGeometry();
 
     LayoutMath::Sizes GetSizes();
+    // Non-mutating preview of how a workspace fits the current window and playback mode.
+    LayoutMath::Layout MeasureWorkspace(const LayoutMath::Sizes& sizes);
     // the UI scale (1 for the font sized from the window's width), saved at once
     void SetScale(float scale);
 

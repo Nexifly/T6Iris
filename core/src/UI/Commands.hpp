@@ -62,6 +62,8 @@ namespace IWXMVM::UI::Commands
     void SetChords(std::string_view id, std::optional<std::vector<ImGuiKeyChord>> chords);
     bool IsCustomized(std::string_view id);
     void ResetAll();
+    // The workspace switch may replace all overrides. Rebuild the dispatch cache before the next key press.
+    void InvalidateBindings();
 
     // the commands a press of one of this one's chords could also run (see CommandDispatch::Conflict), in the order a
     // press tries them; with chords, as they would be with those (a key about to be set)

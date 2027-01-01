@@ -20,6 +20,9 @@ namespace IWXMVM::T6::Bones
         std::set<BoneKey> requests;                // under mutex
         std::map<BoneKey, Types::BoneData> found;  // under mutex
         std::array<std::string, MAX_CLIENTS> names;  // under mutex, empty for one not there
+        std::array<bool, MAX_CLIENTS> requestedPlayerTags{};
+        std::array<std::vector<std::string>, MAX_CLIENTS> playerTags;
+        std::uint64_t playerTagsReadAt = 0;
         std::uint64_t namesReadAt = 0;              // client thread
 
         void ReadNames()
@@ -113,6 +116,39 @@ namespace IWXMVM::T6::Bones
         return index && GetWorldBoneByIndex(pose, obj, *index, axis, origin);
     }
 
+    std::vector<std::string> ReadDObjBoneNames(const void* object)
+    {
+        std::vector<std::string> names;
+        if (!object)
+            return names;
+        using ConvertString = const char*(__cdecl*)(unsigned int);
+        const auto convert = reinterpret_cast<ConvertString>(GetGameAddresses().SL_ConvertToString());
+        const auto obj = static_cast<const std::uint8_t*>(object);
+        const auto models = *reinterpret_cast<const std::uint8_t* const* const*>(obj + 0x78);
+        const auto count = std::min<unsigned>(obj[9], 32);
+        for (unsigned m = 0; models && m < count; ++m)
+        {
+            const auto model = models[m];
+            if (!model)
+                continue;
+            const auto tags = *reinterpret_cast<const std::uint16_t* const*>(model + 8);
+            for (unsigned b = 0; tags && b < model[4]; ++b)
+                if (const auto text = tags[b] ? convert(tags[b]) : nullptr; text && *text)
+                    if (std::ranges::find(names, text) == names.end())
+                        names.emplace_back(text);
+        }
+        return names;
+    }
+
+    std::vector<std::string> GetPlayerBoneNames(std::int32_t clientNum)
+    {
+        if (clientNum < 0 || clientNum >= MAX_CLIENTS)
+            return {};
+        std::lock_guard lock(mutex);
+        requestedPlayerTags[clientNum] = true;
+        return playerTags[clientNum];
+    }
+
     std::vector<Types::Entity> GetEntities()
     {
         std::vector<Types::Entity> entities;
@@ -161,6 +197,28 @@ namespace IWXMVM::T6::Bones
     {
         clientThread = GetCurrentThreadId();
         ReadNames();
+
+        const auto now = GetTickCount64();
+        if (now - playerTagsReadAt >= 250)
+        {
+            playerTagsReadAt = now;
+            std::array<bool, MAX_CLIENTS> requested{};
+            {
+                std::lock_guard lock(mutex);
+                requested.swap(requestedPlayerTags);
+            }
+            const bool playing = Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo;
+            for (std::int32_t client = 0; client < MAX_CLIENTS; ++client)
+            {
+                if (!requested[client])
+                    continue;
+                const auto entity = playing ? GetEntity(client) : nullptr;
+                auto tags = ReadDObjBoneNames(entity && entity->nextState.eType == Structures::ET_PLAYER
+                                                  ? GetDObj(entity) : nullptr);
+                std::lock_guard lock(mutex);
+                playerTags[client] = std::move(tags);
+            }
+        }
 
         std::set<BoneKey> asked;
         {

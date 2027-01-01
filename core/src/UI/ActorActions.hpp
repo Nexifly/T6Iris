@@ -1,5 +1,6 @@
 #pragma once
 #include "Components/ActorLogic.hpp"
+#include "GameInterface.hpp"
 
 namespace IWXMVM::UI::ActorActions
 {
@@ -42,14 +43,22 @@ namespace IWXMVM::UI::ActorActions
     // facing the camera, its bar from the playhead to the end of the demo (DG1), selected; it becomes the
     // latest of the recent props
     void AddProp(const std::string& model, glm::vec3 origin, glm::vec3 direction);
+    bool EditMapProp(const GameInterface::MapPropHit& hit);
+    struct PickedHinge
+    {
+        Types::BakedPropSource source;
+        glm::vec2 point;
+    };
+    inline std::optional<PickedHinge> pickedHinge;
     // a picture of the user's own (a file's path) flat on what the line hits, as a prop with no model
-    void AddImage(const std::string& file, glm::vec3 origin, glm::vec3 direction);
+    void AddImage(const std::string& file, glm::vec3 origin, glm::vec3 direction, const char* displayName = nullptr);
     void ImportExternalProp(glm::vec3 origin, glm::vec3 direction);
+    bool ImportLocalPlantExport(glm::vec3 origin, glm::vec3 direction);
     bool ChooseExternalProp(Types::ActorPlacedProp& prop);
     // A prop's place keyed at the playhead, as a change of its row keys it: its position, its turn (each
     // angle the one nearest the key before it), the edit one step named step
     void KeyPropPlace(std::uint32_t id, std::optional<glm::vec3> position, std::optional<glm::vec3> turn,
-                      const std::string& step);
+                      const std::string& step, const std::array<std::optional<float>, 3>& axes = {});
     // A prop moved by its gizmo to where placed is: what has keys is keyed at the playhead, the rest is set on actor
     void MoveProp(Types::Actor& actor, const Types::Actor& placed, const std::string& step);
     // The yaw that faces the camera, as a prop or killstreak added where it looks has
@@ -58,6 +67,8 @@ namespace IWXMVM::UI::ActorActions
     // Add Light: a point off the surface the ray hits, or a spot where the camera is, aimed
     // at it, from the playhead, selected
     void AddLight(Types::LightKind kind, glm::vec3 origin, glm::vec3 direction);
+    // An independent authored light on an exact model or map face. This does not edit the fixture's material.
+    void AddFaceLight(Types::LightKind kind, glm::vec3 position, glm::vec3 forward);
     // A particle emitter in front of the camera, as a light is put (pointing up until it is put on a surface)
     void AddParticles(glm::vec3 origin, glm::vec3 direction, std::size_t preset = 0);
     // A light's place keyed at the playhead, as a change of its row keys it:

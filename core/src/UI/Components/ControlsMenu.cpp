@@ -298,8 +298,23 @@ namespace IWXMVM::UI
                 Commands::GetAll(), [](const Commands::Command& command) { return Commands::IsCustomized(command.id); });
             ImGui::BeginDisabled(!anyCustomized);
             if (ImGui::Button("Reset all", ImVec2(-FLT_MIN, 0)))
-                Commands::ResetAll();
+                ImGui::OpenPopup("Reset shortcuts?");
             ImGui::EndDisabled();
+            if (ImGui::BeginPopupModal("Reset shortcuts?", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+            {
+                ImGui::TextUnformatted("Restore all default shortcuts?");
+                ImGui::TextDisabled("Saved workspaces stay unchanged.");
+                if (ImGui::Button("Cancel"))
+                    ImGui::CloseCurrentPopup();
+                ImGui::SetItemDefaultFocus();
+                ImGui::SameLine();
+                if (ImGui::Button("Reset shortcuts"))
+                {
+                    Commands::ResetAll();
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::EndPopup();
+            }
 
             // keys more than one command has, above the list, and a switch to just their rows (CN1)
             const auto shared = Commands::CountSharedKeys();
@@ -341,6 +356,7 @@ namespace IWXMVM::UI
                         categories.insert(categories.end() - 1, command.category);
                 }
 
+                bool found = false;
                 for (const auto category : categories)
                 {
                     std::vector<const Commands::Command*> commands;
@@ -352,6 +368,7 @@ namespace IWXMVM::UI
                     }
                     if (commands.empty())
                         continue;
+                    found = true;
 
                     ImGui::PushFont(UIManager::Get().GetBoldFont());
                     ImGui::SeparatorText(std::string(category).c_str());
@@ -371,6 +388,15 @@ namespace IWXMVM::UI
                         for (const auto command : commands)
                             DrawCommandRow(*command);
                         ImGui::EndTable();
+                    }
+                }
+                if (!found)
+                {
+                    ImGui::TextDisabled(onlyShared ? "No matching shortcut conflicts." : "No matching commands.");
+                    if ((search[0] || onlyShared) && ImGui::SmallButton("Clear filters"))
+                    {
+                        search[0] = '\0';
+                        onlyShared = false;
                     }
                 }
                 DrawKeyPopup();

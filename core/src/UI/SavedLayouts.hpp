@@ -9,15 +9,85 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 #include "UI/LayoutMath.hpp"
 
 namespace IWXMVM::UI::SavedLayouts
 {
-    using Collection = std::map<std::string, LayoutMath::Sizes, std::less<>>;
+    using ShortcutOverrides = std::map<std::string, std::vector<int>, std::less<>>;
+
+    struct Profile
+    {
+        LayoutMath::Sizes sizes;
+        // No value leaves the active bindings alone. An empty snapshot explicitly restores defaults.
+        std::optional<ShortcutOverrides> shortcuts;
+
+        Profile() = default;
+        Profile(LayoutMath::Sizes sizes) : sizes(sizes) {}
+        Profile(float panel, float timeline, float graph, bool vegas = false)
+            : sizes{panel, timeline, graph, vegas} {}
+        bool operator==(const Profile&) const = default;
+    };
+
+    using Collection = std::map<std::string, Profile, std::less<>>;
     inline constexpr std::size_t MAX_LAYOUTS = 32;
     inline constexpr std::size_t MAX_NAME_BYTES = 64;
+    inline constexpr std::size_t MAX_SHORTCUTS = 512;
+    inline constexpr std::size_t MAX_CHORDS = 16;
+
+    inline LayoutMath::Sizes DefaultGeometry(LayoutMath::Sizes current)
+    {
+        LayoutMath::Sizes defaults;
+        defaults.vegasTimeline = current.vegasTimeline;
+        return defaults;
+    }
+
+    struct ShortcutSummary
+    {
+        std::size_t customized = 0, unbound = 0, chords = 0;
+        bool operator==(const ShortcutSummary&) const = default;
+    };
+
+    inline std::optional<ShortcutSummary> Summarize(const Profile& profile)
+    {
+        if (!profile.shortcuts) return std::nullopt;
+        ShortcutSummary result;
+        result.customized = profile.shortcuts->size();
+        for (const auto& entry : *profile.shortcuts)
+        {
+            result.chords += entry.second.size();
+            if (entry.second.empty()) ++result.unbound;
+        }
+        return result;
+    }
+
+    inline std::optional<ShortcutOverrides> ReadShortcuts(const nlohmann::json& value)
+    {
+        if (!value.is_object() || value.size() > MAX_SHORTCUTS)
+            return std::nullopt;
+        ShortcutOverrides result;
+        for (const auto& [id, chords] : value.items())
+        {
+            if (id.empty() || id.size() > 128 || !std::ranges::all_of(id, [](char c) {
+                    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                           c == '_' || c == '-' || c == '.';
+                }) || !chords.is_array() || chords.size() > MAX_CHORDS)
+                return std::nullopt;
+            auto& keys = result[id];
+            for (const auto& chord : chords)
+            {
+                if (!chord.is_number_integer() || chord < 1 || chord > 65535)
+                    return std::nullopt;
+                const auto key = chord.get<int>();
+                if (std::ranges::find(keys, key) != keys.end())
+                    return std::nullopt;
+                keys.push_back(key);
+            }
+        }
+        return result;
+    }
 
     inline const char* NameError(std::string_view name)
     {
@@ -48,7 +118,7 @@ namespace IWXMVM::UI::SavedLayouts
             names.insert(entry.first);
         for (const auto& entry : desired)
             names.insert(entry.first);
-        const auto get = [](const Collection& data, const std::string& key) -> std::optional<LayoutMath::Sizes> {
+        const auto get = [](const Collection& data, const std::string& key) -> std::optional<Profile> {
             const auto found = data.find(key);
             return found == data.end() ? std::nullopt : std::optional{found->second};
         };
@@ -90,9 +160,14 @@ namespace IWXMVM::UI::SavedLayouts
                 const auto it = value.find(key);
                 return it != value.end() && it->is_number() ? it->get<float>() : 0.0f;
             };
-            const LayoutMath::Sizes sizes{number("panel"), number("timeline"), number("timelineWithGraph")};
-            if (ValidSizes(sizes))
-                result.emplace(entry.key(), sizes);
+            const LayoutMath::Sizes sizes{number("panel"), number("timeline"), number("timelineWithGraph"),
+                                          value.contains("vegasTimeline") && value["vegasTimeline"] == true};
+            if (!ValidSizes(sizes))
+                continue;
+            Profile profile{sizes};
+            if (const auto shortcuts = value.find("shortcuts"); shortcuts != value.end())
+                profile.shortcuts = ReadShortcuts(*shortcuts);
+            result.emplace(entry.key(), std::move(profile));
         }
         return result;
     }
@@ -100,8 +175,15 @@ namespace IWXMVM::UI::SavedLayouts
     inline nlohmann::json Write(const Collection& layouts)
     {
         auto out = nlohmann::json::object();
-        for (const auto& [name, sizes] : layouts)
-            out[name] = {{"panel", sizes.panel}, {"timeline", sizes.timeline}, {"timelineWithGraph", sizes.timelineWithGraph}};
+        for (const auto& [name, profile] : layouts)
+        {
+            const auto& sizes = profile.sizes;
+            auto& saved = out[name];
+            saved = {{"panel", sizes.panel}, {"timeline", sizes.timeline},
+                     {"timelineWithGraph", sizes.timelineWithGraph}, {"vegasTimeline", sizes.vegasTimeline}};
+            if (profile.shortcuts)
+                saved["shortcuts"] = *profile.shortcuts;
+        }
         return out;
     }
 }  // namespace IWXMVM::UI::SavedLayouts

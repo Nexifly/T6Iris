@@ -36,6 +36,14 @@ namespace IWXMVM::GFX
         std::optional<glm::vec3> rotationAxis;
         std::optional<glm::vec3> previousRadial;
         float rotationTravel = 0.0f;
+        // Only populated for a D3D11 scene light. A drag belongs to one light and one fixed world-space axis.
+        struct LightDrag
+        {
+            std::uint32_t owner;
+            glm::vec3 origin, axis, plane;
+            std::optional<glm::vec3> anchor;
+        };
+        std::optional<LightDrag> lightDrag;
     };
 
     class GraphicsManager

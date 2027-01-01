@@ -24,7 +24,7 @@ namespace IWXMVM::UI::TimelineGroups
     // the rows of a group, in the scene's order
     std::vector<const Types::Actor*> GetRows(std::span<const Types::Actor> actors, Group group);
 
-    // The scene's order of actors with a row moved before another of its group, or after the last of its group
+    // The scene's order with a row moved within its native group and its named subfolder.
     std::vector<std::uint32_t> MoveRow(std::span<const Types::Actor> actors, std::uint32_t moved,
                                        std::optional<std::uint32_t> before);
 

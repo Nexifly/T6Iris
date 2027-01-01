@@ -343,7 +343,8 @@ namespace IWXMVM::Components::BoneCameraLogic
                                     before.fov != after.fov,
                                     before.steady != after.steady,
                                     before.turn != after.turn,
-                                    before.showBone != after.showBone};
+                                    before.showBone != after.showBone,
+                                    before.matchDollyFov != after.matchDollyFov};
         if (std::ranges::count(changed, true) > 1)
             return "change the bone camera";
         if (changed[0])
@@ -360,6 +361,8 @@ namespace IWXMVM::Components::BoneCameraLogic
             return "change how the bone camera turns";
         if (changed[6])
             return after.showBone ? "show the bone" : "hide the bone";
+        if (changed[7])
+            return after.matchDollyFov ? "match Dolly FOV" : "use Bone Camera FOV";
         return "change the bone camera";
     }
 

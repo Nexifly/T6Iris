@@ -6,6 +6,7 @@
 #include "Components/CameraManager.hpp"
 #include "Components/DropLogic.hpp"
 #include "Components/ExternalMesh.hpp"
+#include "Components/FaceChannelLogic.hpp"
 #include "Components/ExternalPropPath.hpp"
 #include "Components/ExternalPropRenderer.hpp"
 #include "Components/KillstreakLogic.hpp"
@@ -13,12 +14,16 @@
 #include "Components/LightLogic.hpp"
 #include "Components/Lights.hpp"
 #include "Components/Playback.hpp"
+#include "Components/PropAssemblyScene.hpp"
 #include "Components/PropLogic.hpp"
 #include "Components/Props.hpp"
 #include "Graphics/Graphics.hpp"
 #include "UI/Commands.hpp"
 #include "UI/ImGuiEx/KeyframeableControls.hpp"
 #include "UI/Toasts.hpp"
+#include "UI/PropFloorPlacement.hpp"
+#include "UI/LocalPlantExport.hpp"
+#include "Components/CaptureManager.hpp"
 #include "UI/UIManager.hpp"
 #include "Utilities/PathUtils.hpp"
 
@@ -340,15 +345,34 @@ namespace IWXMVM::UI::ActorActions
             ActorLogic::MakeProp(model, origin, yaw, GetTick(), Mod::GetGameInterface()->GetDemoInfo().endTick);
         actor.placedProp->externalObj = externalObj;
         actor.name = Components::Actors::MakeName(externalObj.empty() ? ActorLogic::GetPropBaseName(model) : model);
+        const bool floorAware = Mod::GetGameInterface()->GetGame() == Types::Game::T6 &&
+                                Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo;
+        if (floorAware)
+        {
+            // A new prop has no authored altitude yet. Only a measured, consistent floor can lower it;
+            // walls, edges and unknown bounds retain the supplied height for manual placement.
+            if (const auto target = PropFloorPlacement::Pick(origin, direction))
+            {
+                actor.position = {target->x, target->y, origin.z};
+                const auto box = PropFloorPlacement::LocalBox(*actor.placedProp);
+                const auto shape = box ? PropFloorPlacement::Shape(actor, *box) : std::nullopt;
+                const auto fit = shape ? PropFloorPlacement::OnFloor(*target, *shape, true) : Components::PropFloor::Result{};
+                if (fit.issue == Components::PropFloor::Issue::None)
+                    actor.position = fit.origin;
+                else
+                    Toasts::Show("Added at the supplied height; a supporting floor was not confirmed.");
+            }
+            else Toasts::Show("No exact map surface; added at the supplied origin. Use Placement to move it.");
+        }
         actor.id = Components::Actors::Add(actor);
-        Components::Actors::RequestPlacement(actor.id, origin, direction, std::nullopt, yaw);
+        if (!floorAware) Components::Actors::RequestPlacement(actor.id, origin, direction, std::nullopt, yaw);
         if (externalObj.empty())
             Components::Actors::AddRecentProp(model);
         Components::Actors::Select(actor.id);
         UIManager::Get().ShowPicked(PanelLogic::Kind::Actor);
     }
 
-    void AddImage(const std::string& file, glm::vec3 origin, glm::vec3 direction)
+    void AddImage(const std::string& file, glm::vec3 origin, glm::vec3 direction, const char* displayName)
     {
         if (file.empty())
             return;
@@ -356,7 +380,7 @@ namespace IWXMVM::UI::ActorActions
         // at the camera until the game finds the surface (see Components::Actors::Place)
         auto actor = ActorLogic::MakeProp("", origin, yaw, GetTick(), Mod::GetGameInterface()->GetDemoInfo().endTick);
         actor.placedProp->image = file;
-        auto name = std::filesystem::path(file).stem().string();
+        auto name = displayName ? std::string(displayName) : std::filesystem::path(file).stem().string();
         actor.name = Components::Actors::MakeName(name.empty() ? "Image" : name);
         actor.id = Components::Actors::Add(actor);
         Components::Actors::RequestPlacement(actor.id, origin, direction, std::nullopt, yaw);
@@ -369,6 +393,40 @@ namespace IWXMVM::UI::ActorActions
         const auto catalog = Components::Actors::GetCatalog();
         if (catalog && std::ranges::binary_search(catalog->props, model))
             PlaceProp(model, {}, origin, direction);
+    }
+
+    bool EditMapProp(const GameInterface::MapPropHit& hit)
+    {
+        const auto game = Mod::GetGameInterface();
+        const auto catalog = Components::Actors::GetCatalog();
+        if (game->GetGameState() != Types::GameState::InDemo || !catalog ||
+            !std::ranges::binary_search(catalog->props, hit.model))
+            return false;
+
+        const auto scene = Components::Actors::GetActors();
+        const auto existing = std::ranges::find_if(scene, [&](const Types::Actor& actor) {
+            return actor.placedProp && actor.placedProp->replacesMapProp &&
+                   actor.placedProp->replacesMapProp->Matches(hit.source);
+        });
+        if (existing != scene.end())
+        {
+            Components::Actors::Select(existing->id);
+            Components::Actors::ArmRushStockGroup(existing->id, [](const char* text){ Toasts::Show(text); });
+            UIManager::Get().ShowPicked(PanelLogic::Kind::Actor);
+            return true;
+        }
+
+        auto actor = ActorLogic::MakeProp(hit.model, hit.position, hit.angles.y, 0, game->GetDemoInfo().endTick);
+        actor.placedProp->pitch = hit.angles.x;
+        actor.placedProp->roll = hit.angles.z;
+        actor.placedProp->scale = hit.scale;
+        actor.placedProp->replacesMapProp = hit.source;
+        actor.name = Components::Actors::MakeName(ActorLogic::GetPropBaseName(hit.model));
+        actor.id = Components::Actors::Add(actor);
+        Components::Actors::Select(actor.id);
+        Components::Actors::ArmRushStockGroup(actor.id, [](const char* text){ Toasts::Show(text); });
+        UIManager::Get().ShowPicked(PanelLogic::Kind::Actor);
+        return true;
     }
 
     bool ChooseExternalProp(Types::ActorPlacedProp& prop)
@@ -409,19 +467,135 @@ namespace IWXMVM::UI::ActorActions
             PlaceProp(source.model, source.externalObj, origin, direction);
     }
 
+    bool ImportLocalPlantExport(glm::vec3 origin, glm::vec3 direction)
+    {
+        auto* game = Mod::GetGameInterface();
+        const auto ready = [&] {
+            return game && game->GetGame() == Types::Game::T6 && game->GetGameState() == Types::GameState::InDemo &&
+                Components::Playback::IsPaused() && !game->IsDemoSeeking() && !Components::Actors::IsSceneLoadPending() &&
+                !Components::CaptureManager::Get().IsCapturing();
+        };
+        if (!ready())
+        {
+            Toasts::Show("Pause the replay to place a local foliage export.");
+            return false;
+        }
+        bool inserted = false;
+        try
+        {
+            const auto film = game->GetDemoInfo().path;
+            const auto frame = Components::Playback::GetTimelineTick();
+            const auto generation = Components::Actors::GetGeneration();
+            const auto current = [&] {
+                return ready() && game->GetDemoInfo().path == film && Components::Playback::GetTimelineTick() == frame &&
+                    Components::Actors::GetGeneration() == generation;
+            };
+            if (film.empty())
+                return false;
+            const auto selected = PathUtils::OpenFileDialogWide(false, OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST,
+                L"Foliage SEModel export (*.semodel)\0*.semodel\0", L"semodel", std::filesystem::path(film).parent_path());
+            if (!selected)
+                return false;
+            std::error_code ec;
+            const auto asset = std::filesystem::canonical(*selected, ec);
+            if (ec || !LocalPlantExport::FileKind(asset) ||
+                !NativeFoliageBrush::PlantName(Components::ExternalPropPath::Utf8(asset.stem())) ||
+                !std::filesystem::is_regular_file(asset, ec) || ec ||
+                std::filesystem::file_size(asset, ec) > (32ull << 20) || ec)
+            {
+                Toasts::Show("Choose a foliage SEModel export under 32 MB.");
+                return false;
+            }
+            if (!current())
+            {
+                Toasts::Show("The replay changed during import. Nothing was added.");
+                return false;
+            }
+            std::optional<glm::vec3> floor;
+            if (ScatterGuide::Finite(origin) && ScatterGuide::Finite(direction) && glm::length(direction) > 1e-5f)
+            {
+                const auto ray = glm::normalize(direction);
+                const auto surface = game->InspectMapSurface(origin, ray);
+                if (surface && surface->triangleHit)
+                {
+                    const auto blocker = game->PickMapProp(origin, ray);
+                    floor = ScatterGuide::FloorPoint(origin, ray, true, surface->distance, surface->faceNormal,
+                        blocker ? std::optional(blocker->distance) : std::nullopt);
+                }
+            }
+            if (!floor)
+            {
+                Toasts::Show("Aim at visible ground. Nothing was added.");
+                return false;
+            }
+            auto mesh = std::make_shared<Components::ExternalMesh::Mesh>(Components::ExternalMesh::Load(asset));
+            auto look = LocalPlantExport::Prepare(asset, film, *mesh);
+            if (look.error)
+            {
+                Toasts::Show(look.error);
+                return false;
+            }
+            const auto name = Components::ExternalPropPath::Utf8(asset.stem());
+            auto actor = ActorLogic::MakeProp(name, *floor, GetYawFacingCamera(), GetTick(), game->GetDemoInfo().endTick);
+            auto& prop = *actor.placedProp;
+            prop.externalObj = Components::ExternalPropPath::Store(film, asset);
+            prop.materialTextures = std::move(look.images);
+            prop.materialNormals = std::move(look.normals);
+            Components::ExternalPropRenderer::SetAsset(asset, mesh);
+            const auto box = PropFloorPlacement::LocalBox(prop);
+            const auto shape = box ? PropFloorPlacement::Shape(actor, *box) : std::nullopt;
+            const auto result = shape ? PropFloorPlacement::OnFloor(*floor, *shape, true) : Components::PropFloor::Result{};
+            if (result.issue != Components::PropFloor::Issue::None)
+            {
+                Toasts::Show("The export has no stable ground at this point. Nothing was added.");
+                return false;
+            }
+            if (!current())
+            {
+                Toasts::Show("The replay changed during import. Nothing was added.");
+                return false;
+            }
+            actor.position = result.origin;
+            actor.name = Components::Actors::MakeName(ActorLogic::GetPropBaseName(name));
+            const auto id = Components::Actors::Add(std::move(actor));
+            inserted = true;
+            Components::Actors::Select(id);
+            UIManager::Get().ShowPicked(PanelLogic::Kind::Actor);
+            return true;
+        }
+        catch (const std::exception&)
+        {
+            Toasts::Show(inserted ? "The plant was added. Select it from Scene."
+                                  : "Could not read the foliage export. No prop was added.");
+            return inserted;
+        }
+    }
+
+
+
+
+
     float GetYawFacingCamera()
     {
         return std::remainder(Components::CameraManager::Get().GetActiveCamera()->GetRotation().y + 180.0f, 360.0f);
     }
 
     void KeyPropPlace(std::uint32_t id, std::optional<glm::vec3> position, std::optional<glm::vec3> turn,
-                      const std::string& step)
+                      const std::string& step, const std::array<std::optional<float>, 3>& axes)
     {
         using Channel = Components::PropLogic::Channel;
         const auto actor = Components::Actors::GetActor(id);
         if (!actor || !actor->placedProp)
             return;
-        if (position)
+        if (actor->placedProp->UsesSeparatePosition())
+        {
+            for (int axis = 0; axis < 3; ++axis)
+                if (axes[axis] && std::isfinite(*axes[axis]))
+                    ImGuiEx::Keyframeable::KeyValueHere(
+                        Components::Props::GetProperty(actor->placedProp->id, Components::PropLogic::POSITION_AXES[axis]),
+                        Types::KeyframeValue(*axes[axis]), step.c_str(), step);
+        }
+        else if (position)
             ImGuiEx::Keyframeable::KeyValueHere(
                 Components::Props::GetProperty(actor->placedProp->id, Channel::Position),
                 Types::KeyframeValue(*position), step.c_str(), step);
@@ -443,8 +617,21 @@ namespace IWXMVM::UI::ActorActions
         auto& keyframeManager = Components::KeyframeManager::Get();
         const auto from = Components::Props::WithKeyedPlacementNow(actor, Components::Playback::GetTimelineTick());
         std::optional<glm::vec3> position, turn;
-        for (const auto channel : Components::PropLogic::ALL_CHANNELS)
+        for (const auto channel : Components::PropLogic::TRANSFORM_CHANNELS)
         {
+            if (channel == Channel::Position && actor.placedProp->UsesSeparatePosition())
+            {
+                for (int axis = 0; axis < 3; ++axis)
+                {
+                    const float value = placed.position[axis];
+                    if (!std::isfinite(value) || value == from.position[axis]) continue;
+                    const auto& property =
+                        Components::Props::GetProperty(actor.placedProp->id, Components::PropLogic::POSITION_AXES[axis]);
+                    if (keyframeManager.GetKeyframes(property).empty()) actor.position[axis] = value;
+                    else ImGuiEx::Keyframeable::KeyValueHere(property, Types::KeyframeValue(value), step.c_str(), step);
+                }
+                continue;
+            }
             auto value = Components::PropLogic::GetValue(placed, channel);
             if (value.vector3 == Components::PropLogic::GetValue(from, channel).vector3)
                 continue;
@@ -461,6 +648,17 @@ namespace IWXMVM::UI::ActorActions
             KeyPropPlace(actor.id, position, turn, step);
     }
 
+    static void FocusNewLight(std::uint32_t id)
+    {
+        Components::Actors::Select(id);
+        // The D3D11 overlay does not get the D3D9 renderer's selection-sync pass.
+        // Give the new light the existing World handles, even when a camera key was selected.
+        auto& graphics = GFX::GraphicsManager::Get();
+        graphics.FocusActor(id);
+        graphics.SetGizmoMode(GFX::GizmoMode::TranslateGlobal);
+        UIManager::Get().ShowPicked(PanelLogic::Kind::Actor);
+    }
+
     void AddLight(Types::LightKind kind, glm::vec3 origin, glm::vec3 direction)
     {
         // at the camera until the game finds the surface (see Components::Actors::Place)
@@ -468,8 +666,19 @@ namespace IWXMVM::UI::ActorActions
         actor.name = Components::Actors::MakeName(Components::LightLogic::GetBaseName(kind));
         actor.id = Components::Actors::Add(actor);
         Components::Actors::RequestPlacement(actor.id, origin, direction);
-        Components::Actors::Select(actor.id);
-        UIManager::Get().ShowPicked(PanelLogic::Kind::Actor);
+        FocusNewLight(actor.id);
+    }
+
+    void AddFaceLight(Types::LightKind kind, glm::vec3 position, glm::vec3 forward)
+    {
+        // Start with the same defaults, timeline track and undo step as native lights.
+        auto actor = Components::LightLogic::MakeLight(kind, position, forward, position, GetTick());
+        actor.position = position;
+        if (kind == Types::LightKind::Spot)
+            Components::LightLogic::AimAt(actor, position + forward);
+        actor.name = Components::Actors::MakeName(Components::LightLogic::GetBaseName(kind));
+        actor.id = Components::Actors::Add(actor);
+        FocusNewLight(actor.id);
     }
 
     void AddParticles(glm::vec3 origin, glm::vec3 direction, std::size_t preset)
@@ -536,18 +745,82 @@ namespace IWXMVM::UI::ActorActions
         if (GetKillstreakUnavailableReason(killstreak))
             return;
         const auto& info = Components::KillstreakLogic::Get(killstreak);
+        auto* game = Mod::GetGameInterface();
         const auto tick = GetTick();
-        // facing the camera
-        const auto yaw =
-            std::remainder(Components::CameraManager::Get().GetActiveCamera()->GetRotation().y + 180.0f, 360.0f);
-        auto actor = Components::KillstreakLogic::MakeStart(killstreak, tick,
-                                                             Mod::GetGameInterface()->GetDemoInfo().endTick, yaw);
+        const auto yaw = GetYawFacingCamera();
+        auto actor = Components::KillstreakLogic::MakeStart(killstreak, tick, game->GetDemoInfo().endTick, yaw);
+        const bool floorSpawn = game->GetGame() == Types::Game::T6 &&
+            (info.vehicleClass == Types::VehicleClass::Turret || info.vehicleClass == Types::VehicleClass::Crate);
+        if (floorSpawn)
+        {
+            namespace Floor = Components::PropFloor;
+            const auto ready = [&] {
+                return game->GetGameState() == Types::GameState::InDemo && !game->IsDemoSeeking() &&
+                    Components::Playback::IsPaused() && !Components::Actors::IsSceneLoadPending() &&
+                    !Components::CaptureManager::Get().IsCapturing();
+            };
+            const auto film = game->GetDemoInfo().path;
+            const auto revision = Components::Actors::GetGeneration();
+            if (!ready() || film.empty())
+            {
+                Toasts::Show("Pause the replay before placing this on the floor.");
+                return;
+            }
+            const auto pickFloor = [game](glm::vec3 from, glm::vec3 ray) -> std::optional<glm::vec3> {
+                const auto length = glm::length(ray);
+                if (!Floor::Finite(from) || !std::isfinite(length) || length < .001f)
+                    return {};
+                ray /= length;
+                const auto hit = game->InspectMapSurface(from, ray);
+                if (!hit || !hit->triangleHit)
+                    return {};
+                const auto blocker = game->PickVisibleMapProp(from, ray, {});
+                return ScatterGuide::FloorPoint(from, ray, true, hit->distance, hit->faceNormal,
+                    blocker ? std::optional(blocker->distance) : std::nullopt);
+            };
+            const auto target = pickFloor(origin, direction);
+            if (!target)
+            {
+                Toasts::Show("Aim at an unobstructed floor. Nothing was added.");
+                return;
+            }
+            const auto box = PropFloorPlacement::NativeBox(actor.models.front());
+            const auto shape = box ? Floor::Offsets(*box, MathUtils::AnglesToAxis({actor.pitch, yaw, actor.roll}), 1.f)
+                                   : std::nullopt;
+            if (!shape)
+            {
+                Toasts::Show("Model bounds are unavailable. Nothing was added.");
+                return;
+            }
+            const auto fit = Floor::Rest(*target, *shape, target->z + 16.f, true,
+                [&](glm::vec3 from) -> std::optional<float> {
+                    if (const auto support = pickFloor(from, {0.f, 0.f, -1.f}))
+                        return support->z;
+                    return {};
+                });
+            if (fit.issue != Floor::Issue::None)
+            {
+                Toasts::Show(PropFloorPlacement::Reason(fit.issue));
+                return;
+            }
+            if (!ready() || game->GetDemoInfo().path != film || GetTick() != tick ||
+                Components::Actors::GetGeneration() != revision)
+            {
+                Toasts::Show("The replay changed. Nothing was added.");
+                return;
+            }
+            // Author the actual landing pivot before publishing one undo step.
+            // The crate's existing fall animation still adds its height above this position.
+            Components::Actors::ApplyPlacement(actor, tick, fit.origin, yaw);
+        }
         actor.name = Components::Actors::MakeName(std::string(info.name));
         actor.id = Components::Actors::Add(actor);
-        actor = *Components::Actors::GetActor(actor.id);
-
-        Components::Actors::RequestPlacement(actor.id, origin, direction, std::nullopt, yaw,
-                                             Components::KillstreakLogic::GetStartPlaceTick(actor, tick));
+        if (!floorSpawn)
+        {
+            actor = *Components::Actors::GetActor(actor.id);
+            Components::Actors::RequestPlacement(actor.id, origin, direction, std::nullopt, yaw,
+                                                 Components::KillstreakLogic::GetStartPlaceTick(actor, tick));
+        }
         Components::Actors::Select(actor.id);
         GFX::GraphicsManager::Get().FocusActor();
         UIManager::Get().ShowPicked(PanelLogic::Kind::Actor);
@@ -662,6 +935,23 @@ namespace IWXMVM::UI::ActorActions
         const auto found = catalog ? catalog->FindAnimation(animation) : nullptr;
         if (!actor || !found)
             return;
+        if (found->kind != Types::AnimationKind::Face)
+        {
+            Toasts::Show("This clip is not face-only; use the body track instead");
+            return;
+        }
+        if (const auto game = Mod::GetGameInterface(); game && game->GetGame() == Types::Game::T6)
+        {
+            const auto match = catalog->faceRigIndex.Match(animation, game->GetTargetBones(
+                {Types::BoneCameraTargetKind::Actor, static_cast<std::int32_t>(id)}));
+            if (match != FaceChannelLogic::RigMatch::Allowed)
+            {
+                Toasts::Show(match == FaceChannelLogic::RigMatch::NoFace
+                                 ? "No facial bones reported for this actor yet. A loaded, rigged head is required."
+                                 : "This face clip has no joints in common with this head.");
+                return;
+            }
+        }
         // (the face's animations are a person's)
         if (const auto kind = Components::Actors::GetActorKind(*actor); kind != Types::ActorKind::Human)
         {
@@ -1070,9 +1360,10 @@ namespace IWXMVM::UI::ActorActions
         const auto actor = Components::Actors::GetActor(id);
         if (!actor || !actor->placedProp)
             return;
-        auto copy = Components::Props::WithKeyedPlacementNow(*actor, Components::Playback::GetTimelineTick());
+        const auto tick = Components::Playback::GetTimelineTick();
+        auto copy = Components::PropAssemblyScene::DetachedCopy(Components::Props::EvaluateStockPartNow(
+            *actor, Components::Actors::GetActors(), Components::Playback::TimelineToActorTick(tick), tick));
         copy.name = Components::Actors::MakeName(actor->name);
-        copy.placedProp->id = 0;  // Add assigns the new prop its own track identity.
         Components::Actors::Select(Components::Actors::Add(std::move(copy)));
     }
 

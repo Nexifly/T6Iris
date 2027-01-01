@@ -1,13 +1,31 @@
 #include "StdInclude.hpp"
 #include "Components/PairedClips.hpp"
+#include <set>
+#include "Components/PropImages.hpp"
+#include "Components/ImportedColorDds.hpp"
+#include "Components/ImportedNormalDds.hpp"
+#include "Components/PropPivotMotion.hpp"
+#include "Components/PropMotionPaste.hpp"
+#include "../PropArray.hpp"
+#include "../NativeFoliageBrush.hpp"
+#include "../LocalPlantExport.hpp"
+#include "../PropLayoutPresetMenu.hpp"
+#include "../PropFloorPlacement.hpp"
+#include "../StockSceneHierarchy.hpp"
+#include "UI/RushPinLinkAction.hpp"
+#include "Components/PropAssemblyScene.hpp"
+#include "Components/LinkedStockOffset.hpp"
 #include "Utilities/PathUtils.hpp"
 #include "ActorsMenu.hpp"
+#include "ActorPresetNaming.hpp"
+#include <bit>
 #include <cstring>
 #include "imgui_internal.h"
 #include "Renderer.hpp"
 #include "D3D11.hpp"
 
 #include "UI/Theme.hpp"
+#include "UI/PreviewTileLayout.hpp"
 
 #include "Mod.hpp"
 #include "Components/GrenadeLogic.hpp"
@@ -30,6 +48,7 @@
 #include "Components/LiveGame.hpp"
 #include "Components/Loadouts.hpp"
 #include "Components/Playback.hpp"
+#include "Components/UndoHistory.hpp"
 #include "Components/PropLogic.hpp"
 #include "Components/ExternalPropPath.hpp"
 #include "Components/ExternalPropRenderer.hpp"
@@ -46,6 +65,9 @@
 #include "Graphics/GizmoState.hpp"
 #include "UI/GaitColors.hpp"
 #include "UI/ExternalPropExport.hpp"
+#include "UI/ActorAnimationSlots.hpp"
+#include "UI/SceneEditorTools.hpp"
+#include "Types/PropNote.hpp"
 #include "UI/UIManager.hpp"
 #include "UI/Toasts.hpp"
 #include "UI/Components/ReloadStrip.hpp"
@@ -66,6 +88,89 @@ namespace IWXMVM::UI
 
     namespace
     {
+        bool ChooseMaterialImage(const char* label, const std::filesystem::path& model,
+                                 const std::filesystem::path& film, std::string& current, bool colorChannel = false)
+        {
+            const auto selected = current.empty() ? std::string("Original")
+                                                  : PathUtils::ToUtf8(PathUtils::FromUtf8(current).filename());
+            if (!ImGui::BeginCombo(label, selected.c_str()))
+                return false;
+
+            static std::vector<std::filesystem::path> images;
+            if (ImGui::IsWindowAppearing())
+            {
+                images.clear();
+                // Limit header probes in large asset folders; Browse can open a file outside this list.
+                unsigned normalDdsProbesLeft = 64;
+                for (const auto& folder : {model.parent_path(), film.parent_path() / "Iris Materials"})
+                {
+                    std::error_code error;
+                    auto entry = std::filesystem::directory_iterator(folder, error);
+                    for (const auto end = std::filesystem::directory_iterator(); !error && entry != end;
+                         entry.increment(error))
+                    {
+                        std::error_code typeError;
+                        if (!entry->is_regular_file(typeError))
+                            continue;
+                        auto ext = entry->path().extension().string();
+                        std::ranges::transform(ext, ext.begin(), [](unsigned char c) {
+                            return static_cast<char>(std::tolower(c));
+                        });
+                        if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" ||
+                            ext == ".tif" || ext == ".tiff" || (colorChannel && ext == ".dds"))
+                            images.push_back(entry->path());
+                        else if (ext == ".dds" && normalDdsProbesLeft > 0)
+                        {
+                            --normalDdsProbesLeft;
+                            if (Components::ImportedNormalDds::IsSupported(entry->path()))
+                                images.push_back(entry->path());
+                        }
+                    }
+                }
+                std::ranges::sort(images);
+                images.erase(std::ranges::unique(images).begin(), images.end());
+            }
+
+            bool changed = false;
+            if (ImGui::Selectable("Original", current.empty()))
+            {
+                changed = !current.empty();
+                current.clear();
+            }
+            const auto selectImage = [&](const std::filesystem::path& file) {
+                if (Components::ImportedNormalDds::HasExtension(file) &&
+                    !(colorChannel ? Components::IsImportedColorDds(file) : Components::ImportedNormalDds::IsSupported(file)))
+                {
+                    Toasts::Show(colorChannel ? "Use a 2D DXT1, DXT3 or DXT5 color DDS, or choose a PNG."
+                                              : "Use a 2D BC5/ATI2 normal DDS with dimensions divisible by 4, or choose an RGB normal PNG.");
+                    return;
+                }
+                const auto stored = Components::ExternalPropPath::Store(film, file);
+                changed = current != stored;
+                current = stored;
+            };
+            if (ImGui::Selectable("Browse..."))
+            {
+                const auto file = PathUtils::OpenFileDialogWide(false, OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+                    colorChannel ? L"Color images (including DXT1/3/5 DDS)\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.dds\0"
+                                 : L"Normal map images (including BC5 DDS)\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.dds\0",
+                    L"png", model.parent_path());
+                if (file) selectImage(*file);
+            }
+            for (const auto& file : images)
+            {
+                const auto id = PathUtils::ToUtf8(file);
+                ImGui::PushID(id.c_str());
+                const auto stored = Components::ExternalPropPath::Store(film, file);
+                if (ImGui::Selectable(PathUtils::ToUtf8(file.filename()).c_str(), stored == current))
+                    selectImage(file);
+                ImGui::SetItemTooltip("%s", id.c_str());
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+            return changed;
+        }
+
         // a picture of the user's own, chosen in a file dialog, put on what the camera looks at (Add Image...)
         void ChooseAndAddImage()
         {
@@ -147,6 +252,16 @@ namespace IWXMVM::UI
 
         // every section of the panel opened when it is drawn next (see ResetActorPanel)
         bool openSections = false;
+        struct PendingCharacterLook
+        {
+            std::uint32_t actor;
+            std::uint64_t replayEpoch;
+            std::string previous;
+            std::string character;
+            std::string model;
+        };
+        std::optional<PendingCharacterLook> pendingCharacterLook;
+        std::atomic<std::uint64_t> characterLookReplayEpoch{0};
     }  // namespace
 
     // the players of the demo by client number, from the kill finder's scan
@@ -154,51 +269,101 @@ namespace IWXMVM::UI
 
     namespace
     {
-        // Call of Duty 4's and Modern Warfare 2's and 3's animations (BO2): built from the folder of
-        // whoever has the game
-        void RenderForeignAnimations()
+        void RenderForeignGameSetup()
         {
             namespace Foreign = Components::ForeignAnimations;
+            using Group = Foreign::CharacterGroup;
+            const auto feedback = [](const Foreign::Status& status) {
+                if (status.result.empty())
+                    return;
+                ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30.0f);
+                if (status.failed)
+                    ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.4f, 1.0f), "%s", status.result.c_str());
+                else
+                    ImGui::TextDisabled("%s", status.result.c_str());
+                ImGui::PopTextWrapPos();
+            };
+            const auto characterPack = [&](Foreign::Game game, Group group, bool showGroup, bool hasSource) {
+                ImGui::PushID(static_cast<int>(group));
+                const auto status = Foreign::GetCharacterStatus(game, group);
+                if (status.building)
+                    ImGui::TextDisabled("%s", status.progress.c_str());
+                else
+                {
+                    const auto label = showGroup ? std::format("{} characters", Foreign::GetCharacterGroupName(group))
+                                                 : std::string("Characters");
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextUnformatted(label.c_str());
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(!hasSource);
+                    if (ImGui::SmallButton(status.built ? "Build again" : "Build"))
+                        Foreign::BuildCharacters(game, group);
+                    ImGui::EndDisabled();
+                    if (status.built)
+                    {
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("built (%.0f MB)", static_cast<double>(status.size) / (1024.0 * 1024.0));
+                    }
+                    if (const auto part = Foreign::GetNextCharacterPart(game, group))
+                    {
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton(std::format("Load part {}", part->number).c_str()))
+                            Foreign::RequestCharacterPart(*part);
+                        ImGui::SetItemTooltip("Pause the demo to load these characters into Look > Character.");
+                    }
+                }
+                feedback(status);
+                ImGui::PopID();
+            };
             ImGui::PushTextWrapPos(ImGui::GetFontSize() * 26.0f);
-            ImGui::TextDisabled("Play Call of Duty 4's and Modern Warfare 2's and 3's animations on actors. "
-                                "Pick the folder the game is installed in: they're built from your own copy. Open a "
-                                "demo again after a build, then search cod4, mw2 or mw3 in Browse...");
+            ImGui::TextDisabled("Build animations and characters from your own game installation. Reopen the demo "
+                                "after building animations. Restart BO2 after building characters.");
             ImGui::PopTextWrapPos();
             for (const auto game : Foreign::GAMES)
             {
                 ImGui::PushID(static_cast<int>(game));
+                ImGui::SeparatorText(Foreign::GetName(game));
+                const auto source = Foreign::GetSourceFolder(game);
+                if (ImGui::Button(source.empty() ? "Choose game folder..." : "Change game folder..."))
+                    if (const auto folder = PathUtils::OpenFolderBrowseDialog())
+                        Foreign::SelectSourceFolder(game, *folder);
+                ImGui::SetItemTooltip("%s installation folder", Foreign::GetFullName(game));
+                if (!source.empty())
+                {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("%s", PathUtils::ToUtf8(source.filename()).c_str());
+                    ImGui::SetItemTooltip("%s", PathUtils::ToUtf8(source).c_str());
+                }
                 const auto status = Foreign::GetStatus(game);
                 ImGui::AlignTextToFramePadding();
-                ImGui::TextUnformatted(Foreign::GetName(game));
+                ImGui::TextUnformatted("Animations");
                 ImGui::SameLine();
                 if (status.building)
                     ImGui::TextDisabled("%s...", status.progress.empty() ? "Building" : status.progress.c_str());
                 else
                 {
-                    if (ImGui::Button(status.built ? "Build again..." : "Choose its folder..."))
-                        if (const auto folder = PathUtils::OpenFolderBrowseDialog())
-                            Foreign::Build(game, *folder);
-                    ImGui::SetItemTooltip("The folder %s is installed in (the one with its zone folder). Reading its "
-                                          "campaign takes a minute or two",
-                                          Foreign::GetFullName(game));
+                    ImGui::BeginDisabled(source.empty());
+                    if (ImGui::SmallButton(status.built ? "Build again##animations" : "Build##animations"))
+                        Foreign::Build(game, source);
+                    ImGui::EndDisabled();
                     if (status.built)
                     {
                         ImGui::SameLine();
-                        if (ImGui::Button("Remove"))
+                        if (ImGui::SmallButton("Remove"))
                             Foreign::Remove(game);
                         ImGui::SameLine();
                         ImGui::TextDisabled("built (%.0f MB)", static_cast<double>(status.size) / (1024.0 * 1024.0));
                     }
                 }
-                if (!status.result.empty())
+                feedback(status);
+                if (game == Foreign::Game::BO1)
                 {
-                    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 26.0f);
-                    if (status.failed)
-                        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.4f, 1.0f), "%s", status.result.c_str());
-                    else
-                        ImGui::TextDisabled("%s", status.result.c_str());
-                    ImGui::PopTextWrapPos();
+                    characterPack(game, Group::Campaign, true, !source.empty());
+                    characterPack(game, Group::Multiplayer, true, !source.empty());
+                    characterPack(game, Group::Zombies, true, !source.empty());
                 }
+                else
+                    characterPack(game, Group::Multiplayer, false, !source.empty());
                 ImGui::PopID();
             }
         }
@@ -215,7 +380,32 @@ namespace IWXMVM::UI
             for (const auto& move : Components::Lights::TakeKeyedMoves())
                 ActorActions::KeyLightPlace(move.actor, move.position, move.aim, move.step);
             for (const auto& move : Components::Props::TakeKeyedMoves())
-                ActorActions::KeyPropPlace(move.actor, move.position, move.turn, move.step);
+                ActorActions::KeyPropPlace(move.actor, move.position, move.turn, move.step, move.axes);
+        });
+        Events::RegisterListener(EventType::PreDemoLoad, [] { ++characterLookReplayEpoch; });
+        Events::RegisterListener(EventType::OnFrame, [] {
+            namespace Scene = Components::Actors;
+            namespace Foreign = Components::ForeignAnimations;
+            if (!pendingCharacterLook)
+                return;
+            if (pendingCharacterLook->replayEpoch != characterLookReplayEpoch.load())
+            {
+                pendingCharacterLook.reset();
+                return;
+            }
+            if (Foreign::IsCharacterModelPending(pendingCharacterLook->model))
+                return;
+            const auto look = std::exchange(pendingCharacterLook, std::nullopt);
+            auto actor = Scene::GetActor(look->actor);
+            if (!actor || actor->character != look->previous)
+                return;
+            const auto catalog = Scene::GetCatalog();
+            const auto character = catalog ? catalog->FindCharacter(look->character) : nullptr;
+            if (!character || !catalog->HasModels(character->GetModels()))
+                return Toasts::Show("Character could not be loaded. See the import status for details.");
+            Scene::ApplyCharacter(*actor, *character, {}, *catalog);
+            if (look->replayEpoch == characterLookReplayEpoch.load())
+                Scene::Update(*actor, false, "change character");
         });
 
         // A live game's bots, with the editor hidden too: keys instead of opening menus
@@ -2018,6 +2208,32 @@ namespace IWXMVM::UI
         return chosen;
     }
 
+    namespace
+    {
+        void PreviewTileTooltip(const char* title, ImTextureID image, float size, bool canLoad,
+                                const char* details = nullptr)
+        {
+            if (!ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled))
+                return;
+            ImGui::BeginTooltip();
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetFontSize() * 23.0f);
+            ImGui::TextWrapped("%s", title);
+            if (details) ImGui::TextDisabled("%s", details);
+            switch (PreviewTileLayout::GetImageState(image != ImTextureID{}, canLoad))
+            {
+                case PreviewTileLayout::ImageState::Visible: ImGui::Image(image, ImVec2(size, size)); break;
+                case PreviewTileLayout::ImageState::PendingOrMissing:
+                    ImGui::TextDisabled("Static preview loading or unavailable.");
+                    break;
+                case PreviewTileLayout::ImageState::Unavailable:
+                    ImGui::TextDisabled("Preview is unavailable for this entry.");
+                    break;
+            }
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
+    }
+
     bool PropBrowser(const char* popupId, const Catalog& catalog, std::string& choice, std::string& filter,
                      std::string& group, const char* use, const PropPreviewRay& preview, ImVec2 keepClear)
     {
@@ -2039,20 +2255,32 @@ namespace IWXMVM::UI
             highlighted = choice;
         // tiles (a picture of each, where the game's drawing can make them) or a list
         static bool tiles = true;
-        const bool canPicture = Renderer::GetApi() == Types::GraphicsApi::D3D11;
+        const bool canPicture = Renderer::GetApi() == Types::GraphicsApi::D3D11 && D3D11::GetDevice();
         const bool asTiles = tiles && canPicture;
-        const auto height = fontSize * (asTiles ? 24 : 22);
-        const auto groupWidth = fontSize * 10;
-        const auto listWidth = fontSize * (asTiles ? 32 : 22);
+        const auto height = std::max(fontSize * 6.0f,
+            std::min(fontSize * (asTiles ? 24.0f : 22.0f), viewport->WorkSize.y * 0.68f));
+        const auto totalWidth = std::max(fontSize * 5.0f, viewport->WorkSize.x - fontSize * 3.0f);
+        const auto groupWidth = std::min(fontSize * 10.0f, totalWidth * 0.30f);
+        const auto listWidth = std::max(1.0f, std::min(fontSize * (asTiles ? 32.0f : 22.0f),
+            totalWidth - groupWidth - style.ItemSpacing.x));
         const auto current = [&] {
             const auto found = std::ranges::find_if(
                 PropLogic::ALL_GROUPS, [&](PropLogic::Group each) { return PropLogic::GetGroupKey(each) == group; });
             return found != PropLogic::ALL_GROUPS.end() ? *found : PropLogic::Group::Map;
         }();
 
+        const bool foliage = current == PropLogic::Group::Foliage;
+        const auto sourceLabel = [&](const std::string& name) -> const char* {
+            if (!foliage) return nullptr;
+            return LocalPlantExport::Label(LocalPlantExport::SourceFor(name, catalog.props, catalog.mapProps));
+        };
+        ImGui::SeparatorText("Map models");
+        if (!canPicture) ImGui::TextDisabled("Static previews unavailable. Model list is still usable.");
         const auto toggleWidth = ImGui::GetFrameHeight();
-        ImGui::SetNextItemWidth(groupWidth + listWidth + style.ItemSpacing.x -
-                                (canPicture ? 2 * (toggleWidth + style.ItemSpacing.x) : 0.0f));
+        const auto searchWidth = groupWidth + listWidth + style.ItemSpacing.x;
+        const bool inlineToggles = canPicture && searchWidth >= fontSize * 10.0f;
+        ImGui::SetNextItemWidth(searchWidth - (inlineToggles ? 2 * (toggleWidth + style.ItemSpacing.x) : 0.0f));
+        bool editingSearch = false;
         {
             char buffer[128];
             strncpy_s(buffer, filter.c_str(), _TRUNCATE);
@@ -2060,12 +2288,13 @@ namespace IWXMVM::UI
                 ImGui::SetKeyboardFocusHere();
             if (ImGui::InputTextWithHint("##propSearch", ICON_FA_MAGNIFYING_GLASS " Search", buffer, sizeof(buffer)))
                 filter = buffer;
+            editingSearch = ImGui::IsItemActive() || ImGui::IsItemDeactivatedAfterEdit();
             ImGuiEx::Keyframeable::Record("props.search");
         }
         if (canPicture)
             for (const bool each : {true, false})
             {
-                ImGui::SameLine();
+                if (inlineToggles || !each) ImGui::SameLine();
                 const bool on = tiles == each;
                 if (on)
                     ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
@@ -2101,7 +2330,6 @@ namespace IWXMVM::UI
 
         ImGui::SameLine();
         const auto shown = PropLogic::GetShown(catalog.props, catalog.mapProps, current, filter);
-        std::optional<std::string> hovered;
         if (ImGui::BeginChild("##propList", ImVec2(listWidth, height), true))
         {
             const auto pick = [&](const std::string& name) {
@@ -2116,11 +2344,10 @@ namespace IWXMVM::UI
             {
                 // Each a tile: a picture of it, drawn from its shape (a few a frame, so they come in as the list
                 // is looked over), its name under it
-                const float tile = fontSize * 5.0f;
+                const auto [columns, tile] = PreviewTileLayout::Fit(ImGui::GetContentRegionAvail().x,
+                    fontSize * 5.0f, style.ItemSpacing.x, 0.0f, 8);
                 const float labelHeight = ImGui::GetTextLineHeight();
                 const ImVec2 tileSize(tile, tile + style.ItemInnerSpacing.y + labelHeight);
-                const float gap = style.ItemSpacing.x;
-                const int columns = std::max(1, static_cast<int>((ImGui::GetContentRegionAvail().x + gap) / (tile + gap)));
                 const int rows = (static_cast<int>(shown.size()) + columns - 1) / columns;
                 auto* draw = ImGui::GetWindowDrawList();
                 ImGuiListClipper clipper;
@@ -2146,15 +2373,12 @@ namespace IWXMVM::UI
                             if (ImGui::IsItemClicked(ImGuiMouseButton_Left))
                                 pick(name);
                             ImGuiEx::Keyframeable::Record("props." + name);
-                            if (over)
-                            {
-                                hovered = name;
-                                ImGui::SetTooltip("%s", name.c_str());
-                            }
+                            const auto picture = reinterpret_cast<ImTextureID>(D3D11::GetModelThumbnail(name));
+                            if (over) PreviewTileTooltip(name.c_str(), picture, 8.0f * fontSize, true, sourceLabel(name));
                             const auto rounding = style.FrameRounding;
                             draw->AddRectFilled(min, iconMax, IM_COL32(22, 24, 28, 255), rounding);
-                            if (const auto picture = D3D11::GetModelThumbnail(name))
-                                draw->AddImage(reinterpret_cast<ImTextureID>(picture), min, iconMax);
+                            if (picture)
+                                draw->AddImage(picture, min, iconMax);
                             else
                             {
                                 const auto glyphSize = fontSize * 1.6f;
@@ -2167,12 +2391,13 @@ namespace IWXMVM::UI
                             }
                             if (highlighted == name || over)
                                 draw->AddRect(min, iconMax,
-                                              ImGui::GetColorU32(highlighted == name ? ImGuiCol_ButtonActive
+                                              ImGui::GetColorU32(highlighted == name ? ImGuiCol_Text
                                                                                      : ImGuiCol_ButtonHovered),
                                               rounding, 0, highlighted == name ? 2.0f : 1.0f);
                             const ImVec2 labelMin(min.x, iconMax.y + style.ItemInnerSpacing.y);
                             const ImVec2 labelMax(iconMax.x, labelMin.y + labelHeight);
-                            ImGui::RenderTextEllipsis(draw, labelMin, labelMax, labelMax.x, labelMax.x, name.c_str(),
+                            const auto display = ActorLogic::GetPropBaseName(name);
+                            ImGui::RenderTextEllipsis(draw, labelMin, labelMax, labelMax.x, labelMax.x, display.c_str(),
                                                       nullptr, nullptr);
                             ImGui::PopID();
                         }
@@ -2188,13 +2413,15 @@ namespace IWXMVM::UI
                     for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
                     {
                         const auto& name = shown[i];
-                        if (ImGui::Selectable(std::format("{}##prop", name).c_str(), highlighted == name,
-                                              ImGuiSelectableFlags_AllowDoubleClick))
+                        if (ImGui::Selectable(std::format("{}##{}", ActorLogic::GetPropBaseName(name), name).c_str(),
+                                              highlighted == name, ImGuiSelectableFlags_AllowDoubleClick))
                             pick(name);
                         DragFromBrowser(name, false);
                         ImGuiEx::Keyframeable::Record("props." + name);
-                        if (ImGui::IsItemHovered())
-                            hovered = name;
+                        if (const auto* label = sourceLabel(name))
+                            ImGui::SetItemTooltip("%s\n%s", name.c_str(), label);
+                        else
+                            ImGui::SetItemTooltip("%s", name.c_str());
                     }
                 }
             }
@@ -2202,20 +2429,15 @@ namespace IWXMVM::UI
                 ImGui::TextDisabled("None here: try another word");
         }
         ImGui::EndChild();
-        // the row under the mouse stands where it would go till the mouse leaves it
-        if (hovered)
-            Components::Props::SetPreview({*hovered, preview.origin, preview.direction, preview.yaw});
-        if (!chosen && (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)))
+        const bool visibleSelection = !highlighted.empty() && std::ranges::find(shown, highlighted) != shown.end();
+        if (!chosen && visibleSelection && !editingSearch && !ImGui::IsAnyItemActive() &&
+            (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)))
         {
-            const auto kept = hovered.value_or(highlighted);
-            if (!kept.empty())
-            {
-                choice = kept;
-                chosen = true;
-            }
+            choice = highlighted;
+            chosen = true;
         }
 
-        ImGui::BeginDisabled(highlighted.empty());
+        ImGui::BeginDisabled(!visibleSelection);
         if (ImGui::Button(use))
         {
             choice = highlighted;
@@ -2223,8 +2445,21 @@ namespace IWXMVM::UI
         }
         ImGui::EndDisabled();
         ImGuiEx::Keyframeable::Record("props.use");
-        ImGui::SameLine();
-        ImGui::TextDisabled("%zu models. Hover one to see it, or drag it onto the picture", shown.size());
+        ImGui::TextWrapped("%zu models. Click to select; use the button or double-click to confirm. Drag onto Game View to place.",
+                           shown.size());
+        const auto* game = Mod::GetGameInterface();
+        if (foliage && preview.canPlaceLocalPlants && game && game->GetGame() == Types::Game::T6)
+        {
+            const bool paused = Components::Playback::IsPaused();
+            ImGui::BeginDisabled(!paused);
+            if (!chosen && ImGui::Button("Place Local Plant Export...") &&
+                ActorActions::ImportLocalPlantExport(preview.origin, preview.direction))
+                ImGui::CloseCurrentPopup();
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip(paused ? "Use your local SEModel export. No other map zone is loaded."
+                                         : "Pause playback before importing.");
+        }
         DropFromBrowser(false);
         if (chosen)
             ImGui::CloseCurrentPopup();
@@ -2245,6 +2480,8 @@ namespace IWXMVM::UI
         const auto catalog = Components::Actors::GetCatalog();
         const auto actors = Components::Actors::GetActors();
         const auto selected = Components::Actors::GetSelected();
+        if (SceneEditorTools::viewportSelectionLock != selected)
+            SceneEditorTools::viewportSelectionLock.reset();
         const auto addHere = [](Types::ActorKind kind) {
             const auto& camera = Components::CameraManager::Get().GetActiveCamera();
             ActorActions::AddActor(camera->GetPosition(), camera->GetForwardVector(), kind);
@@ -2383,6 +2620,59 @@ namespace IWXMVM::UI
             }
         };
 
+        const auto sceneVariants = [] {
+            namespace Scene = Components::Actors;
+            static std::optional<Scene::VariantSlots> slots;
+            static std::optional<unsigned> replacing;
+            if (ImGui::Button("Scene variants " ICON_FA_CARET_DOWN))
+            {
+                slots = Scene::GetSceneVariantSlots();
+                replacing.reset();
+                ImGui::OpenPopup("##sceneVariants");
+            }
+            if (ImGui::BeginPopup("##sceneVariants"))
+            {
+                ImGui::TextUnformatted("Pause to save or recall. Keys stay shared.");
+                ImGui::TextDisabled("Props, world materials and base look.");
+                for (unsigned slot = 0; slot < 6; ++slot)
+                {
+                    ImGui::PushID(static_cast<int>(slot));
+                    const auto state = slots ? slots->slots[slot] : Scene::VariantSlot::Unknown;
+                    const bool empty = state == Scene::VariantSlot::Empty;
+                    const bool occupied = state == Scene::VariantSlot::Combined;
+                    const char* label = state == Scene::VariantSlot::Legacy ? "Prop only" :
+                                        occupied ? "Saved" : empty ? "Empty" : "Unchecked";
+                    ImGui::Text("%u: %s", slot + 1, label);
+                    ImGui::SameLine(ImGui::GetFontSize() * 8.f);
+                    ImGui::BeginDisabled(empty);
+                    if (ImGui::SmallButton("Recall"))
+                    {
+                        replacing.reset();
+                        Toasts::Show(Scene::PropVariant(slot, false));
+                        slots = Scene::GetSceneVariantSlots();
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                    const bool confirm = occupied && replacing == slot;
+                    if (ImGui::SmallButton(confirm ? "Confirm Replace" : occupied ? "Replace" : "Save"))
+                    {
+                        if (occupied && !confirm)
+                            replacing = slot;
+                        else
+                        {
+                            const auto epoch = confirm && slots ? std::optional{slots->replayEpoch} : std::nullopt;
+                            replacing.reset();
+                            Toasts::Show(Scene::PropVariant(slot, true, epoch));
+                            slots = Scene::GetSceneVariantSlots();
+                        }
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::EndPopup();
+            }
+            ImGui::SetItemTooltip("Six snapshots for this replay. Old slots remain prop-only.");
+        };
+
         // with none: Add Actor across the page, what else can be added in an even row under it, then the other way
         if (actors.empty())
         {
@@ -2465,6 +2755,9 @@ namespace IWXMVM::UI
                 ImGuiEx::Keyframeable::Record("actors.add.importObj");
             }
 
+            if (supportsObj)
+                sceneVariants();  // material and look variants don't require props
+
             const auto hint = "or right-click the ground in the view";
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
                                  (ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(hint).x) / 2.0f);
@@ -2485,7 +2778,13 @@ namespace IWXMVM::UI
         }
 
         std::optional<std::uint32_t> hovered;
+        static bool attachedOnly = false;
         const auto spacing = ImGui::GetStyle().ItemSpacing.x;
+        if (supportsObj)
+        {
+            ImGui::SameLine();
+            sceneVariants();
+        }
         // the actors, then the effects in the scene under a heading of their own, its
         // props under theirs, then its lights
         std::vector<const Types::Actor*> listed;
@@ -2497,9 +2796,32 @@ namespace IWXMVM::UI
             if (actor.effect)
                 listed.push_back(&actor);
         const auto firstProp = listed.size();
+        std::vector<const Types::Actor*> propActors;
+        std::vector<StockSceneHierarchy::Item> hierarchyInput;
         for (const auto& actor : actors)
             if (actor.placedProp)
-                listed.push_back(&actor);
+            {
+                propActors.push_back(&actor);
+                StockSceneHierarchy::Item item;
+                const auto& prop = *actor.placedProp;
+                if (const auto& source = prop.replacesMapProp)
+                {
+                    item.self = StockSceneHierarchy::StockKey{source->world, source->index};
+                    item.parentIndex = source->parentIndex;
+                    item.canParent = source->originalPose && !prop.IsImage() && prop.externalObj.empty();
+                }
+                hierarchyInput.push_back(item);
+            }
+        const auto hierarchy = StockSceneHierarchy::Arrange(hierarchyInput);
+        const auto propTick = Components::Playback::GetActorTick();
+        std::vector<StockSceneHierarchy::Visibility> propVisibility;
+        propVisibility.reserve(propActors.size());
+        for (const auto* actor : propActors)
+            propVisibility.push_back({propTick >= actor->placedProp->start && propTick < actor->placedProp->end,
+                                      actor->hidden});
+        const auto inheritedHide = StockSceneHierarchy::HiddenByAncestor(hierarchy, propVisibility);
+        for (const auto& row : hierarchy)
+            listed.push_back(propActors[row.item]);
         const auto firstLight = listed.size();
         for (const auto& actor : actors)
             if (actor.light && !actor.light->particles)
@@ -2508,15 +2830,45 @@ namespace IWXMVM::UI
         for (const auto& actor : actors)
             if (actor.light && actor.light->particles)
                 listed.push_back(&actor);
+        if (!propActors.empty())
+        {
+            ImGui::Checkbox("Attached only##sceneList", &attachedOnly);
+            ImGui::SetItemTooltip("Filters this list only. Objects stay visible in the replay.");
+        }
+        else
+            attachedOnly = false;
         const auto rows = std::clamp<std::size_t>(
             actors.size() + (firstEffect < firstProp ? 1 : 0) + (firstProp < firstLight ? 1 : 0) +
                 (firstLight < firstParticles ? 1 : 0) + (firstParticles < listed.size() ? 1 : 0),
             2, 5);
         if (ImGui::BeginChild("##actorList", ImVec2(0, ImGui::GetFrameHeightWithSpacing() * rows + 8), true))
         {
+            bool showedRow = false;
+            // A new viewport or timeline selection opens its branch once. Manual folding
+            // remains yours while you keep the same selection.
+            static std::optional<std::uint32_t> submittedSelection;
+            const bool revealSelection = selected != submittedSelection;
+            submittedSelection = selected;
+            if (revealSelection && selected && !attachedOnly)
+            {
+                const auto picked = std::ranges::find_if(propActors, [&](const auto* a) { return a->id == *selected; });
+                if (picked != propActors.end())
+                    for (const auto index : StockSceneHierarchy::RevealPath(hierarchy,
+                                     static_cast<std::size_t>(picked - propActors.begin())))
+                    {
+                        ImGui::PushID(static_cast<int>(propActors[index]->id));
+                        ImGui::GetStateStorage()->SetBool(ImGui::GetID("##assemblyClosed"), false);
+                        ImGui::PopID();
+                    }
+            }
+            std::optional<std::size_t> collapsedDepth;
             for (std::size_t row = 0; row < listed.size(); ++row)
             {
                 const auto& actor = *listed[row];
+                const auto* branch = row >= firstProp && row < firstLight ? &hierarchy[row - firstProp] : nullptr;
+                if (attachedOnly && (!branch || !hierarchyInput[branch->item].parentIndex))
+                    continue;
+                showedRow = true;
                 if (row == firstEffect && firstEffect < firstProp)
                     ImGui::TextDisabled(ICON_FA_WAND_MAGIC_SPARKLES " Effects");
                 if (row == firstProp && firstProp < firstLight)
@@ -2525,7 +2877,26 @@ namespace IWXMVM::UI
                     ImGui::TextDisabled(ICON_FA_LIGHTBULB " Lights");
                 if (row == firstParticles)
                     ImGui::TextDisabled(ICON_FA_FIRE " Particles");
+                if (!attachedOnly && branch && collapsedDepth && branch->depth > *collapsedDepth) continue;
+                collapsedDepth.reset();
+                if (branch && branch->depth) {
+                    ImGui::Dummy(ImVec2(ImGui::GetFontSize() * 0.8f * static_cast<float>(std::min<std::size_t>(6, branch->depth)), 0));
+                    ImGui::SameLine();
+                }
                 ImGui::PushID(static_cast<int>(actor.id));
+                if (branch && branch->children)
+                {
+                    auto* const state = ImGui::GetStateStorage();
+                    const auto id = ImGui::GetID("##assemblyClosed");
+                    const auto closed = state->GetBool(id);
+                    if (closed) collapsedDepth = branch->depth;
+                    const auto expansion = std::format("{} {}###assembly", closed ? ICON_FA_CARET_RIGHT :
+                                                       ICON_FA_CARET_DOWN, branch->children);
+                    if (ImGui::SmallButton(expansion.c_str()))
+                        state->SetBool(id, !closed);
+                    ImGui::SetItemTooltip("%s attached parts (%zu)", closed ? "Show" : "Hide", branch->children);
+                    ImGui::SameLine();
+                }
                 // (an effect the map hasn't: it doesn't play)
                 const bool missing = actor.effect ? !catalog->effectInfo.contains(actor.effect->name)
                                      : actor.placedProp
@@ -2545,7 +2916,7 @@ namespace IWXMVM::UI
                     : actor.placedProp   ? (actor.placedProp->IsImage() ? ICON_FA_IMAGE " " : ICON_FA_CUBE " ")
                     : actor.mortar       ? ICON_FA_BOMB " "
                                          : "";
-                const auto width = ImGui::GetContentRegionAvail().x - eyeWidth - spacing;
+                const auto width = std::max(1.0f, ImGui::GetContentRegionAvail().x - eyeWidth - spacing);
                 if (renaming == actor.id)
                 {
                     // typing its name in its place: Enter or a click elsewhere keeps it, Escape doesn't
@@ -2583,6 +2954,8 @@ namespace IWXMVM::UI
                                           ImGuiSelectableFlags_AllowOverlap | ImGuiSelectableFlags_AllowDoubleClick,
                                           ImVec2(width, 0)))
                     {
+                        if (selected != actor.id)
+                            SceneEditorTools::viewportSelectionLock.reset();
                         Components::Actors::Select(actor.id);
                         page = Page::Look;
                         GFX::GraphicsManager::Get().FocusActor(actor.id);
@@ -2594,6 +2967,8 @@ namespace IWXMVM::UI
                         }
                     }
                     ImGuiEx::Keyframeable::Record(std::format("actors.list.{}", actor.id));
+                    if (revealSelection && selected == actor.id)
+                        ImGui::SetScrollHereY(0.5f);
                     if (ImGui::IsItemHovered())
                         hovered = actor.id;
                     if (actor.light)
@@ -2628,6 +3003,17 @@ namespace IWXMVM::UI
                                 : "Its character isn't loaded yet: it loads with its level's characters");
                     else if (leftOut)
                         ImGui::SetItemTooltip("Part of it is hidden: too many bones (see Look)");
+                    else if (branch && branch->missingOrUnsupportedParent)
+                        ImGui::SetItemTooltip("Assembly parent unavailable. Open Stock Map Model > Assembly to relink.");
+                    else if (branch && branch->parent)
+                        ImGui::SetItemTooltip("Attached to %s", propActors[*branch->parent]->name.c_str());
+                    else if (!actor.placedProp && !actor.effect && !actor.light && !actor.mortar)
+                    {
+                        const auto slots = ReadActorAnimationSlots(actor, Components::Playback::GetActorTick(), catalog.get());
+                        ImGui::SetItemTooltip("Rig: %s\n%.*s: %s\nUpper overlay: %s\nFace: %s", slots.rig.data(),
+                                              static_cast<int>(slots.bodyRegion.size()), slots.bodyRegion.data(),
+                                              slots.body.data(), slots.upper.data(), slots.face.data());
+                    }
                     // right-click: what can be done to it
                     if (ImGui::BeginPopupContextItem("##actorMenu"))
                     {
@@ -2636,15 +3022,23 @@ namespace IWXMVM::UI
                     }
                 }
                 ImGui::SameLine();
-                if (ImGui::SmallButton(actor.hidden ? ICON_FA_EYE_SLASH : ICON_FA_EYE))
+                const bool hiddenByParent = branch && inheritedHide[branch->item];
+                ImGui::BeginDisabled(hiddenByParent);
+                if (ImGui::SmallButton(actor.hidden || hiddenByParent ? ICON_FA_EYE_SLASH : ICON_FA_EYE))
                 {
                     auto changed = actor;
                     changed.hidden = !changed.hidden;
                     Components::Actors::Update(changed);
                 }
-                ImGui::SetItemTooltip(actor.hidden ? "Show" : "Hide");
+                if (hiddenByParent && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip("Hidden by assembly");
+                else if (!hiddenByParent)
+                    ImGui::SetItemTooltip(actor.hidden ? "Show" : "Hide");
+                ImGui::EndDisabled();
                 ImGui::PopID();
             }
+            if (!showedRow)
+                ImGui::TextDisabled("No attached props in this scene.");
             // right-click below the names: add one
             if (ImGui::BeginPopupContextWindow("##listAdd",
                                                ImGuiPopupFlags_MouseButtonRight | ImGuiPopupFlags_NoOpenOverItems))
@@ -2861,6 +3255,17 @@ namespace IWXMVM::UI
                 current = base;
         Label("Character");
         RenderCharacterPicker(actor, catalog, current);
+        if (Components::ForeignAnimations::IsAvailable())
+        {
+            constexpr auto GAME_SETUP_POPUP = "##foreignCharacterSetup";
+            if (ImGui::SmallButton("Import characters from other games..."))
+                ImGui::OpenPopup(GAME_SETUP_POPUP);
+            if (ImGui::BeginPopup(GAME_SETUP_POPUP))
+            {
+                RenderForeignGameSetup();
+                ImGui::EndPopup();
+            }
+        }
         if (current)
             RenderCharacterLook(actor, catalog, *current);
         RenderLeftOut(actor, catalog);
@@ -2905,6 +3310,17 @@ namespace IWXMVM::UI
             ImGui::SetItemTooltip(
                 "Moves as the game's players' faces do: idling, alert while it aims or shoots, a grimace at each shot, "
                 "wincing when hit, dying with a death. The Face row under its clips plays over it, also when off");
+            if (Mod::GetGameInterface()->GetGame() == Types::Game::T6 && !actor.models.empty())
+                if (const auto model = catalog.FindModel(actor.models.front()); model && model->proceduralBlink)
+                {
+                    Label("Blink strength");
+                    ImGui::SetNextItemWidth(-FLT_MIN);
+                    int strength = actor.blink.strength;
+                    if (ImGui::SliderInt("##actorBlinkStrength", &strength, 0, 100, "%d%%",
+                                         ImGuiSliderFlags_AlwaysClamp))
+                        ActorBlink::SetStrength(actor.blink, actor.id, strength);
+                    ImGui::SetItemTooltip("Softens generated blinks. Authored eyelid motion still takes priority.");
+                }
         }
         RenderParts(actor, catalog);
         RenderProps(actor, catalog);
@@ -3020,6 +3436,8 @@ namespace IWXMVM::UI
         }
 
         const auto matches = [&](const Types::Character& character) {
+            if (record != "actors.character" && character.id.starts_with("foreign/") && !catalog.FindModel(character.body))
+                return false;
             if (peopleOnly && character.kind != Types::Character::Kind::Human &&
                 character.kind != Types::Character::Kind::Zombie)
                 return false;
@@ -3042,6 +3460,8 @@ namespace IWXMVM::UI
             ImGui::SetItemTooltip(favorite ? "Takes it out of the favourites" : "Makes it a favourite");
             ImGui::SameLine();
             const bool loaded = catalog.HasModels(character.GetModels());
+            const bool foreign = character.id.starts_with("foreign/");
+            const bool pending = foreign && !loaded && Components::ForeignAnimations::IsCharacterModelPending(character.body);
             const bool zones = Components::Actors::HasCharacterZones();
             // with the character zones set up, a character without one can't load (the setup was left unfinished)
             const bool unavailable = zones && !loaded && !character.level.empty() &&
@@ -3051,6 +3471,7 @@ namespace IWXMVM::UI
             const auto label = std::format("{}{}", std::strcmp(section, "favorites") == 0 ? describe(character)
                                                                                           : character.name,
                                            loaded        ? ""
+                                           : pending     ? " (loading...)"
                                            : unavailable ? "  " ICON_FA_TRIANGLE_EXCLAMATION
                                                          : "  " ICON_FA_DOWNLOAD);
             // (its images aren't there yet, and the game ends on an image it can't load)
@@ -3080,6 +3501,7 @@ namespace IWXMVM::UI
                 for (const auto& model : character.GetModels())
                     models += "\n  " + model;
                 const auto state = loaded        ? ""
+                                   : foreign     ? "\nLoads its character pack when selected."
                                    : noTextures  ? "\nNeeds its textures: run Iris Studio's Setup"
                                    : unavailable ? "\nIts zone wasn't built: run tools/t5-characters/setup.ps1 again"
                                    : zones       ? "\nNot loaded: it loads when it is chosen (a second or so)"
@@ -3152,7 +3574,9 @@ namespace IWXMVM::UI
     void ActorsMenu::RenderCharacterPicker(Types::Actor& actor, const Catalog& catalog, const Types::Character* current)
     {
         const auto unloaded = Components::Actors::HasCharacterZones() ? " (loading)" : " (not loaded)";
-        const auto preview = current ? Components::CharacterLogic::Describe(*current, catalog.levels) +
+        const auto preview = pendingCharacterLook && pendingCharacterLook->actor == actor.id
+                             ? std::string("Loading character...")
+                             : current ? Components::CharacterLogic::Describe(*current, catalog.levels) +
                                            (catalog.HasModels(actor.models) ? "" : unloaded)
                              : actor.models.empty()
                                  ? std::string("None")
@@ -3160,6 +3584,17 @@ namespace IWXMVM::UI
         CharacterPicker("##actorCharacter", catalog, current, preview, nullptr, characterFilter, "actors.character",
                         "character", false, "Who the actor is: the map's characters, the campaign's and Zombies'",
                         [&](const Types::Character* character) {
+                            if (character->id.starts_with("foreign/") && !catalog.HasModels(character->GetModels()))
+                            {
+                                if (Components::ForeignAnimations::RequestCharacterModelPart(character->body, true))
+                                    pendingCharacterLook = PendingCharacterLook{
+                                        actor.id, characterLookReplayEpoch.load(), actor.character, character->id, character->body};
+                                else
+                                    Toasts::Show("Character pack is busy or unavailable. See the import status.");
+                                return;
+                            }
+                            if (pendingCharacterLook && pendingCharacterLook->actor == actor.id)
+                                pendingCharacterLook.reset();
                             Components::Actors::ApplyCharacter(actor, *character, {}, catalog);
                         });
     }
@@ -3397,7 +3832,22 @@ namespace IWXMVM::UI
         }
     }
 
-    // Presets of a kind: a combo that applies one (right-click deletes it), and a button that saves the actor's
+    // Place the preset once at an authored waypoint's arrival. Keep the playhead action and destination path intact.
+    static void RenderPathPresetAction(Types::Actor& actor, const std::string& name)
+    {
+        if (actor.movement != Types::ActorMovement::Path)
+            return;
+        const auto point = Components::Actors::GetSelectedWaypoint();
+        if (!point || *point >= actor.path.size())
+            return;
+        const auto timing = Components::Actors::GetPathTiming(actor);
+        if (*point >= timing.reached.size() || !timing.reached[*point])
+            return;
+        if (ImGui::MenuItem(std::format("Apply at path point {}", *point + 1).c_str()))
+            Components::Actors::ApplyPreset(Components::Actors::PresetKind::Clips, name, actor, *timing.reached[*point]);
+    }
+
+    // Presets of a kind: a combo that applies one (right-click offers Delete), and a button that saves the actor's
     void ActorsMenu::RenderPresets(Components::Actors::PresetKind kind, Types::Actor& actor)
     {
         const bool look = kind == Components::Actors::PresetKind::Look;
@@ -3407,10 +3857,10 @@ namespace IWXMVM::UI
         ImGui::PushID(look ? "lookPresets" : "clipPresets");
 
         ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - saveWidth - style.ItemSpacing.x);
-        if (ImGui::BeginCombo("##presets", ICON_FA_BOOKMARK " Presets", ImGuiComboFlags_HeightLarge))
+        if (ImGui::BeginCombo("##presets", look ? ICON_FA_BOOKMARK " Look presets" : ICON_FA_BOOKMARK " Clip presets", ImGuiComboFlags_HeightLarge))
         {
             if (names.empty())
-                ImGui::TextDisabled("No presets yet: save one with the button next to this");
+                ImGui::TextDisabled("No saved presets");
             for (const auto& name : names)
             {
                 // clips of animations that don't fit the actor, marked as the browser marks them
@@ -3426,11 +3876,17 @@ namespace IWXMVM::UI
                     Components::Actors::ApplyPreset(kind, name, actor, Components::Playback::GetActorTick());
                 if (!misfits.empty())
                     ImGui::PopStyleColor();
-                ImGui::SetItemTooltip(
-                    "%s", misfits.empty() ? "Right-click to delete it"
-                                          : ("Right-click to delete it. Doesn't fit the actor:" + misfits).c_str());
-                if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
-                    Components::Actors::DeletePreset(kind, name);
+                ImGui::SetItemTooltip("%s", misfits.empty() ? "Apply preset. Right-click for options."
+                                                : ("May not fit this actor:" + misfits).c_str());
+                if (ImGui::BeginPopupContextItem())
+                {
+                    ImGui::TextDisabled("%s", name.c_str());
+                    if (!look)
+                        RenderPathPresetAction(actor, name);
+                    if (ImGui::MenuItem("Delete preset"))
+                        Components::Actors::DeletePreset(kind, name);
+                    ImGui::EndPopup();
+                }
             }
             ImGui::EndCombo();
         }
@@ -3439,10 +3895,10 @@ namespace IWXMVM::UI
 
         ImGui::SameLine();
         constexpr auto SAVE_POPUP = "##savePreset";
-        ImGui::BeginDisabled(!look && actor.clips.empty());
+        ImGui::BeginDisabled(!ActorPresetNaming::CanSave(look, !actor.clips.empty(), !actor.faceClips.empty()));
         if (ImGui::Button(ICON_FA_FLOPPY_DISK " Save", ImVec2(saveWidth, 0)))
         {
-            presetName = actor.name;
+            presetName = ActorPresetNaming::Suggest(actor.name, look, names);
             ImGui::OpenPopup(SAVE_POPUP);
         }
         ImGui::EndDisabled();
@@ -3459,15 +3915,19 @@ namespace IWXMVM::UI
                                                           ImGuiInputTextFlags_EnterReturnsTrue);
             presetName = buffer;
             const bool exists = std::ranges::find(names, presetName) != names.end();
-            ImGui::BeginDisabled(presetName.empty());
-            if (ImGui::Button(exists ? "Replace" : "Save") || (entered && !presetName.empty()))
+            const bool valid = ActorPresetNaming::Valid(presetName);
+            ImGui::BeginDisabled(!valid);
+            const bool clicked = ImGui::Button(exists ? "Replace" : "Save");
+            if (ActorPresetNaming::Submit(presetName, exists, clicked, entered))
             {
                 Components::Actors::SavePreset(kind, presetName, actor);
                 ImGui::CloseCurrentPopup();
             }
             ImGui::EndDisabled();
-            if (exists)
-                ImGui::SetItemTooltip("A preset of that name is replaced");
+            if (!valid && !presetName.empty())
+                ImGui::TextDisabled("Remove outer spaces, control characters or double # signs.");
+            else if (exists)
+                ImGui::TextDisabled("Click Replace to overwrite this preset.");
             ImGui::EndPopup();
         }
         ImGui::PopID();
@@ -3812,6 +4272,8 @@ namespace IWXMVM::UI
             }
             ImGui::TreePop();
         }
+        // Applying a preset can grow either clip row; resolve selected iterators only afterwards.
+        RenderPresets(Components::Actors::PresetKind::Clips, actor);
         const auto selectedClip = Components::Actors::GetSelectedClip();
         auto clip = std::ranges::find(actor.clips, selectedClip.value_or(0), &Types::ActorClip::id);
         // or one of the Face row's
@@ -3854,9 +4316,40 @@ namespace IWXMVM::UI
             Components::Actors::GetActorKind(actor) == Types::ActorKind::Human &&
             !Components::CaptureManager::Get().IsCapturing() && !Components::CaptureManager::Get().IsRestarting())
         {
-            if (ImGui::Button("Sync partner clip...")) ImGui::OpenPopup("##syncPartner");
+            static std::string syncCue;
+            if (ImGui::Button("Sync partner clip..."))
+            {
+                syncCue.clear(); // align starts unless this edit explicitly chooses a source cue
+                ImGui::OpenPopup("##syncPartner");
+            }
             if (ImGui::BeginPopup("##syncPartner"))
             {
+                Components::PartnerCueSources sources;
+                const auto cueInfo = [&](const std::string& name) {
+                    return sources.Resolve(catalog.FindAnimation(name), [](const std::string& exact) {
+                        return Mod::GetGameInterface()->GetAnimationNotetracks(exact);
+                    });
+                };
+                const auto* leadInfo = cueInfo(clip->animation);
+                const auto span = Components::LeadSyncSpan(actor, *clip);
+                if (leadInfo && !leadInfo->notetracks.empty())
+                {
+                    if (ImGui::BeginCombo("Align by", syncCue.empty() ? "Clip start" : syncCue.c_str()))
+                    {
+                        if (ImGui::Selectable("Clip start", syncCue.empty())) syncCue.clear();
+                        std::set<std::string_view> seen;
+                        for (const auto& note : leadInfo->notetracks)
+                        {
+                            if (!seen.insert(note.name).second || !Components::FirstPartnerCue(*clip, leadInfo, note.name, span)) continue;
+                            if (ImGui::Selectable(note.name.c_str(), syncCue == note.name)) syncCue = note.name;
+                        }
+                        ImGui::EndCombo();
+                    }
+                    ImGui::SetItemTooltip("Match clip starts or the first playable cue of the same name on both clips.");
+                }
+                const auto leadBeat = syncCue.empty() ? std::optional<std::uint32_t>{0}
+                                                      : Components::FirstPartnerCue(*clip, leadInfo, syncCue, span);
+                const auto lastTick = Components::Playback::TimelineToActorTick(Components::Playback::GetTimelineEnd());
                 bool hasPartner = false;
                 for (auto partner : Components::Actors::GetActors())
                 {
@@ -3867,17 +4360,27 @@ namespace IWXMVM::UI
                     if (ImGui::BeginMenu(partner.name.c_str()))
                     {
                         std::optional<std::uint32_t> chosen;
+                        std::uint32_t partnerBeat = 0;
                         for (const auto& candidate : partner.clips)
                         {
+                            const auto beat = syncCue.empty() ? std::optional<std::uint32_t>{0}
+                                : Components::FirstPartnerCue(candidate, cueInfo(candidate.animation),
+                                                              syncCue, candidate.length);
+                            const bool editable = leadBeat && beat && partner.movement != Types::ActorMovement::Path &&
+                                !Components::ActorClipTimingBatch::IsLinked(partner, false, candidate);
                             ImGui::PushID(static_cast<int>(candidate.id));
-                            if (ImGui::MenuItem(candidate.animation.c_str())) chosen = candidate.id;
+                            if (ImGui::MenuItem(candidate.animation.c_str(), nullptr, false, editable))
+                            {
+                                chosen = candidate.id;
+                                partnerBeat = *beat;
+                            }
                             ImGui::PopID();
                         }
                         if (chosen)
                         {
-                            if (Components::AlignPartnerClip(*clip, partner, *chosen))
+                            if (Components::AlignPartnerClip(*clip, partner, *chosen, *leadBeat, partnerBeat, lastTick))
                                 Components::Actors::Update(partner, false, "sync partner clip");
-                            else Toasts::Show("Choose a time-anchored partner clip with room at the lead clip's start.");
+                            else Toasts::Show("No change: the clips already line up or there isn't room at that time.");
                         }
                         ImGui::EndMenu();
                     }
@@ -3918,13 +4421,12 @@ namespace IWXMVM::UI
         if (!onFace && Components::ForeignAnimations::IsAvailable())
         {
             constexpr auto FOREIGN_POPUP = "##actorForeignAnimations";
-            if (ImGui::Button(ICON_FA_GAMEPAD " CoD4, MW2 and MW3 animations...", ImVec2(-FLT_MIN, 0)))
+            if (ImGui::Button(ICON_FA_GAMEPAD " Animations and characters from other games...", ImVec2(-FLT_MIN, 0)))
                 ImGui::OpenPopup(FOREIGN_POPUP);
-            ImGui::SetItemTooltip("Adds Call of Duty 4's and Modern Warfare 2's and 3's animations to "
-                                  "Browse..., built from your own copy of the game");
+            ImGui::SetItemTooltip("Build animation and character packs from your installed games.");
             if (ImGui::BeginPopup(FOREIGN_POPUP))
             {
-                RenderForeignAnimations();
+                RenderForeignGameSetup();
                 ImGui::EndPopup();
             }
         }
@@ -4067,11 +4569,6 @@ namespace IWXMVM::UI
         if (actor.clips.empty() && actor.faceClips.empty())
         {
             ImGui::TextDisabled("No clips.");
-            if (advanced)
-            {
-                AdvancedRows rows;
-                RenderPresets(Components::Actors::PresetKind::Clips, actor);
-            }
             return;
         }
 
@@ -4255,11 +4752,6 @@ namespace IWXMVM::UI
         }
         if (clip == actor.clips.end())
         {
-            if (advanced)
-            {
-                AdvancedRows advancedRows;
-                RenderPresets(Components::Actors::PresetKind::Clips, actor);
-            }
             return;
         }
 
@@ -4280,8 +4772,6 @@ namespace IWXMVM::UI
                 ImGui::SetItemTooltip(
                     "Joins its clips and its path with the game's transitions (starts, stops, turns, changes of "
                     "stance), put in again as they change. Off takes them out");
-                ImGui::SeparatorText("Presets");
-                RenderPresets(Components::Actors::PresetKind::Clips, actor);
             }
             return;
         }
@@ -4473,6 +4963,18 @@ namespace IWXMVM::UI
         if (advanced)
         {
             AdvancedRows advancedRows;
+            if (index > 0 && Components::Actors::GetActorKind(actor) == Types::ActorKind::Human &&
+                clip->anchor == Types::ActorAnchor::Time && clip->chain == Types::ActorChain::None)
+            {
+                Label("Blend ease");
+                ImGui::SetNextItemWidth(-FLT_MIN);
+                ImGui::BeginDisabled(clip->blendIn == 0);
+                int ease = clip->bodyBlendEase;
+                if (ImGui::SliderInt("##bodyBlendEase", &ease, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp))
+                    clip->bodyBlendEase = static_cast<std::uint8_t>(ease);
+                ImGui::SetItemTooltip("0%% is linear. Higher values ease into and out of the existing overlap.");
+                ImGui::EndDisabled();
+            }
             if (!Components::KillstreakLogic::IsMotion(clip->animation))
             {
                 Label("");
@@ -4580,8 +5082,6 @@ namespace IWXMVM::UI
                     "Joins its clips and its path with the game's transitions (starts, stops, turns, changes of "
                     "stance), put in again as they change. Off takes them out");
             }
-            ImGui::SeparatorText("Presets");
-            RenderPresets(Components::Actors::PresetKind::Clips, actor);
 
             // where the clip stops playing its animation: where it ends or the next clip starts
             const auto next = std::next(clip);
@@ -4619,7 +5119,7 @@ namespace IWXMVM::UI
     {
         constexpr auto BROWSER_POPUP = "##actorFaceBrowser";
         Label("Face");
-        const auto animation = catalog.FindAnimation(clip.animation);
+        auto animation = catalog.FindAnimation(clip.animation);
         if (ImGui::Button(
                 std::format("{}{}##faceClipAnimation", clip.animation, animation ? "" : " (not loaded)").c_str(),
                 ImVec2(-FLT_MIN, 0)))
@@ -4630,8 +5130,11 @@ namespace IWXMVM::UI
         else
             ImGui::SetItemTooltip("An animation of the face alone, which plays over the face while the clip shows");
         if (AnimationBrowser(BROWSER_POPUP, catalog, actor.models, clip.animation, animationFilter, faceCategory, true))
-            if (const auto chosen = catalog.FindAnimation(clip.animation))
-                clip.loop = chosen->loop;
+        {
+            animation = catalog.FindAnimation(clip.animation);
+            if (animation)
+                clip.loop = animation->loop;
+        }
 
         Label("Starts");
         WhenControl("##faceClipStart", clip.start);
@@ -4644,12 +5147,16 @@ namespace IWXMVM::UI
                              ImGuiSliderFlags_AlwaysClamp))
             clip.length = std::max(1u, static_cast<std::uint32_t>(length * 1000.0f));
         ImGui::SameLine();
-        ImGui::BeginDisabled(!animation || clip.speed <= 0.0f);
-        if (ImGui::Button("Once##face", ImVec2(-FLT_MIN, 0)) && animation)
-            clip.length = std::max(1u, static_cast<std::uint32_t>(std::max(animation->duration - clip.offset, 0.05f) /
-                                                                  clip.speed * 1000.0f));
+        const auto once = animation ? ActorLogic::GetFaceOnceLength(clip, animation->duration) : std::nullopt;
+        ImGui::BeginDisabled(!once);
+        if (ImGui::Button("Once##face", ImVec2(-FLT_MIN, 0)) && once)
+        {
+            clip.length = *once;
+            clip.loop = false;
+        }
         ImGui::EndDisabled();
-        ImGui::SetItemTooltip("Makes the clip as long as the animation plays once");
+        ImGui::SetItemTooltip(once ? "Fits one play at the current speed, without looping"
+                                   : "This clip cannot reach the end of the animation");
 
         Label("");
         ImGui::Checkbox("Loop##faceClipLoop", &clip.loop);
@@ -4670,6 +5177,23 @@ namespace IWXMVM::UI
         if (IsAdvanced(Page::Animation))
         {
             AdvancedRows advancedRows;
+            Label("Blend curve");
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            ImGui::BeginDisabled(clip.blendIn == 0);
+            if (ImGui::BeginCombo("##faceBlendCurve", clip.smoothFaceBlend ? "Smooth" : "Linear"))
+            {
+                if (ImGui::Selectable("Linear", !clip.smoothFaceBlend)) clip.smoothFaceBlend = false;
+                if (ImGui::Selectable("Smooth", clip.smoothFaceBlend)) clip.smoothFaceBlend = true;
+                ImGui::EndCombo();
+            }
+            ImGui::SetItemTooltip("Smooth eases into this expression. It does not change clip speed or fade-out.");
+            ImGui::EndDisabled();
+            Label("Expression");
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            int strength = clip.faceStrength;
+            if (ImGui::SliderInt("##faceStrength", &strength, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp))
+                clip.faceStrength = static_cast<std::uint8_t>(strength);
+            ImGui::SetItemTooltip("Reduce this expression without changing its timing. 100%% restores the original motion.");
             Label("Speed");
             ImGui::SetNextItemWidth(-FLT_MIN);
             ImGuiEx::DragSlider("##faceClipSpeed", &clip.speed, 0.0f, 3.0f, "%.2fx",
@@ -8924,12 +9448,26 @@ namespace IWXMVM::UI
         auto& graphics = GFX::GraphicsManager::Get();
         const bool imported = !prop.externalObj.empty();
         const bool known = prop.IsImage() || imported || std::ranges::binary_search(catalog.props, prop.model);
-        const auto header = [](const char* label, const char* name) {
+        const auto header = [](const char* label, const char* name, bool expanded = true) {
             ImGui::Dummy(ImVec2(0, 1));
-            const bool open = ImGuiEx::CollapsingHeader(std::format("{}##propSection{}", label, name).c_str(),
-                                                      ImGuiTreeNodeFlags_DefaultOpen);
+            const auto flags = expanded ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None;
+            const bool open = ImGuiEx::CollapsingHeader(std::format("{}##propSection{}", label, name).c_str(), flags);
             ImGuiEx::Keyframeable::Record(std::string("actors.prop.page.") + name);
             return open;
+        };
+        const auto field = [](const char* label) {
+            const float available = ImGui::GetContentRegionAvail().x;
+            const float labelWidth = available * 0.38f;
+            const float gap = ImGui::GetStyle().ItemSpacing.x;
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(label);
+            if (ImGui::CalcTextSize(label).x + gap <= labelWidth && available - labelWidth >= 72.0f)
+            {
+                const float next = ImGui::GetItemRectMin().x + labelWidth;
+                ImGui::SameLine();
+                ImGui::SetCursorScreenPos(ImVec2(next, ImGui::GetCursorScreenPos().y));
+            }
+            ImGui::SetNextItemWidth(-FLT_MIN);
         };
         // a row with keys shows theirs at the playhead and keys it there; without, it is the prop's own value
         const auto keyed = [&](Channel channel) {
@@ -8937,6 +9475,330 @@ namespace IWXMVM::UI
                         .GetKeyframes(Components::Props::GetProperty(prop.id, channel))
                         .empty();
         };
+
+        if (Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo &&
+            header("Object", "objectTools", false))
+        {
+            bool locked = SceneEditorTools::viewportSelectionLock == actor.id;
+            if (ImGui::Checkbox("Lock viewport selection", &locked))
+                SceneEditorTools::viewportSelectionLock = locked ? std::optional{actor.id} : std::nullopt;
+            ImGui::SetItemTooltip("Keep this prop selected when clicking the view. Selecting a different Scene row unlocks it.");
+
+            const bool attached = prop.replacesMapProp && prop.replacesMapProp->parentIndex;
+            const auto tick = Components::Playback::GetTimelineTick();
+            const auto pose = Components::Props::WithKeyedPlacementNow(actor, tick);
+            ImGui::BeginDisabled(attached);
+            if (ImGui::Button("Copy transform"))
+            {
+                const auto turn = PropLogic::GetValue(pose, Channel::Turn).vector3;
+                const auto text = std::format(
+                    "{}\nPosition XYZ: {:.9g} {:.9g} {:.9g}\nRotation Pitch Yaw Roll: {:.9g} {:.9g} {:.9g}\nScale: {:.9g}",
+                    SceneEditorTools::TRANSFORM_HEADER, pose.position.x, pose.position.y, pose.position.z,
+                    turn.x, turn.y, turn.z, pose.placedProp->scale);
+                ImGui::SetClipboardText(text.c_str());
+            }
+            ImGui::SetItemTooltip("Copy the evaluated position, rotation and scale as text. No keys are added.");
+            if (ImGui::Button("Paste at playhead"))
+            {
+                const auto* text = ImGui::GetClipboardText();
+                const auto pasted = text ? SceneEditorTools::ParseTransform(text, ActorLogic::MIN_PROP_SCALE,
+                                                                            ActorLogic::MAX_PROP_SCALE) : std::nullopt;
+                const auto actorTick = Components::Playback::TimelineToActorTick(tick);
+                if (!pasted)
+                    Toasts::Show("Clipboard needs a compatible T6Iris prop transform.");
+                else if (actorTick < prop.start || actorTick >= prop.end)
+                    Toasts::Show("Move the playhead inside this prop's visible range.");
+                else
+                {
+                    const auto toVector = [](const auto& values) { return glm::vec3(values[0], values[1], values[2]); };
+                    const auto step = "paste transform of " + actor.name;
+                    auto& keys = Components::KeyframeManager::Get();
+                    auto& history = Components::UndoHistory::Get();
+                    history.BeginGroup(step);
+                    for (const auto channel : PropLogic::TRANSFORM_CHANNELS)
+                    {
+                        if (channel == Channel::Position && prop.UsesSeparatePosition())
+                        {
+                            Components::Props::EditPosition(actor, pose, toVector(pasted->position), tick, step);
+                            continue;
+                        }
+                        auto position = channel == Channel::Position ? toVector(pasted->position) :
+                                                                     toVector(pasted->angles);
+                        if (position == PropLogic::GetValue(pose, channel).vector3)
+                            continue;
+                        const auto& property = Components::Props::GetProperty(prop.id, channel);
+                        auto& track = keys.GetKeyframes(property);
+                        if (channel == Channel::Turn)
+                            position = PropLogic::GetTurnForKey(track, tick, position);
+                        const Types::KeyframeValue value(position);
+                        if (track.empty())
+                            PropLogic::SetValue(actor, channel, value);
+                        else if (const auto existing = std::ranges::find(track, tick, &Types::Keyframe::tick);
+                                 existing != track.end())
+                        {
+                            auto replacement = *existing;
+                            replacement.value = value;
+                            keys.ChangeKeyframes(property, {replacement}, step);
+                        }
+                        else
+                        {
+                            keys.AddKeyframe(property, Types::Keyframe(property, tick, value));
+                            keys.SortAndSaveKeyframes(track);
+                        }
+                    }
+                    prop.scale = pasted->scale;
+                    Components::Actors::Update(actor, false, step);
+                    history.EndGroup();
+                }
+            }
+            ImGui::SetItemTooltip("Edits existing motion tracks at this tick. Unkeyed channels and scale are base values. Undo is one step.");
+
+            struct CameraReturn
+            {
+                Components::Camera::Mode mode;
+                glm::vec3 position;
+                glm::vec3 rotation;
+                float fov;
+                std::filesystem::path demo;
+            };
+            static std::optional<CameraReturn> beforeFrame;
+            const auto demo = std::filesystem::path(Mod::GetGameInterface()->GetDemoInfo().path);
+            auto& cameras = Components::CameraManager::Get();
+            auto& free = cameras.GetCamera(Components::Camera::Mode::Free);
+            if (beforeFrame && beforeFrame->demo != demo)
+                beforeFrame.reset();
+            if (ImGui::Button("Frame selected"))
+            {
+                auto& active = cameras.GetActiveCamera();
+                const auto actorScale = pose.placedProp->scale;
+                auto target = pose.position + glm::vec3(0.0f, 0.0f, 12.0f * actorScale);
+                float radius = 30.f * actorScale;
+                if (!imported && !prop.IsImage())
+                {
+                    if (const auto mesh = Mod::GetGameInterface()->GetModelMesh(prop.model))
+                    {
+                        glm::vec3 low(FLT_MAX), high(-FLT_MAX);
+                        for (const auto& surface : mesh->surfaces)
+                            for (const auto p : surface.positions)
+                                if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z))
+                                {
+                                    low = glm::min(low, p);
+                                    high = glm::max(high, p);
+                                }
+                        if (low.x <= high.x)
+                        {
+                            const auto turn = PropLogic::GetValue(pose, Channel::Turn).vector3;
+                            target = pose.position + MathUtils::AnglesToAxis(turn) * ((low + high) * (actorScale / 2));
+                            radius = glm::length(high - low) * actorScale / 2;
+                        }
+                    }
+                }
+                const auto forward = active->GetForwardVector();
+                const float fov = std::clamp(active->GetFov(), 30.0f, 100.0f);
+                const auto distance = std::clamp(radius * 1.5f /
+                                                  std::tan(glm::radians(fov * 0.35f)), 32.0f, 4096.0f);
+                if (!beforeFrame)
+                    beforeFrame = CameraReturn{active->GetMode(), free->GetPosition(), free->GetRotation(),
+                                               free->GetFov(), demo};
+                cameras.SetActiveCamera(Components::Camera::Mode::Free);
+                free->GetPosition() = target - forward * distance;
+                free->GetFov() = fov;
+                free->SetForwardVector(forward);
+            }
+            ImGui::SetItemTooltip("Center Free Camera on the prop. Uses available native bounds or an origin-and-scale estimate.");
+            ImGui::EndDisabled();
+            if (beforeFrame && ImGui::Button("Return to previous view"))
+            {
+                cameras.SetActiveCamera(beforeFrame->mode);
+                free->GetPosition() = beforeFrame->position;
+                free->GetRotation() = beforeFrame->rotation;
+                free->GetFov() = beforeFrame->fov;
+                beforeFrame.reset();
+            }
+            if (ImGui::Button("Reveal timeline row"))
+                RevealActorOnTimeline(actor.id);
+            ImGui::SetItemTooltip("Reveal this prop's existing timeline row if it has one.");
+
+            field("Shot note");
+            std::array<char, Types::PropNote::MAX_BYTES + 1> note{};
+            const auto valid = Types::PropNote::Trim(prop.note);
+            std::copy(valid.begin(), valid.end(), note.begin());
+            if (ImGui::InputTextWithHint("##propNote", "Add a note and press Enter", note.data(), note.size(),
+                                         ImGuiInputTextFlags_EnterReturnsTrue))
+                prop.note = Types::PropNote::Trim(note.data());
+            ImGui::SetItemTooltip("Saved in this replay scene. The prop's ID and appearance are unchanged.");
+        }
+
+        if (prop.replacesMapProp && header("Stock Map Model", "stockMapModel"))
+        {
+            const auto stockName = ActorLogic::GetPropBaseName(prop.replacesMapProp->model);
+            ImGui::TextWrapped("%s (Visual Only)", stockName.c_str());
+            ImGui::SetItemTooltip("%s", prop.replacesMapProp->model.c_str());
+            auto& stock = *prop.replacesMapProp;
+            if (ImGui::TreeNode("Assembly"))
+            {
+                const auto scene = Components::Actors::GetActors();
+                std::string parentName = stock.parentIndex ? "Parent not found" : "None";
+                for (const auto& part : scene)
+                {
+                    if (!part.placedProp || !part.placedProp->replacesMapProp) continue;
+                    const auto& other = *part.placedProp->replacesMapProp;
+                    if (other.world != stock.world) continue;
+                    if (other.index == stock.parentIndex) parentName = part.name;
+                    if (other.parentIndex == stock.index)
+                    {
+                        ImGui::BulletText("%s", part.name.c_str());
+                    }
+                }
+                const bool canReparent = Components::Playback::IsPaused() &&
+                    Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo &&
+                    !Mod::GetGameInterface()->IsDemoSeeking() && !Components::CaptureManager::Get().IsCapturing() &&
+                    !keyed(Channel::Position) && !keyed(Channel::Turn);
+                const auto changeParent = [&](std::optional<std::uint32_t> selected) {
+                    const auto frame = Components::Playback::GetTimelineTick();
+                    if (const auto reason = Components::Props::ReparentStockInPlace(
+                            actor, scene, selected, Components::Playback::TimelineToActorTick(frame), frame))
+                        Toasts::Show(reason);
+                };
+                ImGui::BeginDisabled(!canReparent);
+                if (ImGui::BeginCombo("Parent##Follow", parentName.c_str()))
+                {
+                    if (ImGui::Selectable("None", !stock.parentIndex)) changeParent(std::nullopt);
+                    const auto candidates = Components::PropAssemblyScene::Describe(scene);
+                    const Components::StockAssemblyGraph::Index candidateGraph(candidates);
+                    for (const auto& part : scene)
+                    {
+                        if (!part.placedProp || !part.placedProp->replacesMapProp) continue;
+                        const auto& other = *part.placedProp->replacesMapProp;
+                        if (other.world != stock.world || other.index == stock.index ||
+                            !other.originalPose || part.placedProp->IsImage() || !part.placedProp->externalObj.empty())
+                            continue;
+                        ImGui::PushID(static_cast<int>(part.id));
+                        const bool valid = candidateGraph.Walk({stock.world,stock.index},other.index).end ==
+                                           Components::StockAssemblyGraph::End::Root;
+                        ImGui::BeginDisabled(!valid);
+                        if (ImGui::Selectable(part.name.c_str(), stock.parentIndex == other.index))
+                            changeParent(other.index);
+                        ImGui::EndDisabled();
+                        if (!valid) ImGui::SetItemTooltip("Cannot follow a descendant or an incomplete/ambiguous stock chain.");
+                        ImGui::PopID();
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::EndDisabled();
+                ImGui::SetItemTooltip("%s", canReparent ?
+                    "Open both models with Edit Here. Linked parts follow movement and visibility." :
+                    "Pause playback and select a part without position or rotation keys.");
+                if (const auto* measured = Components::RushPinLinks::Identify(
+                        stock.world, stock.model, RushPinLinkAction::SavedRest(stock)))
+                {
+                    ImGui::BeginDisabled(!canReparent);
+                    if (ImGui::SmallButton(std::format("Link and align {} picked pins", measured->count).c_str()))
+                        RushPinLinkAction::LinkPickedPins(actor.id);
+                    ImGui::EndDisabled();
+                    ImGui::SetItemTooltip("Open each matching ground pin with Edit Here, then link the set. "
+                                          "Pins follow any move already made. Shadows and collision are separate.");
+                }
+                if (stock.parentIndex)
+                {
+                    // Ordinary linking keeps world placement; offer this only on an
+                    // already linked part whose base differs from its map rest pose.
+                    const auto& rest = stock.originalPose;
+                    if (rest && (actor.position != stock.position || prop.scale != rest->scale ||
+                        MathUtils::AnglesToAxis({prop.pitch, actor.yaw, prop.roll}) !=
+                        MathUtils::AnglesToAxis(rest->angles)))
+                    {
+                        ImGui::BeginDisabled(!canReparent);
+                        if (ImGui::SmallButton("Use original map offset"))
+                        {
+                            const auto now = Components::Playback::GetTimelineTick();
+                            const auto validate = [](const Types::BakedPropSource& s) {
+                                const auto live = Mod::GetGameInterface()->GetOriginalMapPropPose(s);
+                                return live && s.originalPose && *live == *s.originalPose;
+                            };
+                            const auto reason = Components::LinkedStockOffset::UseMapOffset(
+                                actor, scene, Components::Playback::TimelineToActorTick(now), now,
+                                Components::Props::WithKeyedPlacementNow,
+                                [](std::uint32_t id) {return !Components::Props::GetKeyedProperties(id).empty();},
+                                validate);
+                            if (reason) Toasts::Show(reason);
+                            else Components::Actors::Update(actor, false, "Use original map offset");
+                        }
+                        ImGui::EndDisabled();
+                        ImGui::SetItemTooltip("Move this linked part with its parent, using the spacing and rotation "
+                                              "they had on the original map. Replaces its unkeyed offset.");
+                    }
+                    std::vector<StockSceneHierarchy::Item> links;
+                    links.reserve(scene.size());
+                    auto child = scene.size();
+                    for (const auto& part : scene)
+                    {
+                        if (part.id == actor.id)
+                            child = links.size();
+                        if (part.placedProp && part.placedProp->replacesMapProp)
+                        {
+                            const auto& source = *part.placedProp->replacesMapProp;
+                            links.push_back({StockSceneHierarchy::StockKey{source.world, source.index},
+                                             part.id == actor.id ? stock.parentIndex : source.parentIndex});
+                        }
+                        else
+                            links.emplace_back();
+                    }
+                    const auto chain = StockSceneHierarchy::FindAncestors(links, child);
+                    for (std::size_t i = 0; i < chain.items.size(); ++i)
+                    {
+                        const auto& parent = scene[chain.items[i]];
+                        ImGui::PushID(static_cast<int>(parent.id));
+                        if (ImGui::SmallButton(i == 0 ? "Select parent" : "Select ancestor"))
+                        {
+                            SceneEditorTools::viewportSelectionLock.reset();
+                            Components::Actors::Select(parent.id);
+                            GFX::GraphicsManager::Get().FocusActor(parent.id);
+                        }
+                        ImGui::SameLine();
+                        ImGui::TextUnformatted(parent.name.c_str());
+                        ImGui::PopID();
+                    }
+                    if (chain.end != StockSceneHierarchy::EndOfChain::Root)
+                        ImGui::TextDisabled("%s", chain.end == StockSceneHierarchy::EndOfChain::Cycle ?
+                                                "Cyclic attachment" : chain.end == StockSceneHierarchy::EndOfChain::Ambiguous ?
+                                                "Ambiguous attachment" : "Parent unavailable");
+                }
+                ImGui::TreePop();
+            }
+            ImGui::Checkbox("Remove from shot", &actor.hidden);
+            ImGui::SetItemTooltip("Hide the model visually. Restore Original brings back the native draw.");
+            if (ImGui::Button("Restore Original"))
+            {
+                auto& source = *prop.replacesMapProp;
+                auto pose = Mod::GetGameInterface()->GetOriginalMapPropPose(source);
+                if (!pose)
+                    pose = source.originalPose;
+                if (pose)
+                {
+                    auto& history = Components::UndoHistory::Get();
+                    history.BeginGroup("restore original map prop transform");
+                    Components::Props::ClearKeys(prop.id);
+                    actor.hidden = false;
+                    actor.position = source.position;
+                    prop.model = source.model;
+                    prop.externalObj.clear();
+                    prop.image.clear();
+                    actor.yaw = pose->angles.y;
+                    prop.pitch = pose->angles.x;
+                    prop.roll = pose->angles.z;
+                    prop.scale = pose->scale;
+                    source.originalPose = pose;
+                    source.parentIndex.reset();
+                    prop.stockImages.clear();
+                    Components::Actors::Update(actor);
+                    history.EndGroup();
+                }
+                else
+                    Toasts::Show("The original stock transform is unavailable for this model in the loaded map.");
+            }
+            ImGui::SetItemTooltip("Restore the stock position, rotation and scale. Clears this prop's Position and Turn keys in one undo step.");
+        }
 
         if (prop.IsImage())
         {
@@ -8950,10 +9812,48 @@ namespace IWXMVM::UI
                     if (const auto path = PathUtils::OpenFileDialog(
                             false, OFN_EXPLORER | OFN_FILEMUSTEXIST,
                             "Images\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.dds\0All Files\0*.*\0", "png"))
-                        prop.image = PathUtils::ToUtf8(*path);
+                    {
+                        const auto file = PathUtils::ToUtf8(*path);
+                        if (file != prop.image)
+                            prop.imageSheet.reset();
+                        prop.image = file;
+                    }
                 }
                 ImGuiEx::Keyframeable::Record("actors.prop.image.file");
                 ImGui::SetItemTooltip("%s\nAnother picture, in its place", prop.image.c_str());
+                {
+                    namespace Sheet = Types::ImageSheet;
+                    BeginLightRow("Image sheet");
+                    bool animated = prop.imageSheet.has_value();
+                    if (ImGui::Checkbox("##propImageSheet", &animated))
+                        prop.imageSheet = animated ? std::optional{Sheet::Layout{}} : std::nullopt;
+                    ImGui::SetItemTooltip("Animate evenly sized frames in one image, left to right and top to bottom. "
+                                          "Turn off to show the full image again.");
+                    if (auto& sheet = prop.imageSheet; sheet)
+                    {
+                        int grid[]{sheet->columns, sheet->rows};
+                        BeginLightRow("Columns / rows");
+                        if (ImGui::DragInt2("##imageSheetGrid", grid, 0.1f, 1, Sheet::MAX_GRID, "%d",
+                                            ImGuiSliderFlags_AlwaysClamp))
+                        {
+                            sheet->columns = std::clamp(grid[0], 1, Sheet::MAX_GRID);
+                            sheet->rows = std::clamp(grid[1], 1, Sheet::MAX_GRID);
+                            sheet->frames = std::min(sheet->frames, sheet->columns * sheet->rows);
+                        }
+                        ImGui::SetItemTooltip("The file's pixel dimensions must divide evenly into this grid.");
+                        BeginLightRow("Frames");
+                        ImGui::DragInt("##imageSheetFrames", &sheet->frames, 0.1f, 1, sheet->columns * sheet->rows,
+                                       "%d", ImGuiSliderFlags_AlwaysClamp);
+                        ImGui::SetItemTooltip("Count the used frames only; leave unused cells at the end.");
+                        BeginLightRow("Rate");
+                        ImGui::DragInt("##imageSheetRate", &sheet->fps, 0.1f, 1, Sheet::MAX_FPS, "%d fps",
+                                       ImGuiSliderFlags_AlwaysClamp);
+                        ImGui::SetItemTooltip("Frames per second of this prop, starting at the left edge of its clip.");
+                        BeginLightRow("Loop");
+                        ImGui::Checkbox("##imageSheetLoop", &sheet->loop);
+                        ImGui::SetItemTooltip("Otherwise holds the last image. Scrubbing back recovers the same frame.");
+                    }
+                }
                 // its size: its width, and its height with it (the picture's shape) unless the lock is off
                 BeginLightRow("Width");
                 ImGuiEx::DragSlider("##propImageWidth", &prop.scale, ActorLogic::MIN_IMAGE_SCALE,
@@ -8979,11 +9879,18 @@ namespace IWXMVM::UI
                 ImGuiEx::Keyframeable::Record("actors.prop.image.lock");
                 ImGui::SetItemTooltip("Keeps the picture's shape: its height follows its width. Off, they are set "
                                       "apart (stretched)");
-                BeginLightRow("Opacity");
-                ImGuiEx::DragSlider("##propImageOpacity", &prop.imageOpacity, 0.0f, 1.0f, "%.2f",
-                                    {.flags = ImGuiSliderFlags_AlwaysClamp});
-                ImGuiEx::Keyframeable::Record("actors.prop.image.opacity");
-                ImGui::SetItemTooltip("How much of it shows");
+                const auto& opacityProperty = Components::Props::GetProperty(prop.id, Channel::ImageOpacity);
+                Types::KeyframeValue opacity(prop.imageOpacity);
+                const auto opacityName = std::format("{} Opacity", actor.name);
+                if (ImGuiEx::Keyframeable::Row("Opacity", opacityProperty.type, opacity,
+                        [](const char* id, Types::KeyframeValue& value) {
+                            const bool changed = ImGuiEx::DragSlider(id, &value.floatingPoint, 0.0f, 1.0f, "%.2f",
+                                                                     {.flags = ImGuiSliderFlags_AlwaysClamp});
+                            ImGuiEx::Keyframeable::Record("actors.prop.image.opacity");
+                            ImGui::SetItemTooltip("Fade this image. Use the diamond to set opacity at the playhead.");
+                            return changed;
+                        }, opacityName.c_str()) && !keyed(Channel::ImageOpacity))
+                    PropLogic::SetValue(actor, Channel::ImageOpacity, opacity);
                 BeginLightRow("Brightness");
                 ImGuiEx::DragSlider("##propImageBrightness", &prop.imageBrightness, 0.0f, 4.0f, "%.2f",
                                     {.flags = ImGuiSliderFlags_AlwaysClamp});
@@ -9080,7 +9987,8 @@ namespace IWXMVM::UI
         else if (header(ICON_FA_CUBE " Prop", "prop"))
         {
             BeginLightRow("Model");
-            const auto label = std::format("{}  " ICON_FA_CARET_DOWN "##propModel", imported ? "Use a map model" : prop.model);
+            const auto label = std::format("{}  " ICON_FA_CARET_DOWN "##propModel",
+                                           imported ? "Use a map model" : ActorLogic::GetPropBaseName(prop.model));
             if (ImGui::Button(label.c_str(), ImVec2(-FLT_MIN, 0)))
             {
                 openPropBrowser = true;
@@ -9088,16 +9996,99 @@ namespace IWXMVM::UI
                 propBrowsed = imported ? std::string{} : prop.model;
             }
             ImGuiEx::Keyframeable::Record("actors.prop.model");
-            ImGui::SetItemTooltip("Another of the map's models, in its place");
+            ImGui::SetItemTooltip("Choose a replacement model for this prop");
+            if (!imported && known && Mod::GetGameInterface()->GetGame() == Types::Game::T6 &&
+                ImGui::TreeNode("Instance materials"))
+            {
+                namespace Images = Components::PropImages;
+                // Hold views for the duration of the ImGui draw list.
+                static std::shared_ptr<const Images::Catalog> previews;
+                previews = Images::Read(prop.model, true);
+                const auto unavailable = Images::UnavailableEdits(previews.get(), prop.model, prop.stockImages);
+                if (!unavailable.empty())
+                {
+                    ImGui::TextDisabled("Saved swaps unavailable");
+                    ImGui::SetItemTooltip("This instance applies saved swaps together. Restore one unavailable swap, "
+                                          "or return to the map where its textures are available.");
+                    for (const auto& edit : unavailable)
+                    {
+                        ImGui::PushID(edit.key.c_str());
+                        if (ImGui::SmallButton("Restore"))
+                            prop.stockImages.erase(edit.key);
+                        ImGui::SetItemTooltip("Restore only this saved swap.");
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("%s", edit.label.empty() ? "Source texture unavailable" : edit.label.c_str());
+                        ImGui::SetItemTooltip("%s\nSaved replacement: %s", edit.sourceMissing
+                            ? edit.key.c_str() : "Replacement unavailable", edit.donor.c_str());
+                        ImGui::PopID();
+                    }
+                }
+                if (!previews) ImGui::TextDisabled("Reading model textures...");
+                else if (previews->slots.empty()) ImGui::TextDisabled("No compatible resident replacements.");
+                else
+                {
+                    ImGui::TextWrapped("Hover for a larger swatch. Click a tile to apply it to this instance.");
+                    for (const auto& slot : previews->slots)
+                    {
+                        ImGui::PushID(slot.key.c_str());
+                        ImGui::TextWrapped("%s", slot.label.c_str());
+                        const auto current = prop.stockImages.find(slot.key);
+                        const std::string chosen = current == prop.stockImages.end() ? "" : current->second;
+                        ImGui::TextWrapped("%s", chosen.empty() ? "Original" : "Replacement saved");
+                        const auto& style = ImGui::GetStyle();
+                        const auto font = ImGui::GetFontSize();
+                        const float padding = 2.0f * (style.CellPadding.x + style.FramePadding.x);
+                        const auto [columns, thumb] = PreviewTileLayout::Fit(
+                            ImGui::GetContentRegionAvail().x, font * 3.75f, 0.0f, padding, 3);
+                        if (ImGui::BeginTable("##choices", columns, ImGuiTableFlags_SizingStretchSame))
+                        {
+                            const auto tile = [&](const Images::Choice& choice, bool original) {
+                                ImGui::TableNextColumn();
+                                ImGui::PushID(original ? "original" : choice.name.c_str());
+                                const bool active = original ? chosen.empty() : chosen == choice.name;
+                                const auto picture = reinterpret_cast<ImTextureID>(choice.preview.Get());
+                                if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+                                ImGui::BeginDisabled(!original && !choice.image);
+                                const bool apply = picture
+                                    ? ImGui::ImageButton("##swatch", picture, ImVec2(thumb, thumb))
+                                    : ImGui::Button(original ? ICON_FA_ROTATE_LEFT "##swatch" : ICON_FA_IMAGE "##swatch",
+                                                    ImVec2(thumb, thumb));
+                                ImGui::EndDisabled();
+                                const auto min = ImGui::GetItemRectMin(), max = ImGui::GetItemRectMax();
+                                PreviewTileTooltip(original ? "Original" : choice.name.c_str(), picture, font * 9.0f,
+                                                    false, active ? (original ? "Original" : "Saved") : nullptr);
+                                if (apply)
+                                {
+                                    if (original) prop.stockImages.erase(slot.key);
+                                    else prop.stockImages[slot.key] = choice.name;
+                                }
+                                if (active)
+                                {
+                                    ImGui::GetWindowDrawList()->AddRect(min, max,
+                                        ImGui::GetColorU32(ImGuiCol_Text), style.FrameRounding, 0, 2.0f);
+                                    ImGui::PopStyleColor();
+                                }
+                                ImGui::PopID();
+                            };
+                            tile(slot.original, true);
+                            for (const auto& choice : slot.choices) tile(choice, false);
+                            ImGui::EndTable();
+                        }
+                        ImGui::PopID();
+                    }
+                }
+                if (!prop.stockImages.empty() && ImGui::Button("Restore instance materials")) prop.stockImages.clear();
+                ImGui::TreePop();
+            }
             if (imported)
             {
                 BeginLightRow("Model source");
                 ImGui::TextWrapped("%s", prop.externalObj.c_str());
                 const auto path = Components::ExternalPropPath::Resolve(Mod::GetGameInterface()->GetDemoInfo().path,
                                                                         prop.externalObj);
-                if (!Components::ExternalPropPath::IsObj(prop.externalObj))
+                if (!Components::ExternalPropPath::IsObj(prop.externalObj) && ImGui::TreeNode("Animation clips"))
                 {
-                    BeginLightRow("Animation rig");
+                    field("Source rig");
                     if (ImGui::BeginCombo("##sourceRig", prop.clipRig.empty() ? "Choose a loaded body" : prop.clipRig.c_str()))
                     {
                         for (const auto& model : catalog.models)
@@ -9107,7 +10098,7 @@ namespace IWXMVM::UI
                         ImGui::EndCombo();
                     }
                     const auto pickClip = [&](const char* label, std::string& selected) {
-                        BeginLightRow(label);
+                        field(label);
                         ImGui::PushID(label);
                         if (ImGui::BeginCombo("##clip", selected.empty() ? "None" : selected.c_str()))
                         {
@@ -9123,42 +10114,142 @@ namespace IWXMVM::UI
                         }
                         ImGui::PopID();
                     };
-                    pickClip("Animation", prop.baseClip);
+                    pickClip("Base clip", prop.baseClip);
                     pickClip("Upper body", prop.upperClip);
+                    ImGui::TreePop();
                 }
                 const auto status = Components::ExternalPropRenderer::Status(path);
                 if (!status.empty())
                     ImGui::TextWrapped("%s", status.c_str());
-                for (const auto& name : Components::ExternalPropRenderer::MaterialNames(path))
+                const auto materials = Components::ExternalPropRenderer::MaterialNames(path);
+                if (!materials.empty())
                 {
-                    BeginLightRow(name.empty() ? "Default material" : name.c_str());
+                    // One slot inspector, with independent state for each replay, copy and source model.
+                    const auto film = Mod::GetGameInterface()->GetDemoInfo().path;
+                    const auto replayId = PathUtils::ToUtf8(film);
+                    const auto scopeId = [](std::string_view value) {
+                        return std::bit_cast<int>(ImHashData(value.data(), value.size()));
+                    };
+                    ImGui::PushID(scopeId(replayId));
+                    ImGui::PushID(std::bit_cast<int>(actor.id));
+                    ImGui::PushID(scopeId(prop.externalObj));
+                    const auto slotId = ImGui::GetID("##activeImportedMaterial");
+                    auto* state = ImGui::GetStateStorage();
+                    const auto identity = [slotId](const std::string& value) {
+                        // Material names are data, not labels: do not interpret ImGui's ### syntax.
+                        return std::bit_cast<int>(ImHashData(value.data(), value.size(), slotId));
+                    };
+                    const auto saved = state->GetInt(slotId, 0);
+                    const auto found = saved != 0 ? std::ranges::find(materials, saved, identity) : materials.end();
+                    int index = found == materials.end() ? 0 : static_cast<int>(found - materials.begin());
+                    const auto slotLabel = [](const std::string& value) {
+                        return value.empty() ? "Default material" : value.c_str();
+                    };
+                    field("Material");
+                    if (materials.size() == 1)
+                        ImGui::TextWrapped("%s", slotLabel(materials.front()));
+                    else if (ImGui::BeginCombo("##importedMaterial", slotLabel(materials[index])))
+                    {
+                        for (int i = 0; i < static_cast<int>(materials.size()); ++i)
+                        {
+                            ImGui::PushID(i);
+                            if (ImGui::Selectable(slotLabel(materials[i]), i == index))
+                            {
+                                index = i;
+                                state->SetInt(slotId, identity(materials[index]));
+                            }
+                            if (i == index) ImGui::SetItemDefaultFocus();
+                            ImGui::PopID();
+                        }
+                        ImGui::EndCombo();
+                    }
+                    const auto& name = materials[index];
                     ImGui::PushID(name.c_str());
-                    const auto found = prop.materialTints.find(name);
-                    auto tint = found == prop.materialTints.end() ? std::array{1.f, 1.f, 1.f} : found->second;
+                    field("Base color tint");
+                    const auto savedTint = prop.materialTints.find(name);
+                    auto tint = savedTint == prop.materialTints.end() ? std::array{1.f, 1.f, 1.f} : savedTint->second;
                     if (ImGui::ColorEdit3("##instanceTint", tint.data(), ImGuiColorEditFlags_NoInputs))
                         prop.materialTints[name] = tint;
                     ImGui::SetItemTooltip("Multiply this material's texture and diffuse color on this prop only.");
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("Texture..."))
+                    const auto savedColor = prop.materialTextures.find(name);
+                    auto color = savedColor == prop.materialTextures.end() ? std::string{} : savedColor->second;
+                    field("Base color image");
+                    if (ChooseMaterialImage("##colorTexture", path, film, color, true))
                     {
-                        auto image = PathUtils::OpenFileDialogWide(false, OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
-                            L"Diffuse image (*.png;*.jpg;*.bmp;*.tif)\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff\0",
-                            L"png", path.parent_path());
-                        if (image) prop.materialTextures[name] = Components::ExternalPropPath::Store(
-                            Mod::GetGameInterface()->GetDemoInfo().path, *image);
+                        if (color.empty())
+                            prop.materialTextures.erase(name);
+                        else
+                            prop.materialTextures[name] = std::move(color);
                     }
-                    if (auto texture = prop.materialTextures.find(name); texture != prop.materialTextures.end())
+                    const auto savedNormal = prop.materialNormals.find(name);
+                    auto normal = savedNormal == prop.materialNormals.end() ? std::pair{std::string{}, 1.0f}
+                                                                            : savedNormal->second;
+                    field("Normal map");
+                    bool normalChanged = ChooseMaterialImage("##normalMap", path, film, normal.first);
+                    const bool hasAuthoredNormal = Components::ExternalPropRenderer::HasAuthoredNormal(path, name);
+                    if (normalChanged && normal.first.empty())
+                        normal.second = 1.0f; // removing an override restores the source strength with it
+                    if (hasAuthoredNormal || !normal.first.empty())
                     {
-                        ImGui::TextWrapped("%s", texture->second.c_str());
-                        if (ImGui::SmallButton("Restore texture")) prop.materialTextures.erase(texture);
+                        field("Normal strength");
+                        normalChanged |= ImGui::SliderFloat("##normalStrength", &normal.second, 0.0f, 2.0f, "%.2f",
+                                                           ImGuiSliderFlags_AlwaysClamp);
+                        ImGui::SetItemTooltip("Scales the normal map on this copy only. 0 uses the model's geometry normals.");
                     }
-                    if (prop.materialTints.contains(name))
+                    if (normalChanged)
                     {
-                        ImGui::SameLine();
-                        if (ImGui::SmallButton("Reset"))
-                            prop.materialTints.erase(name);
+                        if (normal.first.empty() && normal.second == 1.0f)
+                            prop.materialNormals.erase(name);
+                        else
+                            prop.materialNormals[name] = std::move(normal);
                     }
-                    ImGui::PopID();
+                    if (ImGui::TreeNode("Texture mapping"))
+                    {
+                        const auto foundUv = prop.materialUv.find(name);
+                        auto uv = foundUv == prop.materialUv.end() ? Types::MaterialUv::identity : foundUv->second;
+                        field("Repeat U / V");
+                        bool changed = ImGui::DragFloat2("##materialRepeat", uv.data(), 0.02f, Types::MaterialUv::minRepeat,
+                            Types::MaterialUv::maxRepeat, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                        ImGui::SetItemTooltip("Tiles per UV axis. 2 repeats the image twice; 0.5 makes the pattern larger.");
+                        field("Offset U / V");
+                        changed |= ImGui::DragFloat2("##materialOffset", uv.data()+2, 0.01f, -Types::MaterialUv::maxOffset,
+                            Types::MaterialUv::maxOffset, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                        ImGui::SetItemTooltip("Sample offset in UV tiles; positive V samples upward. Applied to color and normal on this copy only.");
+                        if (uv != Types::MaterialUv::identity && ImGui::SmallButton("Reset mapping"))
+                        { uv = Types::MaterialUv::identity; changed = true; }
+                        if (changed && Types::MaterialUv::Valid(uv))
+                        {
+                            if (uv == Types::MaterialUv::identity) prop.materialUv.erase(name);
+                            else prop.materialUv[name] = uv;
+                        }
+                        ImGui::TreePop();
+                    }
+                    const auto savedOpacity = prop.materialOpacity.find(name);
+                    float opacity = savedOpacity == prop.materialOpacity.end() ? 1.0f : savedOpacity->second;
+                    field("Opacity");
+                    if (ImGui::SliderFloat("##instanceMaterialOpacity", &opacity, 0.0f, 1.0f, "%.2f",
+                                           ImGuiSliderFlags_AlwaysClamp))
+                    {
+                        if (opacity < 1.0f)
+                            prop.materialOpacity[name] = opacity;
+                        else
+                            prop.materialOpacity.erase(name);
+                    }
+                    ImGui::SetItemTooltip("Multiplies the imported material's opacity. Use a low value for glass.");
+                    if ((prop.materialTints.contains(name) || prop.materialTextures.contains(name) ||
+                         prop.materialNormals.contains(name) || prop.materialOpacity.contains(name) || prop.materialUv.contains(name)) &&
+                        ImGui::SmallButton("Reset Material"))
+                    {
+                        prop.materialTints.erase(name);
+                        prop.materialTextures.erase(name);
+                        prop.materialNormals.erase(name);
+                        prop.materialOpacity.erase(name);
+                        prop.materialUv.erase(name);
+                    }
+                    ImGui::PopID(); // material
+                    ImGui::PopID(); // source model
+                    ImGui::PopID(); // scene actor
+                    ImGui::PopID(); // replay
                 }
                 if (ImGui::Button("Relink or reload model..."))
                     ActorActions::ChooseExternalProp(prop);
@@ -9176,35 +10267,144 @@ namespace IWXMVM::UI
         if (header(ICON_FA_LOCATION_CROSSHAIRS " Placement", "placement"))
         {
             const auto& camera = Components::CameraManager::Get().GetActiveCamera();
-            const auto place = ButtonRow(
-                "##propPlace",
-                {{ICON_FA_LOCATION_CROSSHAIRS, "To crosshair",
-                  "Stands it on what the camera looks at, facing the camera", false, false, "actors.prop.crosshair"},
-                 {ICON_FA_ARROW_DOWN, "Drop to ground", "Stands it on the ground below it", false, false,
-                  "actors.prop.ground"}});
-            if (place == 0)
-                Components::Actors::RequestPlacement(actor.id, camera->GetPosition(), camera->GetForwardVector(),
-                                                     std::nullopt, ActorActions::GetYawFacingCamera());
-            else if (place == 1)
-                Components::Actors::RequestPlacement(
-                    actor.id,
-                    Components::Props::WithKeyedPlacement(actor, Components::Playback::GetTimelineTick()).position +
-                        glm::vec3(0, 0, 8),
-                    glm::vec3(0, 0, -1));
+            if (!prop.IsImage() && Mod::GetGameInterface()->GetGame() == Types::Game::T6)
+            {
+                namespace Floor = PropFloorPlacement;
+                static int heightMode = 1; // Only an explicit Drop or floor-fit action may change altitude.
+                const char* modes[] = {"Rest on floor", "Keep height"};
+                field("Crosshair Z");
+                ImGui::Combo("##propPlacementZ", &heightMode, modes, IM_ARRAYSIZE(modes));
+                ImGui::SetItemTooltip("Keep height moves only X/Y. Rest on floor uses the rotated model bounds, not its origin.");
+                const auto frame = Components::Playback::GetTimelineTick();
+                const auto at = Components::Playback::TimelineToActorTick(frame);
+                const bool linked = prop.replacesMapProp && prop.replacesMapProp->parentIndex;
+                const bool canPlace = Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo &&
+                    Components::Playback::IsPaused() && !actor.hidden && !linked &&
+                    at >= prop.start && at < prop.end && !Mod::GetGameInterface()->IsDemoSeeking() &&
+                    !Components::CaptureManager::Get().IsCapturing();
+                ImGui::BeginDisabled(!canPlace);
+                const auto action = ButtonRow("##propPlace", {
+                    {ICON_FA_LOCATION_CROSSHAIRS, "To crosshair", "Place at a verified map surface under the camera crosshair.",
+                        false, false, "actors.prop.crosshair"},
+                    {ICON_FA_ARROW_DOWN, "Drop to ground", "Fit the rotated base to the ground under its current X/Y.",
+                        false, false, "actors.prop.ground"}});
+                bool matchBase = false;
+                if (prop.replacesMapProp && prop.replacesMapProp->originalPose)
+                {
+                    matchBase = ImGui::Button("Match original base Z");
+                    ImGui::SetItemTooltip("Align this replacement's lowest bound with the original model's lowest bound. Keeps X/Y; does not change collision.");
+                }
+                if (action || matchBase)
+                {
+                    const auto pose = Components::Props::WithKeyedPlacementNow(actor, frame);
+                    const auto target = action == 0 ? Floor::Pick(camera->GetPosition(),camera->GetForwardVector())
+                                                    : std::optional<glm::vec3>(pose.position);
+                    if (!target) Toasts::Show("No exact stock-map triangle under the crosshair. Nothing moved.");
+                    else if (action == 0 && heightMode == 1)
+                    {
+                        const auto kept = Components::PropFloor::KeepHeight(pose.position,*target);
+                        if (kept.issue == Components::PropFloor::Issue::None) Floor::Commit(actor,pose,kept.origin,frame);
+                    }
+                    else
+                    {
+                        const auto local = Floor::LocalBox(*pose.placedProp);
+                        const auto shape = local ? Floor::Shape(pose,*local) : std::nullopt;
+                        if (!shape) Toasts::Show("Static bounds are unavailable for this model or animation. Keep height is still available.");
+                        else
+                        {
+                            Components::PropFloor::Result result;
+                            if (matchBase)
+                            {
+                                const auto& old = *prop.replacesMapProp; const auto& rest = *old.originalPose;
+                                const auto base = Floor::NativeBox(old.model);
+                                if (base)
+                                    if (const auto oldShape = Components::PropFloor::Offsets(*base,MathUtils::AnglesToAxis(rest.angles),rest.scale))
+                                        result = Components::PropFloor::MatchOriginalBase(pose.position,*shape,old.position,*oldShape);
+                            }
+                            else result = Floor::OnFloor(*target,*shape,action == 0);
+                            if (result.issue == Components::PropFloor::Issue::None) Floor::Commit(actor,pose,result.origin,frame);
+                            else Toasts::Show(matchBase ? "Original model bounds are unavailable. Nothing moved." : Floor::Reason(result.issue));
+                        }
+                    }
+                }
+                ImGui::EndDisabled();
+                if (!canPlace) ImGui::TextDisabled("Pause on a visible, independent prop to place it.");
+            }
+            else
+            {
+                const auto place = ButtonRow(
+                    "##propPlace",
+                    {{ICON_FA_LOCATION_CROSSHAIRS, "To crosshair",
+                      "Stands it on what the camera looks at, facing the camera", false, false, "actors.prop.crosshair"},
+                     {ICON_FA_ARROW_DOWN, "Drop to ground", "Stands it on the ground below it", false, false,
+                      "actors.prop.ground"}});
+                if (place == 0)
+                    Components::Actors::RequestPlacement(actor.id, camera->GetPosition(), camera->GetForwardVector(),
+                                                         std::nullopt, ActorActions::GetYawFacingCamera());
+                else if (place == 1)
+                    Components::Actors::RequestPlacement(
+                        actor.id,
+                        Components::Props::WithKeyedPlacement(actor, Components::Playback::GetTimelineTick()).position +
+                            glm::vec3(0, 0, 8),
+                        glm::vec3(0, 0, -1));
+            }
 
-            const auto positionName = std::format("{} Position", actor.name);
-            Types::KeyframeValue position(PropLogic::GetValue(actor, Channel::Position));
-            if (ImGuiEx::Keyframeable::Row(
-                    "Position", Components::Props::GetProperty(prop.id, Channel::Position).type, position,
-                    [&](const char* id, Types::KeyframeValue& value) {
-                        const bool changed = ImGui::DragFloat3(id, &value.vector3.x, 1.0f, 0.0f, 0.0f, "%.1f");
-                        ImGuiEx::Keyframeable::Record("actors.prop.position");
-                        ImGui::SetItemTooltip("Where it stands");
-                        return changed;
-                    },
-                    positionName.c_str()) &&
-                !keyed(Channel::Position))
-                PropLogic::SetValue(actor, Channel::Position, position);
+            if (!prop.IsImage() && Mod::GetGameInterface()->GetGame() == Types::Game::T6)
+            {
+                const auto attached = prop.replacesMapProp && prop.replacesMapProp->parentIndex;
+                ImGui::BeginDisabled(attached);
+                if (ImGui::Button("Align to surface"))
+                    Components::Actors::RequestPropSurfaceAlignment(actor.id, camera->GetPosition(),
+                                                                     camera->GetForwardVector());
+                ImGui::SetItemTooltip("Put the prop origin at the crosshair hit, and point its local up along the surface normal. Map collision is unchanged.");
+                ImGui::EndDisabled();
+            }
+
+            if (prop.UsesSeparatePosition())
+            {
+                for (const auto channel : PropLogic::POSITION_AXES)
+                {
+                    const auto label = PropLogic::GetChannelName(channel);
+                    auto value = PropLogic::GetValue(actor, channel);
+                    if (ImGuiEx::Keyframeable::Row(label.data(), Components::Props::GetProperty(prop.id, channel).type,
+                            value, [](const char* id, Types::KeyframeValue& key) {
+                                return ImGui::DragFloat(id, &key.floatingPoint, 1.0f, 0.0f, 0.0f, "%.1f");
+                            }, std::format("{} {}", actor.name, label).c_str()) && !keyed(channel))
+                        PropLogic::SetValue(actor, channel, value);
+                }
+            }
+            else
+            {
+                const auto positionName = std::format("{} Position", actor.name);
+                Types::KeyframeValue position(PropLogic::GetValue(actor, Channel::Position));
+                if (ImGuiEx::Keyframeable::Row(
+                        "Position", Components::Props::GetProperty(prop.id, Channel::Position).type, position,
+                        [&](const char* id, Types::KeyframeValue& value) {
+                            const bool changed = ImGui::DragFloat3(id, &value.vector3.x, 1.0f, 0.0f, 0.0f, "%.1f");
+                            ImGuiEx::Keyframeable::Record("actors.prop.position");
+                            ImGui::SetItemTooltip("Where it stands");
+                            return changed;
+                        },
+                        positionName.c_str()) &&
+                    !keyed(Channel::Position))
+                    PropLogic::SetValue(actor, Channel::Position, position);
+
+                if (imported && prop.SupportsSeparatePosition() && Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo)
+                {
+                    const bool canSplit = Components::Playback::IsPaused() &&
+                        !Mod::GetGameInterface()->IsDemoSeeking() && !Components::CaptureManager::Get().IsCapturing();
+                    ImGui::BeginDisabled(!canSplit);
+                    const bool split = ImGui::SmallButton("Separate XYZ");
+                    ImGui::SetItemTooltip("Use independently timed Position X, Y, and Z tracks for this prop. Undo restores the original Position track.");
+                    ImGui::EndDisabled();
+                    if (split)
+                    {
+                        if (Components::Props::SeparatePosition(actor))
+                            return;  // the shared actor was updated as part of the same undo; don't overwrite it
+                        Toasts::Show("Couldn't separate this Position track.");
+                    }
+                }
+            }
 
             const auto& turnProperty = Components::Props::GetProperty(prop.id, Channel::Turn);
             const auto turnName = std::format("{} Turn", actor.name);
@@ -9257,7 +10457,7 @@ namespace IWXMVM::UI
                 graphics.SetGizmoMode(*gizmo == 0   ? GFX::GizmoMode::TranslateLocal
                                       : *gizmo == 1 ? GFX::GizmoMode::TranslateGlobal
                                                     : GFX::GizmoMode::Rotate);
-                graphics.FocusActor();
+                graphics.FocusActor(actor.id);
             }
             if (graphics.GetGizmoMode() == GFX::GizmoMode::Rotate)
             {
@@ -9269,7 +10469,580 @@ namespace IWXMVM::UI
                      {ICON_FA_ARROWS_UP_DOWN_LEFT_RIGHT, "World", "Turns it around the world's axes", false, world}});
                 if (space)
                     graphics.SetWorldRotation(*space == 1);
+                if (!prop.IsImage())
+                {
+                    BeginLightRow("Pivot");
+                    auto pivot = prop.rotationPivot;
+                    if (ImGui::InputFloat3("##propPivot", &pivot.x, "%.2f", ImGuiInputTextFlags_EnterReturnsTrue) &&
+                        Types::ActorPlacedProp::ValidGizmoPivot(pivot))
+                        prop.rotationPivot = pivot;
+                    ImGui::SetItemTooltip("Model-local X, Y, Z. Enter to set the rotation center. Right-click to reset.");
+                    if (ImGui::BeginPopupContextItem("##propPivotMenu"))
+                    {
+                        if (ImGui::MenuItem("Reset to Model Origin"))
+                            prop.rotationPivot = glm::vec3(0.0f);
+                        ImGui::EndPopup();
+                    }
+                    if (prop.rotationPivot != glm::vec3(0.0f) && Components::Props::MixedTransformKeys(prop))
+                        ImGui::TextDisabled("Key Position and Turn together to rotate around a custom pivot.");
+                }
             }
+            if (Mod::GetGameInterface()->GetGame() == Types::Game::T6)
+            {
+                if (SceneEditorTools::axisLockProp != actor.id)
+                {
+                    SceneEditorTools::axisLockProp = actor.id;
+                    SceneEditorTools::axisLocks = {};
+                }
+                ImGui::TextUnformatted("Lock gizmo axes");
+                const char* axes[]{"X", "Y", "Z"};
+                for (int axis = 0; axis < 3; ++axis)
+                {
+                    if (axis != 0)
+                        ImGui::SameLine();
+                    ImGui::PushID(axis);
+                    ImGui::Checkbox(axes[axis], &SceneEditorTools::axisLocks[axis]);
+                    ImGui::SetItemTooltip("Hide this handle and prevent dragging along this axis in the selected gizmo space.");
+                    ImGui::PopID();
+                }
+            }
+        }
+
+        if (!prop.IsImage() && Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo &&
+            header("Array and scatter", "array", false))
+        {
+            static PropArray::Options options{.axis = PropArray::Axis::X};
+            static std::uint32_t pathActor = 0;
+            static bool brush = false;
+            static PropLayoutPresets::Preview preview;
+            auto& guide = ScatterGuide::draft;
+            const auto epoch = ScatterGuide::demoEpoch.load();
+            const auto frame = ImGui::GetFrameCount();
+            const bool wasRestoredDrawn = preview.drawn;
+            if (preview.Visit(actor.id, epoch, frame))
+            {
+                pathActor = 0;
+                if (wasRestoredDrawn) { guide.knots.clear(); guide.drawing = false; }
+            }
+            const bool t6 = Mod::GetGameInterface()->GetGame() == Types::Game::T6;
+            const bool canBrush = t6 && !imported && prop.baseClip.empty() && prop.upperClip.empty() &&
+                                  NativeFoliageBrush::ResidentPlant(prop.model, catalog.mapProps);
+            if (!canBrush)
+                brush = false;
+            const char* modes[] = {"Line", "Ring", "Actor path", "Scatter", "Drawn path", "Foliage brush"};
+            constexpr int foliageIndex = 5;
+            if (!t6 && options.shape == PropArray::Shape::DrawnPath) options.shape = PropArray::Shape::Line;
+            int mode = brush ? foliageIndex : static_cast<int>(options.shape);
+            field("Pattern");
+            const float presetWidth = ImGui::CalcTextSize("Presets...").x + 2.f * ImGui::GetStyle().FramePadding.x +
+                                      ImGui::GetStyle().ItemSpacing.x;
+            const bool inlinePresets = !brush && ImGui::GetContentRegionAvail().x > presetWidth + 7.f * ImGui::GetFontSize();
+            if (inlinePresets) ImGui::SetNextItemWidth(-presetWidth);
+            if (ImGui::Combo("##pattern", &mode, modes, canBrush ? IM_ARRAYSIZE(modes) : t6 ? foliageIndex : foliageIndex - 1))
+            {
+                brush = canBrush && mode == foliageIndex;
+                options.shape = brush ? PropArray::Shape::DrawnPath : static_cast<PropArray::Shape>(mode);
+                if (preview.Clear()) { guide.knots.clear(); guide.drawing = false; }
+            }
+            guide.SetFoliage(brush);
+            if (!brush)
+            {
+                if (inlinePresets) ImGui::SameLine();
+                PropLayoutPresetMenu::Draw(options, pathActor, preview, actor, t6);
+                field("Count");
+                ImGui::SliderInt("##copies", &options.count, 1, PropArray::MAX_COPIES, "%d", ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SetItemTooltip("New copies only; the source stays in place. Maximum %d per apply.", PropArray::MAX_COPIES);
+            }
+            const bool path = options.shape == PropArray::Shape::Path;
+            const bool scatter = options.shape == PropArray::Shape::Scatter;
+            const bool line = options.shape == PropArray::Shape::Line;
+            const bool drawn = options.shape == PropArray::Shape::DrawnPath;
+            std::vector<glm::vec3> points;
+            if (drawn)
+            {
+                guide.Visit(actor.id, epoch, frame);
+                const bool canDraw = Components::Playback::IsPaused() && !Mod::GetGameInterface()->IsDemoSeeking() &&
+                                     !Components::CaptureManager::Get().IsCapturing();
+                if (!canDraw) guide.drawing = false;
+                field("Guide");
+                ImGui::BeginDisabled(!canDraw);
+                const char* drawLabel = brush ? (guide.drawing ? "Finish Brush" : "Mark Ground")
+                                              : (guide.drawing ? "Finish path" : (guide.knots.empty() ? "Draw path" : "Extend path"));
+                if (ImGui::Button(drawLabel))
+                    guide.drawing = !guide.drawing;
+                ImGui::EndDisabled();
+                ImGui::SetItemTooltip(brush ? "Right-click each place to plant this model. Hold right mouse to fly."
+                                            : "Pause, then right-click the ground to mark each bend. Hold right mouse to fly.");
+                if (!guide.knots.empty())
+                {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Back##scatterGuide"))
+                    {
+                        guide.knots.pop_back();
+                        if (guide.knots.empty()) preview.Clear();
+                    }
+                    ImGui::SetItemTooltip("Remove the last guide point");
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Clear##scatterGuide"))
+                    {
+                        guide.knots.clear();
+                        guide.drawing = false;
+                        preview.Clear();
+                    }
+                }
+                if (guide.drawing) ImGui::TextDisabled("Right-click ground: %zu / %zu", guide.knots.size(), guide.Capacity());
+                else if (!canDraw) ImGui::TextDisabled("Pause playback to draw.");
+                points = guide.knots;
+                if (brush)
+                {
+                    field("Min spacing");
+                    ImGui::DragFloat("##brushSpacing", &guide.brushSpacing, 1.f, 1.f, 4096.f, "%.1f u",
+                                     ImGuiSliderFlags_AlwaysClamp);
+                    ImGui::SetItemTooltip("Minimum horizontal distance between brush marks.");
+                }
+                else
+                {
+                    field("Side spread");
+                    ImGui::DragFloat("##guideWidth", &options.halfWidth, 1.f, 0.f, 4096.f, "%.1f u", ImGuiSliderFlags_AlwaysClamp);
+                    ImGui::SetItemTooltip("Maximum distance on either side of the path. Zero keeps copies on the line.");
+                    field("Min spacing");
+                    ImGui::DragFloat("##guideSpacing", &options.pathMinSpacing, 1.f, 0.f, 4096.f, "%.1f u",
+                                     ImGuiSliderFlags_AlwaysClamp);
+                    ImGui::SetItemTooltip("Minimum horizontal distance between new centers. Zero allows overlap.");
+                }
+            }
+            else if (path)
+            {
+                const auto owner = Components::Actors::GetActor(pathActor);
+                if (!preview.actorPath.empty()) points = preview.actorPath;
+                else if (owner) points = owner->path;
+                field("Path");
+                if (ImGui::BeginCombo("##arrayPath", !preview.actorPath.empty() ? "Preset guide" : owner ? owner->name.c_str() : "Choose an actor"))
+                {
+                    for (const auto& candidate : Components::Actors::GetActors())
+                        if (candidate.path.size() > 1 && ImGui::Selectable(candidate.name.c_str(), preview.actorPath.empty() && candidate.id == pathActor))
+                        {
+                            preview.Clear();
+                            pathActor = candidate.id;
+                        }
+                    ImGui::EndCombo();
+                }
+                ImGui::TextDisabled("Path starts at this prop and ends at the last copy.");
+            }
+            else
+            {
+                field(line ? "Spacing" : "Radius");
+                ImGui::DragFloat("##patternSpacing", &options.spacing, 1.f, 1.f, 4096.f, "%.1f u", ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SetItemTooltip("World units. Preview is relative to the selected prop's origin.");
+            }
+            if (line)
+            {
+                const char* axes[] = {"World X", "World Y", "World Z", "Custom bearing"};
+                int axis = static_cast<int>(options.axis);
+                field("Axis");
+                if (ImGui::Combo("##patternAxis", &axis, axes, IM_ARRAYSIZE(axes)))
+                    options.axis = static_cast<PropArray::Axis>(axis);
+            }
+            if (!drawn) ScatterGuide::draft.drawing = false;
+            if (scatter || drawn)
+            {
+                field("Seed");
+                ImGui::InputInt("##scatterSeed", &options.seed);
+                if (scatter)
+                {
+                    field("Min spacing");
+                    ImGui::DragFloat("##scatterMinSpacing", &options.separation, 1.f, 0.f, 4096.f, "%.1f u", ImGuiSliderFlags_AlwaysClamp);
+                    ImGui::SetItemTooltip("Minimum horizontal distance between centers, including the source. Zero allows overlap.");
+                }
+                field("Size variation");
+                ImGui::SliderFloat("##scatterVariation", &options.variation, 0.f, .9f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            }
+            else if (!path && (!line || options.axis == PropArray::Axis::Bearing))
+            {
+                field("Bearing");
+                ImGui::DragFloat("##patternBearing", &options.bearing, .5f, -180.f, 180.f, "%.1f deg", ImGuiSliderFlags_AlwaysClamp);
+            }
+            if (!line) ImGui::Checkbox(brush || scatter ? "Random yaw" : drawn ? "Align to path" : "Turn with pattern", &options.orient);
+            const bool vertical = line && options.axis == PropArray::Axis::Z;
+            if (!vertical && !brush)
+                ImGui::Checkbox("Drop copies to ground", &options.ground);
+            if ((drawn && preview.drawn) || (path && !preview.actorPath.empty()))
+            {
+                ImGui::TextDisabled("Preset guide: not checked against this map.");
+                ImGui::SetItemTooltip("Drop copies to ground checks the floor at each copy, not walls or clearance.");
+            }
+            // No scene mutation while editing controls. Apply consumes this exact bounded layout.
+            static std::optional<PropArray::Options> previousOptions;
+            static std::vector<glm::vec3> previousPath;
+            static std::vector<PropArray::Sample> samples;
+            static PropArray::PathSpacing pathSpacing;
+            static bool previousBrush = false;
+            static float previousSpacing = 0.f;
+            if (!previousOptions || *previousOptions != options || previousPath != points || previousBrush != brush ||
+                (brush && previousSpacing != guide.brushSpacing))
+            {
+                samples = brush ? NativeFoliageBrush::Plan(points, guide.brushSpacing, options.seed, options.orient, options.variation)
+                                : PropArray::Generate(options, points);
+                pathSpacing = drawn && !brush ? PropArray::InspectPathSpacing(samples, options.pathMinSpacing)
+                                               : PropArray::PathSpacing{};
+                previousBrush = brush;
+                previousSpacing = guide.brushSpacing;
+                previousOptions = options;
+                previousPath = points;
+            }
+            const auto wanted = brush ? points.size() : static_cast<std::size_t>(options.count);
+            if (ImGui::TreeNode("Layout preview"))
+            {
+                ImGui::TextDisabled("%s | %zu / %zu copies | before ground snap", vertical ? "Side (XZ)" : "Top (XY)",
+                                    samples.size(), wanted);
+                const auto xy = [&](glm::vec3 p) { return glm::vec2(p.x, vertical ? p.z : p.y); };
+                glm::vec2 lo(0), hi(0);
+                for (const auto& s : samples) { lo = glm::min(lo, xy(s.offset)); hi = glm::max(hi, xy(s.offset)); }
+                const ImVec2 span(std::max(20.f, ImGui::GetContentRegionAvail().x), ImGui::GetFrameHeight() * 3.5f);
+                const auto at = ImGui::GetCursorScreenPos();
+                ImGui::Dummy(span);
+                auto* draw = ImGui::GetWindowDrawList();
+                draw->AddRect(at, ImVec2(at.x + span.x, at.y + span.y), ImGui::GetColorU32(ImGuiCol_Border));
+                const auto mid = (lo + hi) * .5f;
+                const float zoom = std::min((span.x - 12.f) / std::max(1.f, hi.x - lo.x),
+                                            (span.y - 12.f) / std::max(1.f, hi.y - lo.y));
+                const auto pixel = [&](glm::vec2 p) {
+                    return ImVec2(at.x + span.x * .5f + (p.x - mid.x) * zoom,
+                                  at.y + span.y * .5f - (p.y - mid.y) * zoom);
+                };
+                for (std::size_t i = 0; i < samples.size(); ++i)
+                {
+                    const auto center = pixel(xy(samples[i].offset));
+                    if (pathSpacing.tooClose[i])
+                        draw->AddCircle(center, 4.f, ImGui::GetColorU32(ImGuiCol_PlotLinesHovered), 12, 1.5f);
+                    else
+                        draw->AddCircleFilled(center, 2.f, ImGui::GetColorU32(ImGuiCol_Text));
+                }
+                draw->AddCircle(pixel(glm::vec2(0)), 4.f, ImGui::GetColorU32(ImGuiCol_CheckMark), 12, 2.f);
+                ImGui::TreePop();
+            }
+            if (pathSpacing.conflicts != 0)
+            {
+                ImGui::TextWrapped("Min spacing blocks %zu of %zu copies.", pathSpacing.conflicts, samples.size());
+                ImGui::SetItemTooltip("Change Count, Min spacing, or the guide. Apply won't place a partial layout.");
+            }
+            if (brush && samples.empty())
+                ImGui::TextDisabled(points.empty() ? "Mark visible ground to preview."
+                                                   : "Marks are too close for this spacing.");
+            if (!brush && samples.size() != wanted)
+                ImGui::TextWrapped(drawn ? "Mark at least two ground points (%zu of %d copies)."
+                                           : scatter ? "This spacing placed %zu of %d. Increase radius or reduce spacing or count."
+                                           : "No valid layout (%zu of %d); check the path.", samples.size(), options.count);
+            if (!brush)
+                ImGui::TextWrapped("Applies this frame's pose and materials. Copies are independent, without motion keys.");
+            const bool fitFloors = (options.ground || brush) && !vertical && t6;
+            const bool overFloorLimit = fitFloors && wanted > PropFloorPlacement::MaxGroundCopies;
+            if (overFloorLimit)
+                ImGui::TextDisabled("Floor fit: at most %d per apply. Uncheck Drop for a larger batch.",PropFloorPlacement::MaxGroundCopies);
+            ImGui::BeginDisabled(samples.empty() || samples.size() != wanted || overFloorLimit || pathSpacing.conflicts != 0 ||
+                                 (drawn && (ScatterGuide::draft.drawing || !Components::Playback::IsPaused())) ||
+                                 (fitFloors && !Components::Playback::IsPaused()) ||
+                                 Mod::GetGameInterface()->IsDemoSeeking() || Components::CaptureManager::Get().IsCapturing());
+            if (ImGui::Button(brush ? "Apply Brush" : "Apply copies", ImVec2(-FLT_MIN, 0)))
+            {
+                const auto tick = Components::Playback::GetTimelineTick();
+                const auto pose = Components::Props::EvaluateStockPartNow(
+                    actor, Components::Actors::GetActors(), Components::Playback::TimelineToActorTick(tick), tick);
+                const auto sourceCatalog = brush ? Components::Actors::GetCatalog() : nullptr;
+                const bool sourceChanged = brush && (Components::Actors::IsSceneLoadPending() || pose.hidden ||
+                    !sourceCatalog || Components::Playback::TimelineToActorTick(tick) < prop.start ||
+                    Components::Playback::TimelineToActorTick(tick) >= prop.end ||
+                    !NativeFoliageBrush::ResidentPlant(pose.placedProp->model, sourceCatalog->mapProps));
+                const auto box = fitFloors && !sourceChanged ? PropFloorPlacement::LocalBox(*pose.placedProp) : std::nullopt;
+                std::vector<Types::Actor> copies;
+                const char* problem = sourceChanged ? "Select a visible native plant from this map."
+                    : (fitFloors && !box) ? "Static bounds unavailable; no copies were added." : nullptr;
+                for (const auto& point : samples)
+                {
+                    if (problem) break;
+                    auto copy = Components::PropAssemblyScene::DetachedCopy(pose);
+                    copy.position = (drawn ? points.front() : pose.position) + point.offset;
+                    copy.yaw = drawn && !brush && options.orient ? point.yaw : pose.yaw + point.yaw;
+                    copy.placedProp->scale = std::clamp(pose.placedProp->scale * point.scale, ActorLogic::MIN_PROP_SCALE,
+                                                       ActorLogic::MAX_PROP_SCALE);
+                    if (fitFloors)
+                    {
+                        const auto shape = PropFloorPlacement::Shape(copy,*box);
+                        const auto fit = shape ? PropFloorPlacement::OnFloor(copy.position,*shape,brush) : Components::PropFloor::Result{};
+                        if (fit.issue != Components::PropFloor::Issue::None) {
+                            problem = PropFloorPlacement::Reason(fit.issue);
+                            break;
+                        }
+                        copy.position = fit.origin;
+                    }
+                    copies.push_back(std::move(copy));
+                }
+                if (problem) Toasts::Show(problem);
+                else
+                {
+                    auto& history = Components::UndoHistory::Get();
+                    history.BeginGroup(brush ? "apply foliage brush" : "create prop array");
+                    for (auto& copy : copies)
+                    {
+                        copy.name = Components::Actors::MakeName(actor.name);
+                        const auto id = Components::Actors::Add(copy);
+                        if (options.ground && !vertical && !fitFloors)
+                            Components::Actors::RequestPlacement(id, copy.position + glm::vec3(0,0,32), glm::vec3(0,0,-1));
+                    }
+                    history.EndGroup();
+                    if (brush)
+                    {
+                        guide.knots.clear();
+                        guide.drawing = false;
+                    }
+                    Toasts::Show(std::format("Applied {} copies. Undo restores the original scene.", copies.size()));
+                }
+            }
+            ImGui::EndDisabled();
+        }
+
+        if (!prop.IsImage() && Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo &&
+            header("Motion keys", "motion", false))
+        {
+            namespace Props = Components::Props;
+            static Props::KeyCopy clipboard;
+            static float stretch = 100.f;
+            static int shift = 0;
+            static int curve = 0;
+            const auto now = Components::Playback::GetTimelineTick();
+            const auto end = Mod::GetGameInterface()->GetDemoInfo().endTick;
+            const auto transfer = ButtonRow("##motionTransfer",
+                {{ICON_FA_COPY, "Copy", "Copy Position and Turn keys"},
+                 {ICON_FA_CLIPBOARD, "Paste relative", "Paste motion relative to this prop into a free range. Existing keys stay in place.",
+                  clipboard.empty()}});
+            if (transfer == 0)
+            {
+                clipboard = Props::TakeKeys(prop.id);
+                Toasts::Show(clipboard.empty() ? "No motion keys to copy" : "Copied position and turn keys");
+            }
+            const bool paste = transfer == 1;
+            field("Duration");
+            ImGui::DragFloat("##stretch", &stretch, 1.f, 5.f, 1000.f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp);
+            field("Shift (ticks)");
+            ImGui::InputInt("##shift", &shift);
+            field("Curve");
+            const char* curves[] = {"Keep", "Linear", "Ease in", "Ease out", "Ease both", "Hold"};
+            ImGui::Combo("##motionCurve", &curve, curves, IM_ARRAYSIZE(curves));
+            const auto retime = ButtonRow("##motionRetime",
+                {{ICON_FA_CHECK, "Apply", "Apply duration, shift and curve to this prop's motion keys"},
+                 {ICON_FA_ROTATE_LEFT, "Reset controls", "Restore the retime controls to their defaults"}});
+            const bool apply = retime == 0;
+            if (retime == 1)
+            {
+                stretch = 100.f;
+                shift = curve = 0;
+            }
+            if (paste || apply)
+            {
+                auto keys = paste ? clipboard : Props::TakeKeys(prop.id);
+                const auto pose = Props::WithKeyedPlacementNow(actor, now);
+                std::uint32_t first = UINT32_MAX;
+                for (const auto& [channel, track] : keys)
+                    for (const auto& key : track) first = std::min(first, key.tick);
+                bool valid = !keys.empty() && std::isfinite(stretch) && stretch >= 5.f && stretch <= 1000.f;
+                const double factor = stretch / 100.0;
+                for (auto& [channel, track] : keys)
+                {
+                    if (track.empty()) continue;
+                    if (paste && !PropLogic::Applies(prop, channel))
+                    {
+                        valid = false;
+                        break;
+                    }
+                    const auto base = PropLogic::GetValue(pose, channel);
+                    const bool scalar = PropLogic::PositionAxis(channel).has_value();
+                    const auto vectorOffset = scalar ? glm::vec3(0.f) : base.vector3 - track.front().value.vector3;
+                    const auto axisOffset = scalar ? base.floatingPoint - track.front().value.floatingPoint : 0.f;
+                    std::int64_t prior = -1;
+                    for (auto& key : track)
+                    {
+                        if (!valid) break;
+                        const auto at = std::int64_t(paste ? now : first) + shift +
+                                        std::llround((key.tick - first) * factor);
+                        if (at <= prior || at > static_cast<std::int64_t>(end))
+                        {
+                            valid = false;
+                            break;
+                        }
+                        prior = at;
+                        key.tick = static_cast<std::uint32_t>(at);
+                        if (paste)
+                        {
+                            if (scalar) key.value.floatingPoint += axisOffset;
+                            else key.value.vector3 += vectorOffset;
+                        }
+                        for (auto* handle : {&key.handleIn, &key.handleOut})
+                            for (float& slope : handle->slope) slope /= static_cast<float>(factor);
+                        if (curve)
+                        {
+                            key.handleIn = {};
+                            key.handleOut = {};
+                            key.interpolation = curve == 1 ? Types::KeyInterpolation::Linear :
+                                curve == 5 ? Types::KeyInterpolation::Hold : Types::KeyInterpolation::Smooth;
+                            key.easeIn = curve == 2 || curve == 4 ? 1.f : 0.f;
+                            key.easeOut = curve == 3 || curve == 4 ? 1.f : 0.f;
+                        }
+                    }
+                }
+                if (!valid)
+                    Toasts::Show(keys.empty() ? "No motion keys" :
+                        "Use matching Position track types and a non-overlapping range inside the demo.");
+                else if (paste && Components::PropMotionPaste::OverlapsDestination(keys, Props::TakeKeys(prop.id)))
+                    Toasts::Show("Paste would overlap existing motion keys. Choose a free range.");
+                else
+                {
+                    auto& history = Components::UndoHistory::Get();
+                    history.BeginGroup(paste ? "paste relative motion" : "retime prop motion");
+                    if (!paste)
+                        Props::ClearKeys(prop.id);
+                    Props::PutKeys(prop.id, keys, 0);
+                    history.EndGroup();
+                }
+            }
+        }
+
+        if (!prop.IsImage() && Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo &&
+            header("Hinge swing", "hinge", false))
+        {
+            namespace Playback = Components::Playback;
+            const auto start = Playback::GetTimelineTick();
+            const auto pose = Components::Props::WithKeyedPlacementNow(actor, start);
+            static std::optional<std::uint32_t> editedProp;
+            static glm::vec2 hinge{0.0f};
+            static glm::vec3 localPivot{0.0f}, localAxis{0.0f, 0.0f, 1.0f};
+            static int pivotSpace = 0;
+            static float turnDegrees = 90.0f;
+            static float duration = 1.0f;
+            if (editedProp != prop.id)
+            {
+                editedProp = prop.id;
+                hinge = glm::vec2(pose.position);
+                localPivot = prop.rotationPivot;
+                localAxis = glm::vec3(0.0f, 0.0f, 1.0f);
+                pivotSpace = 0;
+                turnDegrees = 90.0f;
+                duration = 1.0f;
+            }
+            const bool linked = prop.replacesMapProp && prop.replacesMapProp->parentIndex;
+            const bool supportsLocal = imported || prop.replacesMapProp.has_value();
+            if (linked)
+                pivotSpace = 1; // A linked part authors in its parent space, not at a fixed world hinge.
+            if (supportsLocal && !linked)
+            {
+                ImGui::RadioButton("World vertical", &pivotSpace, 0);
+                ImGui::SameLine();
+                ImGui::RadioButton("Model-local", &pivotSpace, 1);
+            }
+            const bool useLocal = supportsLocal && pivotSpace == 1;
+            if (useLocal)
+            {
+                field("Pivot X, Y, Z");
+                ImGui::DragFloat3("##localPivot", &localPivot.x, 0.25f, -131072.0f, 131072.0f, "%.2f",
+                                  ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SetItemTooltip("The point to hold still, in the imported model's unscaled coordinates.");
+                field("Axis X, Y, Z");
+                ImGui::DragFloat3("##localAxis", &localAxis.x, 0.01f, -1.0f, 1.0f, "%.2f",
+                                  ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SetItemTooltip("A nonzero model-local direction. It is normalized before rotating.");
+            }
+            else
+            {
+                field("Hinge X, Y");
+                ImGui::DragFloat2("##hingePoint", &hinge.x, 0.25f, -131072.0f, 131072.0f, "%.2f",
+                                  ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SetItemTooltip("World coordinates of the vertical hinge. Set these to the door's hinged edge.");
+                const bool pickedEdge = prop.replacesMapProp && ActorActions::pickedHinge &&
+                                        prop.replacesMapProp->Matches(ActorActions::pickedHinge->source);
+                const auto pivot = ButtonRow("##hingePivot",
+                    {{ICON_FA_LOCATION_CROSSHAIRS, "Prop origin", "Use the prop's current position as the pivot"},
+                     {ICON_FA_CROSSHAIRS, "Clicked edge", "Use the last Edit Here hit on this original model", !pickedEdge}});
+                if (pivot == 0)
+                    hinge = glm::vec2(pose.position);
+                else if (pivot == 1 && pickedEdge)
+                    hinge = ActorActions::pickedHinge->point;
+            }
+            field("Swing angle");
+            ImGui::DragFloat("##hingeAngle", &turnDegrees, 1.0f, -179.0f, 179.0f, "%.0f deg",
+                             ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SetItemTooltip("Degrees relative to the current pose. Use the opposite sign to swing back.");
+            field("Duration");
+            ImGui::DragFloat("##hingeDuration", &duration, 0.05f, 0.1f, 30.0f, "%.2f s", ImGuiSliderFlags_AlwaysClamp);
+
+            auto& manager = Components::KeyframeManager::Get();
+            const auto& position = Components::Props::GetProperty(prop.id, Channel::Position);
+            const auto& turn = Components::Props::GetProperty(prop.id, Channel::Turn);
+            const auto lastTimelineTick = Playback::GetTimelineEnd();
+            const auto durationMs = static_cast<std::uint32_t>(std::lround(duration * 1000.0f));
+            const auto endsOnTimeline = start < lastTimelineTick && durationMs <= lastTimelineTick - start;
+            const auto end = endsOnTimeline ? start + durationMs : start;
+            const auto hasLaterKeys = [&](const auto& property) {
+                const auto& keys = manager.GetKeyframes(property);
+                return !keys.empty() && keys.back().tick >= start;
+            };
+            const char* unavailable = nullptr;
+            if (prop.UsesSeparatePosition())
+                unavailable = "Hinge swing creation uses a grouped Position track. Separate XYZ tracks remain editable.";
+            else if (hasLaterKeys(position) || hasLaterKeys(turn))
+                unavailable = "Move the playhead beyond the last Position and Turn keys to append a swing.";
+            else if (!endsOnTimeline || Playback::TimelineToActorTick(start) < prop.start ||
+                     Playback::TimelineToActorTick(end) >= prop.end)
+                unavailable = "Set the playhead and duration so the swing fits inside the prop's visible timeline bar.";
+            else if (turnDegrees == 0.0f)
+                unavailable = "Set a nonzero swing angle.";
+            else if (useLocal && !Components::PropSurfaceBasis::Unit({localAxis.x, localAxis.y, localAxis.z}))
+                unavailable = "Set a nonzero local axis.";
+
+            ImGui::BeginDisabled(unavailable != nullptr);
+            if (ImGui::Button("Add Swing Keys", ImVec2(-FLT_MIN, 0)))
+            {
+                PropLogic::Keys keys;
+                auto& positionKeys = keys[static_cast<std::size_t>(Channel::Position)];
+                auto& turnKeys = keys[static_cast<std::size_t>(Channel::Turn)];
+                if (!useLocal)
+                    keys = PropLogic::MakeHingeSwing(pose, hinge, turnDegrees, start, end, position, turn);
+                else
+                {
+                    namespace Pivot = Components::PropPivotMotion;
+                    const auto toVector = [](glm::vec3 v) -> Pivot::Vector { return {v.x, v.y, v.z}; };
+                    const auto toGlm = [](const Pivot::Vector& v) { return glm::vec3(v[0], v[1], v[2]); };
+                    auto previous = PropLogic::GetValue(pose, Channel::Turn).vector3;
+                    const auto basis = MathUtils::AnglesToAxis(previous);
+                    const auto motion = Pivot::Bake({toVector(pose.position),
+                        {toVector(basis[0]), toVector(basis[1]), toVector(basis[2])}, pose.placedProp->scale},
+                        toVector(localPivot), toVector(localAxis), turnDegrees, start, end);
+                    for (const auto& sample : motion)
+                    {
+                        if (sample.tick != start)
+                            previous = MathUtils::NearestAngles(
+                                glm::mat3(toGlm(sample.basis[0]), toGlm(sample.basis[1]), toGlm(sample.basis[2])),
+                                previous);
+                        positionKeys.emplace_back(position, sample.tick, Types::KeyframeValue(toGlm(sample.origin)))
+                            .interpolation = Types::KeyInterpolation::Linear;
+                        turnKeys.emplace_back(turn, sample.tick, Types::KeyframeValue(previous))
+                            .interpolation = Types::KeyInterpolation::Linear;
+                    }
+                }
+                if (!positionKeys.empty())
+                {
+                    auto& history = Components::UndoHistory::Get();
+                    history.BeginGroup("add prop hinge swing");
+                    manager.AddKeyframes(position, std::move(positionKeys));
+                    manager.AddKeyframes(turn, std::move(turnKeys));
+                    manager.SortAndSaveKeyframes(manager.GetKeyframes(position));
+                    manager.SortAndSaveKeyframes(manager.GetKeyframes(turn));
+                    history.EndGroup();
+                }
+                else
+                    Toasts::Show("No valid swing keys. Check the pivot, axis, angle and timeline range.");
+            }
+            ImGui::EndDisabled();
+            if (unavailable)
+                ImGui::TextWrapped("%s", unavailable);
         }
     }
 
@@ -9334,16 +11107,12 @@ namespace IWXMVM::UI
         auto actor = selected ? Components::Actors::GetActor(*selected) : std::nullopt;
         // (a new one where the camera looks; another model for one in the scene where it stands)
         const auto& camera = Components::CameraManager::Get().GetActiveCamera();
-        PropPreviewRay preview{camera->GetPosition(), camera->GetForwardVector(), ActorActions::GetYawFacingCamera()};
-        if (!propBrowserAdds && actor && actor->placedProp)
-        {
-            const auto keyed = Components::Props::WithKeyedPlacement(*actor, Components::Playback::GetTimelineTick());
-            preview = {keyed.position + glm::vec3(0, 0, 8), glm::vec3(0, 0, -1), keyed.yaw};
-        }
         if (!PropBrowser(PROP_BROWSER_POPUP, *catalog, propBrowsed, propBrowserFilter, propBrowserGroup,
                          propBrowserAdds ? ICON_FA_LOCATION_CROSSHAIRS " Place at the crosshair"
                                          : ICON_FA_CHECK " Use this model",
-                         preview, ImVec2(ImGui::GetMainViewport()->GetCenter().x - 1.0f, 0.0f)))
+                         camera && propBrowserAdds ? PropPreviewRay{camera->GetPosition(), camera->GetForwardVector(), 0.f, true}
+                                                   : PropPreviewRay{},
+                         ImVec2(ImGui::GetMainViewport()->GetCenter().x - 1.0f, 0.0f)))
             return;
         if (propBrowserAdds)
         {
@@ -9716,5 +11485,6 @@ namespace IWXMVM::UI
 
     void ActorsMenu::Release()
     {
+        SceneEditorTools::ClearTransientSelection();
     }
 }  // namespace IWXMVM::UI

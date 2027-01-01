@@ -12,8 +12,9 @@ namespace IWXMVM::Components::ForeignAnimations
         CoD4,
         MW2,
         MW3,
+        BO1,
     };
-    constexpr std::array GAMES{Game::CoD4, Game::MW2, Game::MW3};
+    constexpr std::array GAMES{Game::CoD4, Game::MW2, Game::MW3, Game::BO1};
 
     const char* GetName(Game game);  // "Call of Duty 4"
     // what it is called in the animation browser's search and the animations' names: "cod4", "mw2", "mw3"
@@ -33,6 +34,30 @@ namespace IWXMVM::Components::ForeignAnimations
         bool failed = false;
     };
     Status GetStatus(Game game);
+
+    enum class CharacterGroup { Campaign, Multiplayer, Zombies };
+    const char* GetCharacterGroupName(CharacterGroup group);
+    Status GetCharacterStatus(Game game, CharacterGroup group);
+    std::filesystem::path GetSourceFolder(Game game);
+    bool SelectSourceFolder(Game game, const std::filesystem::path& folder);
+    void BuildCharacters(Game game, CharacterGroup group);
+    struct CharacterPart
+    {
+        Game game;
+        CharacterGroup group;
+        std::filesystem::path file;
+        unsigned number = 0;
+        bool waitForPause = true;
+        std::string requestedModel;
+    };
+    std::optional<CharacterPart> GetNextCharacterPart(Game game, CharacterGroup group);
+    bool RequestCharacterPart(CharacterPart part);
+    std::optional<CharacterPart> TakeCharacterPart(bool paused);
+    void FinishCharacterPart(const CharacterPart& part, std::string result, bool loaded);
+    bool RequestCharacterModelPart(std::string_view model, bool retry = false);
+    bool IsCharacterModelPending(std::string_view model);
+    std::vector<std::string> GetIndexedCharacterModels();
+    std::string GetCharacterModelMaps(std::string_view model);
 
     // whether packs can be built here: in BO2
     bool IsAvailable();

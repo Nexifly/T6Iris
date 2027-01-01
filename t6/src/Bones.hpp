@@ -25,6 +25,8 @@ namespace IWXMVM::T6::Bones
     bool GetWorldBone(void* pose, void* obj, std::uint32_t tagName, float (&axis)[3][3], float (&origin)[3],
                       std::int32_t modelIndex = -1);
 
+    std::vector<std::string> ReadDObjBoneNames(const void* obj);
+    std::vector<std::string> GetPlayerBoneNames(std::int32_t clientNum);
     std::vector<Types::Entity> GetEntities();
     Types::BoneData GetBoneData(std::int32_t entityId, const std::string& name);
     // a player's name with their clan tag, as the snapshot has it (looked up on the client's thread, at most twice a

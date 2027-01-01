@@ -50,6 +50,8 @@ namespace IWXMVM::Types
         float steady = 0.0f;  // how long the bone's sway is smoothed over, in seconds (0 for none)
         BoneCameraTurn turn = BoneCameraTurn::Bone;
         bool showBone = true;
+        // T6: follow this demo's playing Dolly FOV when valid; fov and its lane remain the authored fallback.
+        bool matchDollyFov = false;
 
         bool operator==(const BoneCameraSettings&) const = default;
     };

@@ -15,6 +15,26 @@ namespace IWXMVM::Components::Props
 {
     void Initialize();
 
+    // Client-only scenery for the current local match. It never enters a demo scene.
+    struct MatchObject
+    {
+        std::uint32_t id = 0;
+        std::string name;
+        std::vector<std::string> models;
+        std::string idle;
+        glm::vec3 position{0.0f};
+        glm::vec3 angles{0.0f};
+        float scale = 1.0f;
+        bool placeAtCrosshair = true;
+    };
+    bool SetMatchStage(std::string map);
+    bool HasMatchStage();
+    std::vector<MatchObject> GetMatchObjects();
+    std::uint32_t AddMatchObject(MatchObject object);
+    void EditMatchObject(const MatchObject& object);
+    void RemoveMatchObject(std::uint32_t id);
+    void PositionMatchObject(std::uint32_t id, glm::vec3 position);
+
     // Only paused, rendered poses can be detached into the scene. Both clocks identify a frame in frozen time.
     struct HeldPose
     {
@@ -29,6 +49,17 @@ namespace IWXMVM::Components::Props
     // The property of a prop's value, made the first time it is asked for: on the render thread, as
     // KeyframeManager::AddProperty is
     const Types::KeyframeableProperty& GetProperty(std::uint32_t prop, PropLogic::Channel channel);
+
+    // An explicit native undo step. Does not mutate the caller's on-screen copy.
+    bool SeparatePosition(const Types::Actor& actor);
+    // The render thread's exact interpolation tracks, for the graph and direction guides.
+    PropLogic::Keys ReadKeys(std::uint32_t prop);
+    bool MixedTransformKeys(const Types::ActorPlacedProp& prop);
+    // Each changed authored axis keeps the original track style; unkeyed axes move their base.
+    void EditPosition(Types::Actor& actor, const Types::Actor& evaluated, glm::vec3 position,
+                      std::uint32_t tick, const std::string& label);
+    // A stale clipboard or graph tab may still refer to the former Position representation.
+    bool IsInactivePositionProperty(Types::KeyframeablePropertyType type);
 
     // The props' keys as of the render thread's last frame, for the game's thread, by the props' own ids (those with
     // keys alone)
@@ -54,6 +85,16 @@ namespace IWXMVM::Components::Props
     // The same from its keys as they are now (the render thread's, as a drag of its gizmo keys it)
     Types::Actor WithKeyedPlacementNow(const Types::Actor& actor, std::uint32_t tick);
 
+    // One-level stock assemblies; parent and child motion are evaluated at one shared frame.
+    Types::Actor EvaluateStockPart(const Types::Actor& actor, const std::vector<Types::Actor>& scene,
+                                   std::uint32_t tick, std::uint32_t keysTick);
+    Types::Actor EvaluateStockPartNow(const Types::Actor& actor, const std::vector<Types::Actor>& scene,
+                                      std::uint32_t tick, std::uint32_t keysTick);
+    // Render-thread authoring: preserve the world pose when changing Follow, or leave every field
+    // untouched and return a user-facing reason. The Scene panel commits success as one native edit.
+    const char* ReparentStockInPlace(Types::Actor& child, const std::vector<Types::Actor>& scene,
+                                     std::optional<std::uint32_t> parent, std::uint32_t tick, std::uint32_t keysTick);
+
     // A prop moved in the view or put somewhere: its position or turn with keys is keyed at the playhead, as a change
     // of its row is, on the render thread's next frame (TakeKeyedMoves); one without keys is set on it. placed is the
     // prop placed there. Any thread; returns whether the actor changed.
@@ -64,6 +105,7 @@ namespace IWXMVM::Components::Props
         std::optional<glm::vec3> position;
         std::optional<glm::vec3> turn;
         std::string step;
+        std::array<std::optional<float>, 3> axes;
     };
     std::vector<KeyedMove> TakeKeyedMoves();
 

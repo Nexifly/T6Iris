@@ -1,0 +1,9 @@
+T6Iris 1.4.4 | Native Source
+
+This archive contains the C++ source and build inputs for the Win32 plugin in T6Iris-1.4.4-Update.zip. BUILD-MANIFEST.json records the upstream revision and file checksums.
+
+Open a Visual Studio 2022 x86 Native Tools prompt. Install the Desktop development with C++ workload, the Windows SDK, and the June 2010 DirectX SDK. Point DXSDK_DIR to the DirectX SDK root, including the trailing backslash. Run build-native.cmd from the extracted source folder.
+
+Output: t6\bin\Win32\Release\T6iris.Red32n
+
+This archive builds the native plugin. Optional Blender and character tools are separate.

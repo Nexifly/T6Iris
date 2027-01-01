@@ -57,6 +57,7 @@ namespace IWXMVM
         // what the layout's splitters were set to, in ems (see UI::LayoutMath)
         float layoutPanel = 26.0f;
         float layoutTimeline = 14.0f;
+        bool vegasTimeline = false;
         float layoutTimelineWithGraph = 25.0f;
         // Shared with other Iris sessions through saved-layouts.json, separately from ordinary config writes.
         UI::SavedLayouts::Collection savedLayouts;
@@ -77,6 +78,7 @@ namespace IWXMVM
         // Black Ops 2 with anti-aliasing on: ReShade can't read the game's depth buffer (multisampled), so its effects
         // are given the depth with its samples resolved to one, the lens blur's, as their DEPTH texture
         bool reshadeAntiAliasedDepth = true;
+        bool reshadeSceneDepthAt1x = false;
         // a campath loaded from a file starts at the camera (its first node where the camera is, facing the way it
         // does), so the same movement goes wherever you've flown to; off, it comes in where it was saved
         bool campathLoadsAtCamera = true;
@@ -136,6 +138,7 @@ namespace IWXMVM
         // the effects starred in the effect browser and those last added to the scene, the latest first, by name (see
         // Components::Actors)
         std::vector<std::string> favoriteEffects;
+        std::vector<std::string> favoriteWorldTextures;  // map and compatible channel scoped
         std::vector<std::string> recentEffects;
         // the props last added to the scene, the latest first
         std::vector<std::string> recentProps;
@@ -150,6 +153,8 @@ namespace IWXMVM
         nlohmann::json actorPresets = nlohmann::json::object();
         // presets of the lens and its bokeh by name: {name: preset}, see Components::BokehPresets
         nlohmann::json bokehPresets = nlohmann::json::object();
+        // Portable Bone Camera framing settings; no scene object or demo identifiers.
+        nlohmann::json boneRigPresets = nlohmann::json::object();
         // what the user says of reload animations, by animation (see Components::ReloadProfiles)
         nlohmann::json reloadProfiles = nlohmann::json::object();
         // this PC's values of the Look tab's Quality section, while working and while Record runs (see
@@ -157,10 +162,9 @@ namespace IWXMVM
         nlohmann::json quality = nlohmann::json::object();
         // the map effects hidden in the Look tab, by level: {level: [definition...]}
         nlohmann::json hiddenMapEffects = nlohmann::json::object();
-        // the Look tab's Light section's values and the sun's shine, by name, kept for the next time
-        // the game runs (they are the screen passes' settings, not part of a film's look)
+        // Legacy lighting preferences for non-T6 games. T6 loads the replay environment instead.
         nlohmann::json lighting = nlohmann::json::object();
-        // and the Weather section's, the same way
+        // T6 replay base looks, named variants and timed layers. Unscoped legacy values are not auto-applied.
         nlohmann::json weather = nlohmann::json::object();
 
        private:

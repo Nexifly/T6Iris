@@ -32,6 +32,11 @@ namespace IWXMVM
         void SetChords(std::string_view command, std::optional<std::vector<ImGuiKeyChord>> chords);
         void ResetAll();
 
+        using Overrides = std::map<std::string, std::vector<ImGuiKeyChord>, std::less<>>;
+        const Overrides& GetOverrides() const { return chords; }
+        // The caller persists this alongside the new workspace in a single config write.
+        void SwapOverrides(Overrides& replacement) { chords.swap(replacement); }
+
        private:
         InputConfiguration() = default;
 
@@ -39,6 +44,6 @@ namespace IWXMVM
         const std::string_view NODE_KEY = "key";
         const std::string_view NODE_CHORDS = "chords";
 
-        std::map<std::string, std::vector<ImGuiKeyChord>, std::less<>> chords;
+        Overrides chords;
     };
 }  // namespace IWXMVM

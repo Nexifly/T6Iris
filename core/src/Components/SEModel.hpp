@@ -172,8 +172,22 @@ namespace IWXMVM::Components::ExternalMesh::SEModel
             m.name = r.string();
             if (!r.scalar<std::uint8_t>()) continue;
             auto image = r.string();
-            r.string(); // normal and specular channels await a corresponding renderer
-            r.string();
+            auto normal = r.string(); // explicit RGB normal channel in simple materials
+            r.string(); // specular is not a roughness map; renderer does not consume it
+            if (!normal.empty())
+            {
+                std::replace(normal.begin(),normal.end(),char(92),'/');
+                const auto ref = std::filesystem::path(std::u8string(normal.begin(),normal.end()));
+                if (ref.has_root_name() || ref.has_root_directory())
+                    model.warnings.push_back("Use a relative normal texture path for material: " + m.name);
+                else
+                {
+                    m.normalTexture = (path.parent_path()/ref).lexically_normal();
+                    std::error_code ec;
+                    if (!std::filesystem::is_regular_file(m.normalTexture,ec))
+                        model.warnings.push_back("Missing normal texture for material: " + m.name);
+                }
+            }
             std::replace(image.begin(),image.end(),'\\','/');
             if (!image.empty()) m.diffuseTexture = (path.parent_path()/std::filesystem::path(std::u8string(image.begin(), image.end()))).lexically_normal();
         }

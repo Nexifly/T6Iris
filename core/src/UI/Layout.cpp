@@ -2,10 +2,12 @@
 #include "Layout.hpp"
 
 #include "Mod.hpp"
+#include "Configuration/InputConfiguration.hpp"
 #include "Configuration/PreferencesConfiguration.hpp"
 #include "Components/CaptureManager.hpp"
 #include "UI/UIManager.hpp"
 #include "UI/Toasts.hpp"
+#include "UI/Commands.hpp"
 #include "Renderer.hpp"
 #include "UI/Components/TimelineGraph.hpp"
 
@@ -54,6 +56,7 @@ namespace IWXMVM::UI::Layout
         {
             auto& preferences = PreferencesConfiguration::Get();
             preferences.layoutPanel = sizes.panel;
+            preferences.vegasTimeline = sizes.vegasTimeline;
             preferences.layoutTimeline = sizes.timeline;
             preferences.layoutTimelineWithGraph = sizes.timelineWithGraph;
         }
@@ -121,7 +124,31 @@ namespace IWXMVM::UI::Layout
     LayoutMath::Sizes GetSizes()
     {
         const auto& preferences = PreferencesConfiguration::Get();
-        return {preferences.layoutPanel, preferences.layoutTimeline, preferences.layoutTimelineWithGraph};
+        return {preferences.layoutPanel, preferences.layoutTimeline, preferences.layoutTimelineWithGraph, preferences.vegasTimeline};
+    }
+
+    LayoutMath::Layout MeasureWorkspace(const LayoutMath::Sizes& sizes)
+    {
+        const auto display = ImGui::GetIO().DisplaySize;
+        const auto top = UIManager::Get().GetUIComponent(Component::MenuBar)->GetSize().y;
+        const auto fontSize = ImGui::GetFontSize();
+        const auto railWidth = GetRailWidth();
+        const bool inReplay = IsTimelineShown();
+        const auto layout = LayoutMath::Fit(std::max(display.x - railWidth, 0.0f), std::max(display.y - top, 0.0f),
+                                            fontSize, sizes, inReplay, TimelineGraph::IsOpen());
+        // In a demo, the view as the game's frame is shaped (its back buffer, else the window): one too wide gives
+        // what's over to the panel beside it, so the picture fills it without bars at the sides. One too tall keeps
+        // its height, the picture with bars over and under it: the timeline is as high as it is dragged to (it took
+        // what was over before, and a picture of a wide shape, 21:9, held it far up the window whatever the drag).
+        // (Under the view's bar, GameView::DrawTopBar, which is the combo's height and its margins.)
+        if (inReplay)
+        {
+            auto aspect = display.y > 0 ? display.x / display.y : 0.0f;
+            if (const auto backBuffer = Renderer::GetBackBufferSize(); backBuffer && backBuffer->x > 0 && backBuffer->y > 0)
+                aspect = backBuffer->x / backBuffer->y;
+            return LayoutMath::FitPicture(layout, ImGui::GetFrameHeight() + 20.0f, aspect);
+        }
+        return layout;
     }
 
     void Update()
@@ -130,30 +157,7 @@ namespace IWXMVM::UI::Layout
         const auto top = UIManager::Get().GetUIComponent(Component::MenuBar)->GetSize().y;
         const auto fontSize = ImGui::GetFontSize();
         const auto railWidth = GetRailWidth();
-        auto layout = LayoutMath::Fit(std::max(display.x - railWidth, 0.0f), std::max(display.y - top, 0.0f), fontSize,
-                                      GetSizes(), IsTimelineShown(), TimelineGraph::IsOpen());
-        // In a demo, the view as the game's frame is shaped (its back buffer, else the window): one too wide gives
-        // what's over to the panel beside it, so the picture fills it without bars at the sides. One too tall keeps
-        // its height, the picture with bars over and under it: the timeline is as high as it is dragged to (it took
-        // what was over before, and a picture of a wide shape, 21:9, held it far up the window whatever the drag).
-        // (Under the view's bar, GameView::DrawTopBar, which is the combo's height and its margins.)
-        if (IsTimelineShown())
-        {
-            auto aspect = display.y > 0 ? display.x / display.y : 0.0f;
-            if (const auto backBuffer = Renderer::GetBackBufferSize(); backBuffer && backBuffer->x > 0 && backBuffer->y > 0)
-                aspect = backBuffer->x / backBuffer->y;
-            const auto bar = ImGui::GetFrameHeight() + 20.0f;
-            const auto pictureHeight = layout.viewHeight - bar;
-            if (aspect > 0 && layout.viewWidth > 0 && pictureHeight > 0)
-            {
-                if (layout.viewWidth / pictureHeight >= aspect)
-                {
-                    const auto width = std::floor(pictureHeight * aspect);
-                    layout.panelWidth += layout.viewWidth - width;
-                    layout.viewWidth = width;
-                }
-            }
-        }
+        const auto layout = MeasureWorkspace(GetSizes());
         view = ImRect(0, top, layout.viewWidth, top + layout.viewHeight);
         panelArea = ImRect(layout.viewWidth, top, display.x - railWidth, top + layout.viewHeight);
         rail = ImRect(display.x - railWidth, top, display.x, top + layout.viewHeight);
@@ -272,6 +276,58 @@ namespace IWXMVM::UI::Layout
             SetSizes(previous);
             Toasts::Show("Could not apply the layout. Check write access to iris/config.json.");
         }
+    }
+
+    SavedLayouts::Profile CaptureProfile(bool includeShortcuts)
+    {
+        SavedLayouts::Profile profile{GetSizes()};
+        if (includeShortcuts)
+            profile.shortcuts = InputConfiguration::Get().GetOverrides();
+        return profile;
+    }
+
+    bool ShortcutsMatch(const SavedLayouts::Profile& profile)
+    {
+        return !profile.shortcuts || *profile.shortcuts == InputConfiguration::Get().GetOverrides();
+    }
+
+    void ResetGeometry()
+    {
+        Apply(SavedLayouts::DefaultGeometry(GetSizes()));
+    }
+
+    void ApplyProfile(const SavedLayouts::Profile& profile)
+    {
+        if (!profile.shortcuts)
+        {
+            Apply(profile.sizes);
+            return;
+        }
+
+        // Ignore a profile with out-of-range keys instead of replacing working bindings with corrupt data.
+        for (const auto& entry : *profile.shortcuts)
+            for (const auto chord : entry.second)
+            {
+                const auto key = CommandDispatch::KeyOf(chord);
+                if (key < ImGuiKey_NamedKey_BEGIN || key >= ImGuiKey_NamedKey_END)
+                {
+                    Toasts::Show("This workspace's shortcuts are invalid. Use Apply layout only.");
+                    return;
+                }
+            }
+
+        auto replacement = *profile.shortcuts;
+        auto& input = InputConfiguration::Get();
+        const auto previous = GetSizes();
+        SetSizes(profile.sizes);
+        input.SwapOverrides(replacement);
+        if (!Configuration::Get().TryWrite(true))
+        {
+            input.SwapOverrides(replacement);
+            SetSizes(previous);
+            Toasts::Show("Could not apply the workspace. Check write access to iris/config.json.");
+        }
+        Commands::InvalidateBindings();
     }
 
     void SetScale(float scale)

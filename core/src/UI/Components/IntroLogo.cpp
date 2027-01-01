@@ -33,7 +33,6 @@ namespace IWXMVM::UI::IntroLogo
             Done,
         } state = State::Waiting;
         double clock = 0.0, startedAt = 0.0, skippedAt = -1.0;
-        bool tried = false;
         int smoothFrames = 0;
 
         struct Shown
@@ -148,20 +147,29 @@ namespace IWXMVM::UI::IntroLogo
         const auto now = clock;
         if (state == State::Waiting)
         {
-            if (!tried)
+            if (!PreferencesConfiguration::Get().showIntroLogo)
             {
-                // (once: its pack is read from the plugin's resources, and kept while it plays)
-                tried = true;
-                if (!PreferencesConfiguration::Get().showIntroLogo || !Load())
-                {
-                    state = State::Done;
-                    return;
-                }
+                state = State::Done;
+                return;
             }
-            // it starts once the game draws steadily, which it doesn't while it loads
+            // Wait for steady frames before allocating animation resources during startup.
             smoothFrames = delta < MAX_STEP ? smoothFrames + 1 : 0;
             if (smoothFrames < SMOOTH_FRAMES_BEFORE_START)
                 return;
+
+            MEMORYSTATUSEX memory{sizeof(MEMORYSTATUSEX)};
+            constexpr std::uint64_t MIN_COMMIT_FOR_LOGO = 768ull * 1024 * 1024;
+            if (GlobalMemoryStatusEx(&memory) && memory.ullAvailPageFile < MIN_COMMIT_FOR_LOGO)
+            {
+                LOG_INFO("Skipping the logo animation while system commit is low");
+                state = State::Done;
+                return;
+            }
+            if (!Load())
+            {
+                state = State::Done;
+                return;
+            }
             state = State::Playing;
             startedAt = now;
             LOG_INFO("The logo animation: {} frames at {} fps", frameCount, frameRate);

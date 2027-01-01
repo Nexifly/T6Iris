@@ -189,6 +189,11 @@ namespace IWXMVM::Components
         OutputFormat outputFormat;
         std::optional<VideoCodec> videoCodec;
 
+        bool HasUsableVideoCodec() const noexcept
+        {
+            return videoCodec && *videoCodec >= VideoCodec::Prores4444XQ && *videoCodec < VideoCodec::Count;
+        }
+
         Resolution resolution;
         int32_t framerate;
 
@@ -220,6 +225,18 @@ namespace IWXMVM::Components
 
     struct TakeRecipe;
 
+    struct CapturePreflightReport
+    {
+        std::string mode;
+        std::string range;
+        std::string folder;
+        std::string conflict;
+        std::string blocked;
+        bool folderBlocked = false;
+        bool encoderMissing = false;
+        bool needsOutputDirectory = false;
+    };
+
     class CaptureManager
     {
        public:
@@ -245,6 +262,13 @@ namespace IWXMVM::Components
             return recordingResult;
         }
         std::filesystem::path GetLastTakeRecipe() const { return lastTakeFile; }
+        CapturePreflightReport InspectCapture(bool inspectFolder, bool inspectConflicts = false) const;
+        std::int32_t GetCaptureGeneration() const { return captureGeneration.load(std::memory_order_relaxed); }
+        std::filesystem::path GetLastOutputDirectory() const
+        {
+            std::lock_guard lock(recordingResultMutex);
+            return lastOutputDirectory;
+        }
         bool IsRerendering() const { return priorSettings.has_value(); }
         // A capture at another size than the window's is held back when the game hasn't the memory left for ReShade to
         // make its effects again at it (AddressSpaceLogic::GetRenderNeed), which crashed the game: what to tell the
@@ -254,7 +278,7 @@ namespace IWXMVM::Components
         void CaptureFrame();
         void PrepareFrame();
 
-        std::string_view GetOutputFormatLabel(OutputFormat outputFormat);
+        std::string_view GetOutputFormatLabel(OutputFormat outputFormat) const;
         std::string_view GetVideoCodecLabel(VideoCodec codec);
         
         CaptureSettings& GetCaptureSettings()
@@ -359,9 +383,9 @@ namespace IWXMVM::Components
             return framesWithoutReShade;
         }
 
-        std::array<int32_t, 6> GetSupportedFramerates()
+        std::array<int32_t, 7> GetSupportedFramerates()
         {
-            return { 50, 100, 125, 250, 500, 1000 };
+            return { 50, 100, 125, 250, 500, 600, 1000 };
         }
 
         // whether the capture under way writes EXR files
@@ -375,14 +399,14 @@ namespace IWXMVM::Components
             return isCapturing;
         }
 
+        bool IsHoldingStart() const
+        {
+            return holdingStart;
+        }
+
         bool IsFramePrepared() const
         {
             return framePrepared;
-        }
-
-        bool IsFFmpegPresent() const
-        {
-            return !ffmpegNotFound;
         }
 
         std::int32_t GetCapturedFrameCount() const
@@ -479,6 +503,7 @@ namespace IWXMVM::Components
 
         // a capture that can't reach its end tick stops, saying why (CaptureWatch)
         void StopEarly(CaptureWatch::Stop stop);
+        void StopCapture(CaptureWatch::Stop reason);
 
         // an EXR capture's frames written for each pass so far (their numbers in the files' names)
         std::vector<std::int32_t> exrFrames;
@@ -488,6 +513,7 @@ namespace IWXMVM::Components
         // recorded frame: time, position, roll, pitch, yaw, fov (see WriteCamFile)
         std::filesystem::path captureDirectory;
         bool takeActive = false;
+        bool takeMissingCamera = false;
         std::vector<std::array<double, 8>> camSamples;
 
         bool initialized = false;
@@ -505,6 +531,9 @@ namespace IWXMVM::Components
         mutable std::mutex recordingResultMutex;
         std::string recordingResult;
         std::filesystem::path lastTakeFile;
+        std::filesystem::path lastOutputDirectory;
+        std::filesystem::path activeFootageDirectory;
+        std::vector<std::filesystem::path> firstFootageFiles;
         bool reachedCaptureEnd = false;
 
         // a capture that renders at another size waits for the game to switch to it, and switches back when it ends;
@@ -573,7 +602,6 @@ namespace IWXMVM::Components
         std::int32_t drawnFrame = -1;           // the render thread
         std::atomic<std::uint32_t> handedOverTick = 0;
         std::atomic<std::uint32_t> drawnTick = 0;
-        bool ffmpegNotFound = false;
         bool framePrepared = false;
         FILE* pipe = nullptr;
     };

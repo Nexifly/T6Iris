@@ -61,16 +61,16 @@ namespace IWXMVM::UI
                        std::string& filter, std::string& category, const char* use,
                        const EffectPreviewRay* preview = nullptr, ImVec2 keepClear = ImVec2(0.0f, 0.0f));
 
-    // A window of the models the game has loaded: by group, the map's own
-    // first, with a search, opened with ImGui::OpenPopup(popupId) on the side of the screen away from keepClear (where
-    // the model will show). Hovering a row stands its model where the ray from origin hits, facing yaw, till the mouse
-    // leaves the row (DE1). Returns whether one was chosen into choice (a double-click, Enter, or the button labelled
-    // use). Its group is kept in group by key ("map").
+    // Browse the map's loaded models by group or search, opening ImGui::OpenPopup(popupId) away from keepClear.
+    // Hover only shows a cached static thumbnail in the browser. The preview ray remains for caller compatibility;
+    // dragging onto Game View uses the existing viewport drop preview. Returns a model on deliberate confirmation
+    // (double-click, Enter on the visible selection, or the button labelled use). Group is kept by key ("map").
     struct PropPreviewRay
     {
         glm::vec3 origin{0.0f};
         glm::vec3 direction{1.0f, 0.0f, 0.0f};
         float yaw = 0.0f;
+        bool canPlaceLocalPlants = false;
     };
     bool PropBrowser(const char* popupId, const Types::ActorCatalog& catalog, std::string& choice, std::string& filter,
                      std::string& group, const char* use, const PropPreviewRay& preview, ImVec2 keepClear);

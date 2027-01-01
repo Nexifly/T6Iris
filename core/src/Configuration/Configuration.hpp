@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 #include "nlohmann/json.hpp"
 #include "UI/SavedLayouts.hpp"
 
@@ -20,6 +21,9 @@ namespace IWXMVM
         void Write(bool quiet = false);
         bool TryWrite(bool quiet = false);
         bool ReloadSavedLayouts();
+        bool ReadPropLayoutPresets(nlohmann::json& snapshot);
+        const char* CommitPropLayoutPreset(nlohmann::json& snapshot, const std::string& name,
+                                           const std::optional<nlohmann::json>& value);
         // An empty result means the edit was saved. On a conflicting edit the cache is refreshed.
         const char* CommitSavedLayouts(const UI::SavedLayouts::Collection& desired);
 

@@ -23,6 +23,7 @@ namespace IWXMVM::UI::LayoutMath
         float timeline = DEFAULT_TIMELINE;                      // the timeline's height with the graph closed
         float timelineWithGraph = DEFAULT_TIMELINE_WITH_GRAPH;  // and with it open
 
+        bool vegasTimeline = false;
         bool operator==(const Sizes&) const = default;
     };
 
@@ -41,6 +42,9 @@ namespace IWXMVM::UI::LayoutMath
     // a timeline or not and its graph open or not: each part as set, held within its least and what leaves the other
     // part its least; a window too small for both their least is split between them in that proportion
     Layout Fit(float width, float height, float fontSize, const Sizes& sizes, bool timeline, bool graph);
+
+    // Match the visible frame shape in a replay, sharing unused view width with the side panel.
+    Layout FitPicture(Layout layout, float topBarHeight, float aspect);
 
     // A splitter dragged: the sizes with the panel (or the timeline, with the graph open or not) at so many pixels,
     // held as Fit would hold it

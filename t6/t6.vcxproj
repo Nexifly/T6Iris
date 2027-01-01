@@ -149,6 +149,7 @@
     <ClInclude Include="src\LeftHand.hpp" />
     <ClInclude Include="src\Lights.hpp" />
     <ClInclude Include="src\Props.hpp" />
+    <ClInclude Include="src\MapPropPicker.hpp" />
     <ClInclude Include="src\CampaignModels.hpp" />
     <ClInclude Include="src\CampaignPeople.hpp" />
     <ClInclude Include="src\IPakReader.hpp" />

@@ -39,6 +39,19 @@ namespace IWXMVM::UI::LayoutMath
         return layout;
     }
 
+    Layout FitPicture(Layout layout, float topBarHeight, float aspect)
+    {
+        const auto pictureHeight = layout.viewHeight - topBarHeight;
+        if (aspect > 0 && layout.viewWidth > 0 && pictureHeight > 0 &&
+            layout.viewWidth / pictureHeight >= aspect)
+        {
+            const auto width = std::floor(pictureHeight * aspect);
+            layout.panelWidth += layout.viewWidth - width;
+            layout.viewWidth = width;
+        }
+        return layout;
+    }
+
     Sizes SetPanel(Sizes sizes, float pixels, float width, float fontSize)
     {
         if (fontSize > 0.0f)

@@ -1,5 +1,6 @@
 #include "StdInclude.hpp"
 #include "Preferences.hpp"
+#include "WorkspacePicker.hpp"
 
 #include "UI/Theme.hpp"
 #include "UI/Fonts.hpp"
@@ -8,6 +9,7 @@
 #include "Configuration/PreferencesConfiguration.hpp"
 #include "UI/UIManager.hpp"
 #include "UI/Layout.hpp"
+#include "UI/Toasts.hpp"
 #include "UI/Components/UpdateCheck.hpp"
 #include "Mod.hpp"
 #include "Version.hpp"
@@ -98,7 +100,35 @@ namespace IWXMVM::UI
             }
         }
 
-        // the timeline's playhead: a colour of its own, or the palette's accent
+        ImGui::Dummy(ImVec2(0, 4));
+        ImGui::TextDisabled("Workspace");
+        const auto sizes = Layout::GetSizes();
+        const auto preview = WorkspacePicker::Preview(sizes, preferences.savedLayouts, Layout::ShortcutsMatch);
+        if (ImGui::BeginCombo("Layout", preview.c_str()))
+        {
+            if (ImGui::Selectable("Default", sizes == LayoutMath::Sizes{})) Layout::Apply(Layout::Preset::Default);
+            if (ImGui::Selectable("Editing", sizes == WorkspacePicker::EDITING)) Layout::Apply(Layout::Preset::Editing);
+            if (ImGui::Selectable("Vegas", sizes == WorkspacePicker::VEGAS)) Layout::Apply(WorkspacePicker::VEGAS);
+            if (ImGui::Selectable("Watching", sizes == WorkspacePicker::WATCHING)) Layout::Apply(Layout::Preset::Watching);
+            if (!preferences.savedLayouts.empty())
+                ImGui::SeparatorText("Saved");
+            for (const auto& [name, profile] : preferences.savedLayouts)
+            {
+                const auto label = name + (profile.shortcuts ? " (with shortcuts)" : "") + "###workspace_" + name;
+                if (ImGui::Selectable(label.c_str(), sizes == profile.sizes && Layout::ShortcutsMatch(profile)))
+                    Layout::ApplyProfile(profile);
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+                    WorkspacePicker::DrawPreviewTooltip(profile);
+            }
+            ImGui::Separator();
+            if (ImGui::Selectable("Save current as..."))
+                WorkspacePicker::OpenManager(true);
+            if (!preferences.savedLayouts.empty() && ImGui::Selectable("Manage saved workspaces..."))
+                WorkspacePicker::OpenManager(false);
+            ImGui::EndCombo();
+        }
+        changed |= ImGui::Checkbox("Vegas timeline controls", &preferences.vegasTimeline);
+        ImGui::SetItemTooltip("Taller tracks and wider names. Wheel zooms at the pointer, Shift pans, Ctrl scrolls tracks.");
         changed |= ImGui::Checkbox("Timeline marker in its own color", &preferences.playheadOwnColor);
         ImGui::SetItemTooltip("The line that shows where you are on the timeline; off, it takes the accent color");
         if (preferences.playheadOwnColor)
@@ -234,6 +264,8 @@ namespace IWXMVM::UI
                                   "with its samples resolved to one, the one the lens blur reads, as ReShade's depth "
                                   "texture. Its depth settings (reversed, upside down) are as without anti-aliasing. With "
                                   "anti-aliasing off it does nothing");
+            changed |= ImGui::Checkbox("Use Iris scene depth at 1x MSAA", &preferences.reshadeSceneDepthAt1x);
+            ImGui::SetItemTooltip("Uses the scene depth that Iris reads for lens effects. Useful when ReShade selects a different buffer.");
         }
         changed |= ImGui::Checkbox("Logo animation at start", &preferences.showIntroLogo);
         ImGui::SetItemTooltip("The logo plays once as the game starts (a click or a key skips it)");
@@ -306,6 +338,8 @@ namespace IWXMVM::UI
         changed = false;
         if (ImGui::Begin("Preferences", &visible, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse))
         {
+            if (ImGui::IsWindowAppearing() && !Configuration::Get().ReloadSavedLayouts())
+                Toasts::Show("Could not read saved workspaces. See IWXMVM.log.");
             DrawMiscSection();
         }
         ImGui::End();

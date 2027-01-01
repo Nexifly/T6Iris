@@ -65,6 +65,28 @@ namespace IWXMVM
             return false;
         }
 
+        // Optional controls for a non-public match hosted by this game process.
+        virtual bool CanSpawnPrivateMatchBots()
+        {
+            return false;
+        }
+        virtual bool SpawnPrivateMatchBots(int)
+        {
+            return false;
+        }
+        virtual std::optional<int> GetPrivateMatchBotDifficulty()
+        {
+            return std::nullopt;
+        }
+        virtual bool SetPrivateMatchBotDifficulty(int)
+        {
+            return false;
+        }
+        virtual bool OpenPrivateMatchPauseMenu()
+        {
+            return false;
+        }
+
         // the client the game runs in when it isn't the game's own executable, for About ("Plutonium T5"); empty when
         // it is
         virtual std::string_view GetClientName()
@@ -137,6 +159,11 @@ namespace IWXMVM
 
         virtual void PlayDemo(std::filesystem::path demoPath) = 0;
         virtual std::string_view GetDemoLobbyHint()
+        {
+            return {};
+        }
+        // Display-only map for an exact accepted load request, empty when not proven.
+        virtual std::string_view GetAcceptedReplayMap(const std::filesystem::path&)
         {
             return {};
         }
@@ -351,6 +378,54 @@ namespace IWXMVM
 
         // A loaded model's shape, for a picture of it in the prop browser; none for a game that can't tell, or a
         // model it hasn't. Any thread.
+        struct MapPropHit
+        {
+            std::string model;
+            glm::vec3 position;
+            glm::vec3 angles;
+            float scale = 1.0f;
+            Types::BakedPropSource source;
+            float distance = 0.0f;
+            glm::vec3 faceNormal{};  // exact world-space triangle, facing the pick ray origin
+        };
+        // The closest native map model for a raw identity probe, even if the editor replaces its stock draw.
+        virtual std::optional<MapPropHit> PickMapProp(glm::vec3, glm::vec3)
+        {
+            return std::nullopt;
+        }
+
+        // Visible stock geometry under the ray, excluding earlier layer identities. A renderer without the
+        // visibility-aware query may offer its one nearest model, but must not claim additional layers.
+        virtual std::optional<MapPropHit> PickVisibleMapProp(glm::vec3 origin, glm::vec3 direction,
+                                                            std::span<const std::uint32_t> excluded)
+        {
+            auto hit = PickMapProp(origin, direction);
+            if (hit && std::ranges::find(excluded, hit->source.index) != excluded.end())
+                return std::nullopt;
+            return hit;
+        }
+
+        virtual std::optional<Types::BakedPropPose> GetOriginalMapPropPose(const Types::BakedPropSource&)
+        {
+            return std::nullopt;
+        }
+
+        struct MapSurfaceHit
+        {
+            std::string material;
+            std::uint32_t index = 0;
+            bool triangleHit = false;
+            float distance = 0.0f;
+            glm::vec3 faceNormal{};  // zero when the hit is a bounds estimate
+        };
+
+        // Inspect the stock render surface. Its material can be shared by other surfaces.
+        virtual std::optional<MapSurfaceHit> InspectMapSurface(glm::vec3, glm::vec3,
+                                                               std::span<const std::uint32_t> = {})
+        {
+            return std::nullopt;
+        }
+
         virtual std::optional<Types::ModelMesh> GetModelMesh(const std::string& model)
         {
             return std::nullopt;

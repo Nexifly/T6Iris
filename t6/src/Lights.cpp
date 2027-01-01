@@ -364,6 +364,17 @@ namespace IWXMVM::T6::Lights
             }
             const auto actor = Components::Actors::GetActor(request.id);
             const bool light = actor && actor->light;
+            if (request.alignPropToSurface)
+            {
+                const auto length = glm::length(request.direction);
+                if (actor && actor->placedProp && std::isfinite(length) && length > 1e-4f)
+                {
+                    const auto end = request.origin + request.direction * (8192.0f / length);
+                    if (const auto hit = Functions::TraceMapSurface(request.origin, end))
+                        Components::Actors::Place(request, hit->point, hit->normal);
+                }
+                continue;  // no ray hit: don't move the prop to the usual fallback point
+            }
             // (a picture lies flat on what the line hits: which way that faces, from two more lines just beside it;
             // where those land on something else, an edge, it faces back along the line; an emitter of particles goes
             // there too, and points out of it)

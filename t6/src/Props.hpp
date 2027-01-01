@@ -31,6 +31,8 @@ namespace IWXMVM::T6::Props
     // catalog says whether this film has it
     void LoadPack(const std::string& zone);
     void Update();
+    // The current map only when this process hosts an offline/LAN or private match.
+    std::string LocalMatchStageMap();
     // What needs Direct3D's context: on the thread the editor draws on, once a frame.
     void OnRenderFrame();
     // The height of the ground an actor on a path was last put on (Snap to ground), when that was around this tick.
@@ -51,7 +53,9 @@ namespace IWXMVM::T6::Props
     std::optional<Types::TargetBone> GetActorBone(std::uint32_t actorId, const std::string& bone);
     // The names of the bones of a prop in the scene, as it's drawn (none while it isn't). Any thread.
     std::vector<std::string> GetPropBoneNames(std::uint32_t actorId);
+    std::vector<std::string> GetActorBoneNames(std::uint32_t actorId);
     // A loaded model's shape (its first level of detail's surfaces, posed as it stands at rest), for the prop browser's
     // pictures; none for one the game hasn't, or whose data can't be read. Any thread.
     std::optional<Types::ModelMesh> GetModelMesh(const std::string& model);
+    std::optional<Types::ModelMesh> ReadStaticModelMesh(const std::uint8_t* model);
 }  // namespace IWXMVM::T6::Props

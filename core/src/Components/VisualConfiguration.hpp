@@ -38,6 +38,6 @@ namespace IWXMVM::Components
         };
 
         static bool Load(std::filesystem::path file, Settings& visuals);
-        static void Save(std::filesystem::path file, Settings settings);
+        static bool Save(std::filesystem::path file, const Settings& settings);
     };
 }

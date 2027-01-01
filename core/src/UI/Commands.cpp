@@ -250,6 +250,11 @@ namespace IWXMVM::UI::Commands
         bindingsChanged = true;
     }
 
+    void InvalidateBindings()
+    {
+        bindingsChanged = true;
+    }
+
     std::vector<const Command*> GetConflicts(std::string_view id)
     {
         return GetConflicts(id, GetChords(id));

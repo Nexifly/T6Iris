@@ -268,6 +268,8 @@
     <ClCompile Include="src\StdInclude.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">Create</PrecompiledHeader>
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">Create</PrecompiledHeader>
+      <!-- ImGui demo markers use __FILE__; retain the relative location, not the build machine path. -->
+      <AdditionalOptions Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">&quot;/d1trimfile:$(MSBuildProjectDirectory)\\&quot; %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <ClCompile Include="src\UI\Components\DemoLoader.cpp" />
     <ClCompile Include="src\UI\Components\GameView.cpp" />
@@ -322,6 +324,7 @@
     <ClInclude Include="src\Components\ExternalPropSnapshot.hpp" />
     <ClInclude Include="src\Components\ExternalPropShaders.hpp" />
     <ClInclude Include="src\Components\ExternalPropRenderer.hpp" />
+    <ClInclude Include="src\Components\ImportedPropSolo.hpp" />
     <ClInclude Include="src\Components\ExternalPropPath.hpp" />
     <ClInclude Include="src\Components\ExternalMesh.hpp" />
     <ClInclude Include="src\Components\CaptureOutputDirectory.hpp" />

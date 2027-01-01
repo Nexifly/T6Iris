@@ -1,10 +1,13 @@
 #include "StdInclude.hpp"
 #include "DvarControls.hpp"
+#include "GameFogLook.hpp"
 #include "D3D11.hpp"
 
 #include "Events.hpp"
 #include "Mod.hpp"
 #include "Utilities/PathUtils.hpp"
+#include "UI/EnvironmentScope.hpp"
+#include "UI/EnvironmentLayers.hpp"
 #include "nlohmann/json.hpp"
 
 namespace IWXMVM::Components::DvarControls
@@ -12,11 +15,25 @@ namespace IWXMVM::Components::DvarControls
     namespace
     {
         std::vector<std::string> added;
-        std::map<std::string, std::array<float, 4>, std::less<>> held;
+        using HeldValues = std::map<std::string, std::array<float, 4>, std::less<>>;
+        HeldValues held;
+        HeldValues sceneHeld;
+        HeldValues legacySceneHeld;
+        HeldValues retiredSceneHeld;
         bool loaded = false;
         std::vector<std::string> droppedStartup;
         FogState fogState;
         bool fogApplied = false;
+
+        bool IsSceneDvar(std::string_view name)
+        {
+            constexpr std::array<std::string_view, 12> names{
+                "r_skytransition", "r_skyColorTemp", "r_sky_intensity_factor0", "r_sky_intensity_factor1",
+                "r_lightTweakAmbient", "r_lightTweakAmbientColor", "r_lightTweakSunDiffuseColor",
+                "r_exposureTweak", "r_exposureValue", "r_sun_from_dvars", "r_sunflare_max_alpha", "r_heroLightScale",
+            };
+            return std::ranges::find(names, name) != names.end();
+        }
 
         std::filesystem::path File()
         {
@@ -25,6 +42,16 @@ namespace IWXMVM::Components::DvarControls
 
         RetroState retroState;
         bool retroApplied = false;
+        std::string fxSceneKey;
+        std::string fxReplayKey;
+        auto effectsByReplay = nlohmann::json::object();
+        auto legacyFx = nlohmann::json::object();
+
+        bool ScopedEffects()
+        {
+            const auto game = Mod::GetGameInterface();
+            return game && game->GetGame() == Types::Game::T6;
+        }
         // the fogs kept by name (the Fog section's presets), with the dvars
         std::vector<std::pair<std::string, Types::Fog>> fogPresets;
 
@@ -69,17 +96,119 @@ namespace IWXMVM::Components::DvarControls
             fog.sunBrightness = node.value("sunBrightness", fog.sunBrightness);
         }
 
+        nlohmann::json HeldToJson(const HeldValues& values)
+        {
+            auto result = nlohmann::json::object();
+            for (const auto& [name, value] : values) result[name] = value;
+            return result;
+        }
+
+        nlohmann::json FxToJson()
+        {
+            return {{"fog", FogToJson(fogState.fog)}, {"sceneDvars", HeldToJson(sceneHeld)},
+                    {"retro", {{"on", retroState.on}, {"blockyTextures", retroState.blockyTextures},
+                               {"coarsestModels", retroState.coarsestModels}, {"textureDetail", retroState.textureDetail},
+                               {"modelSimplicity", retroState.modelSimplicity}}}};
+        }
+
+        void FxFromJson(const nlohmann::json& root)
+        {
+            if (root.contains("fog") && root["fog"].is_object())
+            {
+                const auto& node = root["fog"];
+                fogState.on = node.value("on", false);
+                fogState.set = node.value("set", fogState.on);
+                FogFromJson(node, fogState.fog);
+            }
+            if (root.contains("retro") && root["retro"].is_object())
+            {
+                const auto& node = root["retro"];
+                retroState.on = node.value("on", false);
+                retroState.blockyTextures = node.value("blockyTextures", true);
+                retroState.coarsestModels = node.value("coarsestModels", false);
+                retroState.textureDetail = std::clamp(node.value("textureDetail", 4), 0, RetroState::MAX_TEXTURE_DETAIL);
+                retroState.modelSimplicity = std::clamp(node.value("modelSimplicity", 4.0f), 1.0f, 8.0f);
+            }
+        }
+
+        void RefreshFxScope()
+        {
+            if (!ScopedEffects()) return;
+            const auto game = Mod::GetGameInterface();
+            const auto state = game->GetGameState();
+            const auto map = state == Types::GameState::MainMenu ? std::string{} :
+                                 game->GetDvarText("mapname").value_or("");
+            auto key = state == Types::GameState::InDemo ?
+                UI::EnvironmentScope::DemoKey(map, PathUtils::ToUtf8(std::filesystem::path(game->GetDemoInfo().path))) :
+                std::string{};
+            auto scene = !key.empty() ? "demo:" + key :
+                         state == Types::GameState::InGame && !map.empty() ? "live:" + map : std::string{};
+            if (scene == fxSceneKey) return;
+            for (const auto& [name, value] : sceneHeld) retiredSceneHeld[name] = value;
+            sceneHeld.clear();
+            // A menu transition can precede a usable map. Defer restoring cvars until
+            // the next valid scene, and don't clobber values already set by its script.
+            if (state != Types::GameState::MainMenu && !map.empty())
+            {
+                for (const auto& [name, value] : retiredSceneHeld)
+                    if (const auto info = game->GetDvarInfo(name); info && info->count != 0)
+                    {
+                        const auto count = std::min<std::size_t>(info->count, value.size());
+                        if (std::equal(value.begin(), value.begin() + count, info->value.begin()))
+                            game->SetDvarValue(name, info->reset);
+                    }
+                retiredSceneHeld.clear();
+            }
+            fxSceneKey = std::move(scene);
+            fxReplayKey = std::move(key);
+            fogState = {};
+            retroState = {};
+            if (!fxReplayKey.empty())
+                if (const auto look = effectsByReplay.find(fxReplayKey);
+                    look != effectsByReplay.end() && look->is_object())
+                {
+                    try
+                    {
+                        FxFromJson(*look);
+                        if (const auto vars = look->find("sceneDvars"); vars != look->end() && vars->is_object())
+                            for (const auto& [name, values] : vars->items())
+                                if (IsSceneDvar(name) && values.is_array() && values.size() == 4 &&
+                                    std::ranges::all_of(values, [](const auto& value) { return value.is_number(); }))
+                                {
+                                    const auto data = values.get<std::array<float, 4>>();
+                                    if (std::ranges::all_of(data, [](float n) { return std::isfinite(n); }))
+                                        sceneHeld[name] = data;
+                                }
+                    }
+                    catch (const nlohmann::json::exception&) { fogState = {}; retroState = {}; sceneHeld.clear(); }
+                }
+        }
+
         void Save()
         {
             nlohmann::json root;
             root["added"] = added;
-            auto values = nlohmann::json::object();
-            for (const auto& [name, value] : held)
-                values[name] = std::vector<float>(value.begin(), value.end());
-            root["held"] = values;
-            root["fog"] = FogToJson(fogState.fog);
-            root["fog"]["on"] = fogState.on;
-            root["fog"]["set"] = fogState.set;
+            root["held"] = HeldToJson(held);
+            if (ScopedEffects()) root["held"].update(HeldToJson(legacySceneHeld));
+            if (ScopedEffects())
+            {
+                if (!fxReplayKey.empty())
+                {
+                    auto node = FxToJson();
+                    node["fog"]["on"] = fogState.on;
+                    node["fog"]["set"] = fogState.set;
+                    effectsByReplay[fxReplayKey] = std::move(node);
+                }
+                root["effectsByReplay"] = effectsByReplay;
+                root.update(legacyFx);
+            }
+            else
+            {
+                auto node = FxToJson();
+                node["fog"]["on"] = fogState.on;
+                node["fog"]["set"] = fogState.set;
+                root.update(node);
+            }
             auto presets = nlohmann::json::array();
             for (const auto& [name, fog] : fogPresets)
             {
@@ -88,10 +217,6 @@ namespace IWXMVM::Components::DvarControls
                 presets.push_back(node);
             }
             root["fogPresets"] = presets;
-            root["retro"] = {{"on", retroState.on},
-                             {"blockyTextures", retroState.blockyTextures},
-                             {"textureDetail", retroState.textureDetail},
-                             {"modelSimplicity", retroState.modelSimplicity}};
             try
             {
                 std::ofstream file(File());
@@ -136,23 +261,17 @@ namespace IWXMVM::Components::DvarControls
                             droppedStartup.push_back(name);
                             continue;
                         }
-                        held[name] = value;
+                        auto& destination = ScopedEffects() && IsSceneDvar(name) ? legacySceneHeld : held;
+                        destination[name] = value;
                     }
-                if (root.contains("fog") && root["fog"].is_object())
+                if (ScopedEffects())
                 {
-                    const auto& node = root["fog"];
-                    fogState.on = node.value("on", false);
-                    fogState.set = node.value("set", fogState.on);
-                    FogFromJson(node, fogState.fog);
+                    if (root.contains("effectsByReplay") && root["effectsByReplay"].is_object())
+                        effectsByReplay = root["effectsByReplay"];
+                    if (root.contains("fog")) legacyFx["fog"] = root["fog"];
+                    if (root.contains("retro")) legacyFx["retro"] = root["retro"];
                 }
-                if (root.contains("retro") && root["retro"].is_object())
-                {
-                    const auto& node = root["retro"];
-                    retroState.on = node.value("on", false);
-                    retroState.blockyTextures = node.value("blockyTextures", true);
-                    retroState.textureDetail = std::clamp(node.value("textureDetail", 4), 0, 6);
-                    retroState.modelSimplicity = std::clamp(node.value("modelSimplicity", 4.0f), 1.0f, 8.0f);
-                }
+                else FxFromJson(root);
                 fogPresets.clear();
                 if (root.contains("fogPresets") && root["fogPresets"].is_array())
                     for (const auto& node : root["fogPresets"])
@@ -173,24 +292,41 @@ namespace IWXMVM::Components::DvarControls
         }
     }  // namespace
 
+    namespace
+    {
+        HeldValues& HoldsFor(std::string_view name)
+        {
+            if (ScopedEffects() && IsSceneDvar(name))
+            {
+                RefreshFxScope();
+                return sceneHeld;
+            }
+            return held;
+        }
+    }
+
     void Initialize()
     {
         Load();
         // (each frame: the game's script sets its fog again as a film starts, and a dvar's own code can too)
         Events::RegisterListener(EventType::OnFrame, [] {
+            RefreshFxScope();
             const auto game = Mod::GetGameInterface();
             if (!game || game->GetGameState() == Types::GameState::MainMenu)
             {
-                fogApplied = false;
+                if (!ScopedEffects()) fogApplied = false;
                 return;
             }
             // (the fog: the editor's each frame while it is on, the film's own back once as it goes off)
-            if (fogState.on)
+            const bool showAuthoredFog = fogState.on && !UI::IsStockLookComparisonActive();
+            if (showAuthoredFog)
                 game->SetFog(fogState.fog);
             else if (fogApplied)
                 game->SetFog(std::nullopt);
-            fogApplied = fogState.on;
+            fogApplied = showAuthoredFog;
             for (const auto& [name, value] : held)
+                game->SetDvarValue(name, value);
+            for (const auto& [name, value] : sceneHeld)
                 game->SetDvarValue(name, value);
             // the Retro look: the picture's and the textures' (D3D11's), and the models at their simplest, as they
             // were before once it goes off
@@ -252,7 +388,7 @@ namespace IWXMVM::Components::DvarControls
             auto value = info->value;
             for (std::size_t i = 0; i < numbers.size() && i < static_cast<std::size_t>(info->count); ++i)
                 value[i] = numbers[i];
-            held[name] = value;
+            HoldsFor(name)[name] = value;
             Mod::GetGameInterface()->SetDvarValue(name, value);
         }
         if (!listed)
@@ -271,14 +407,15 @@ namespace IWXMVM::Components::DvarControls
     std::optional<std::array<float, 4>> GetHeld(std::string_view name)
     {
         Load();
-        const auto found = held.find(name);
-        return found != held.end() ? std::optional(found->second) : std::nullopt;
+        const auto& values = HoldsFor(name);
+        const auto found = values.find(name);
+        return found != values.end() ? std::optional(found->second) : std::nullopt;
     }
 
     void Hold(std::string_view name, const std::array<float, 4>& value)
     {
         Load();
-        held[std::string(name)] = value;
+        HoldsFor(name)[std::string(name)] = value;
         Mod::GetGameInterface()->SetDvarValue(name, value);
         Save();
     }
@@ -287,10 +424,11 @@ namespace IWXMVM::Components::DvarControls
     {
         bool LetGo(std::string_view name)
         {
-            const auto found = held.find(name);
-            if (found == held.end())
+            auto& values = HoldsFor(name);
+            const auto found = values.find(name);
+            if (found == values.end())
                 return false;
-            held.erase(found);
+            values.erase(found);
             if (const auto info = Mod::GetGameInterface()->GetDvarInfo(name))
                 Mod::GetGameInterface()->SetDvarValue(name, info->reset);
             return true;
@@ -411,7 +549,7 @@ namespace IWXMVM::Components::DvarControls
                           info ? "its value isn't one the dvar takes" : "not a dvar of this game with a control");
                 continue;
             }
-            held[std::string(basic.name)] = *value;
+            HoldsFor(basic.name)[std::string(basic.name)] = *value;
             Mod::GetGameInterface()->SetDvarValue(basic.name, *value);
             ++set;
         }
@@ -432,25 +570,56 @@ namespace IWXMVM::Components::DvarControls
     const FogState& GetFog()
     {
         Load();
+        RefreshFxScope();
         return fogState;
     }
 
     void SetFog(const FogState& state)
     {
         Load();
+        RefreshFxScope();
         fogState = state;
         Save();
+    }
+
+    nlohmann::json SaveGameFogForLook()
+    {
+        const auto& state = GetFog();
+        auto json = FogToJson(state.fog);
+        json["on"] = state.on;
+        json["set"] = state.set;
+        return json;
+    }
+
+    bool ApplyGameFogFromLook(const nlohmann::json& look)
+    {
+        if (!look.is_object()) return false;
+        FogState state{};
+        try
+        {
+            state.on = look.at("on").get<bool>();
+            state.set = look.at("set").get<bool>();
+            FogFromJson(look, state.fog);
+        }
+        catch (const nlohmann::json::exception&)
+        {
+            return false;
+        }
+        SetFog(state);
+        return true;
     }
 
     const RetroState& GetRetro()
     {
         Load();
+        RefreshFxScope();
         return retroState;
     }
 
     void SetRetro(const RetroState& state)
     {
         Load();
+        RefreshFxScope();
         retroState = state;
         Save();
     }
