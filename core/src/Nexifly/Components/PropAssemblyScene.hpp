@@ -1,5 +1,5 @@
 #pragma once
-#include "ActorLogic.hpp"
+#include "Components/ActorLogic.hpp"
 #include "PropAssemblyMotion.hpp"
 #include "StockAssemblyGraph.hpp"
 #include "Utilities/MathUtils.hpp"

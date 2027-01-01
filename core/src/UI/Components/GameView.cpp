@@ -247,6 +247,7 @@ namespace IWXMVM::UI
         auto& graphicsManager = GFX::GraphicsManager::Get();
         const auto& style = ImGui::GetStyle();
         const auto size = ImGui::GetFontSize() * 2;
+        const bool canClick = viewHovered && !UIManager::Get().IsFlying();
         const auto spacing = size / 10;
         auto drawList = ImGui::GetWindowDrawList();
 

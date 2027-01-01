@@ -7414,11 +7414,17 @@ namespace IWXMVM::T6::Props
             if (!animationParts.emplace(packed.name, packed.parts).second)
                 continue;
             const char* source = ANIMATION_PACKS[packed.pack].source;
+            // 1.5.1 stores packed bone names as ids into packedBoneNames; FaceChannelLogic still wants the names.
+            std::vector<std::string_view> packedBoneText;
+            packedBoneText.reserve(packed.bones.size());
+            for (const auto id : packed.bones)
+                if (id < packedBoneNames.size())
+                    packedBoneText.push_back(packedBoneNames[id]);
             // Only the BO2 campaign pack preserves these face tracks. A brow in a body/weapon
             // animation does not make the whole thing safe to put over another actor's face.
-            const bool faceOnly = packed.pack == 0 && FaceChannelLogic::ExclusivelyFace(packed.bones);
+            const bool faceOnly = packed.pack == 0 && FaceChannelLogic::ExclusivelyFace(packedBoneText);
             if (faceOnly)
-                catalog->faceRigIndex.Record(packed.name, packed.bones);
+                catalog->faceRigIndex.Record(packed.name, packedBoneText);
             catalog->animations.push_back({.name = packed.name,
                                            .duration = GetDuration(packed.parts),
                                            .loop = *(packed.parts + PARTS_LOOP) != 0,

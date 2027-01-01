@@ -2425,7 +2425,7 @@ namespace IWXMVM::UI
         if (reset)
         {
             Components::LensFlare::SetSettings({});
-            pickingFlare = false;
+            CancelCameraPick();
             flarePresetMessage.clear();
             Toasts::Show("Lens Flare back to the defaults");
         }

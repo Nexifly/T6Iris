@@ -2,6 +2,14 @@
 #include <d3d11.h>
 #include <d3dx11.h>
 #include <bcrypt.h>
+#ifdef _MSC_VER
+// Same DirectX SDK (June 2010) dcommon.h clash as D3D11.cpp: wincodec.h needs D2D1_PIXEL_FORMAT.
+struct D2D1_PIXEL_FORMAT
+{
+    DXGI_FORMAT format;
+    UINT alphaMode;
+};
+#endif
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <algorithm>

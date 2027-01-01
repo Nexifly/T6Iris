@@ -1,6 +1,6 @@
 #pragma once
 // Optional authored weather art, not a modification to stock game FX materials.
-#include "TextureLogic.hpp"
+#include "Components/TextureLogic.hpp"
 #include <array>
 #include <cstdint>
 #include <filesystem>
