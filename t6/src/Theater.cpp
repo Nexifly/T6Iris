@@ -1,6 +1,6 @@
 #include "StdInclude.hpp"
 #include "Theater.hpp"
-#include "TheaterLobbyOwnership.hpp"
+#include "Nexifly/TheaterLobbyOwnership.hpp"
 #include "Components/DemoSceneLogic.hpp"
 #include "Components/FilmSummaryLogic.hpp"
 #include "Components/AddressSpaceLogic.hpp"

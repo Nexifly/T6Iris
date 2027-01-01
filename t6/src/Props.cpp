@@ -1,5 +1,5 @@
 #include "StdInclude.hpp"
-#include "Components/LegacyScoreboardOverlay.hpp"
+#include "Nexifly/Components/LegacyScoreboardOverlay.hpp"
 #include "Configuration/PreferencesConfiguration.hpp"
 #ifdef IRIS_RT
 #include "D3D11.hpp"
@@ -14,8 +14,8 @@
 #include "CampaignModels.hpp"
 #include "LeftHand.hpp"
 #include "MapCharacters.hpp"
-#include "MapPropPicker.hpp"
-#include "NativeDualVisual.hpp"
+#include "Nexifly/MapPropPicker.hpp"
+#include "Nexifly/NativeDualVisual.hpp"
 
 #include <intrin.h>
 #include <mutex>
@@ -31,10 +31,10 @@
 #include "Theater.hpp"
 #include "Components/ExternalPropPath.hpp"
 #include "Components/ExternalPropRenderer.hpp"
-#include "Components/ImportedPropSolo.hpp"
-#include "Components/StockSurfaceTextures.hpp"
-#include "Components/SurfaceTextureSuggestions.hpp"
-#include "Components/PropImages.hpp"
+#include "Nexifly/Components/ImportedPropSolo.hpp"
+#include "Nexifly/Components/StockSurfaceTextures.hpp"
+#include "Nexifly/Components/SurfaceTextureSuggestions.hpp"
+#include "Nexifly/Components/PropImages.hpp"
 #include "Components/Actors.hpp"
 #include "Components/CaptureManager.hpp"
 #include "Components/ForeignAnimations.hpp"
@@ -3920,6 +3920,7 @@ namespace IWXMVM::T6::Props
         bool CivilianCharactersWanted()
         {
             return PreferencesConfiguration::Get().civilianCharacters;
+        }
         bool OptionalCharactersWanted()
         {
             // Installing an optional pack opts in without changing the native character preferences.
@@ -4184,11 +4185,6 @@ namespace IWXMVM::T6::Props
 
 #endif  // IRIS_RT
 
-    void Update()
-    {
-#ifdef IRIS_RT
-        HideLensFlares(Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo && D3D11::RtHidesGameFlares());
-#endif
     std::string LocalMatchStageMap()
     {
         if (Mod::GetGameInterface()->GetGameState() != Types::GameState::InGame)
@@ -4210,6 +4206,9 @@ namespace IWXMVM::T6::Props
 
     void Update()
     {
+#ifdef IRIS_RT
+        HideLensFlares(Mod::GetGameInterface()->GetGameState() == Types::GameState::InDemo && D3D11::RtHidesGameFlares());
+#endif
         if (Components::Props::SetMatchStage(LocalMatchStageMap()))
             BuildCatalog();
         if (probeBuffersAsked.exchange(false))

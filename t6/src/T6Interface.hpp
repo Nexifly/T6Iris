@@ -18,7 +18,7 @@
 #include "Camera.hpp"
 #include "Bones.hpp"
 #include "Props.hpp"
-#include "MapPropPicker.hpp"
+#include "Nexifly/MapPropPicker.hpp"
 #include "Components/DvarControls.hpp"
 
 // Black Ops II multiplayer (t6mp) on the Redacted LAN client.

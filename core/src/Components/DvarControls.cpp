@@ -6,8 +6,8 @@
 #include "Events.hpp"
 #include "Mod.hpp"
 #include "Utilities/PathUtils.hpp"
-#include "UI/EnvironmentScope.hpp"
-#include "UI/EnvironmentLayers.hpp"
+#include "Nexifly/UI/EnvironmentScope.hpp"
+#include "Nexifly/UI/EnvironmentLayers.hpp"
 #include "nlohmann/json.hpp"
 
 namespace IWXMVM::Components::DvarControls

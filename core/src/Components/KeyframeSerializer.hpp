@@ -1,5 +1,5 @@
 #pragma once
-#include "Components/SessionDiagnostics.hpp"
+#include "Nexifly/Components/SessionDiagnostics.hpp"
 
 namespace IWXMVM::Components
 {

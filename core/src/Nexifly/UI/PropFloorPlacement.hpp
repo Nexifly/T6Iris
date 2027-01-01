@@ -3,7 +3,7 @@
 #include "Components/ExternalPropPath.hpp"
 #include "Components/ExternalPropRenderer.hpp"
 #include "Components/KeyframeManager.hpp"
-#include "Components/PropFloor.hpp"
+#include "Nexifly/Components/PropFloor.hpp"
 #include "Components/Props.hpp"
 #include "Components/UndoHistory.hpp"
 #include "Mod.hpp"

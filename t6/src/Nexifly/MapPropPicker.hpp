@@ -1,7 +1,7 @@
 #pragma once
 #include "Addresses.hpp"
 #include "Components/Props.hpp"
-#include "Components/LightSurface.hpp"
+#include "Nexifly/Components/LightSurface.hpp"
 #include "GameInterface.hpp"
 #include "Props.hpp"
 #include "Utilities/MathUtils.hpp"

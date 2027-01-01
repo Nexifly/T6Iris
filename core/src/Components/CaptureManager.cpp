@@ -13,7 +13,7 @@
 #include "Components/RecordedSEModel.hpp"
 #include "Components/Props.hpp"
 #include "Components/ExternalPropPath.hpp"
-#include "Components/ImportedPropSolo.hpp"
+#include "Nexifly/Components/ImportedPropSolo.hpp"
 #include "Utilities/MathUtils.hpp"
 #include "ShotRanges.hpp"
 

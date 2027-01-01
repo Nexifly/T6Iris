@@ -1,11 +1,11 @@
 #include "StdInclude.hpp"
 #include "Components/ExternalPropRenderer.hpp"
-#include "Components/ImportedPropSolo.hpp"
+#include "Nexifly/Components/ImportedPropSolo.hpp"
 #include <set>
 #include "Components/ExternalMesh.hpp"
 #include "Components/ExternalClipPose.hpp"
 #include "Components/ExternalPropShaders.hpp"
-#include "Components/ImportedNormalDds.hpp"
+#include "Nexifly/Components/ImportedNormalDds.hpp"
 
 #include <d3d11_1.h>
 #include <d3dcompiler.h>

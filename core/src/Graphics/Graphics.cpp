@@ -23,12 +23,12 @@
 #include "Renderer.hpp"
 #include "Types/Vertex.hpp"
 #include "Utilities/MathUtils.hpp"
-#include "Components/PropAssemblyScene.hpp"
+#include "Nexifly/Components/PropAssemblyScene.hpp"
 #include "UI/Components/GameView.hpp"
 #include "UI/ActorActions.hpp"
 #include "UI/GaitColors.hpp"
 #include "UI/Theme.hpp"
-#include "UI/SceneEditorTools.hpp"
+#include "Nexifly/UI/SceneEditorTools.hpp"
 
 #include "imgui_internal.h"
 

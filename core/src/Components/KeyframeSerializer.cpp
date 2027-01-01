@@ -18,7 +18,7 @@
 #include "RuntimeProperties.hpp"
 #include "DemoFile.hpp"
 #include "DemoSceneLogic.hpp"
-#include "Components/CurrentSessionDiagnostics.hpp"
+#include "Nexifly/Components/CurrentSessionDiagnostics.hpp"
 #include "UI/Commands.hpp"
 #include "UI/Toasts.hpp"
 

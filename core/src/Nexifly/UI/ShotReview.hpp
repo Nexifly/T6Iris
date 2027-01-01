@@ -1,13 +1,13 @@
 #pragma once
 #include "D3D11.hpp"
 #include "Components/CaptureManager.hpp"
-#include "Components/CapturePreflight.hpp"
+#include "Nexifly/Components/CapturePreflight.hpp"
 #include "Components/FrozenSpans.hpp"
-#include "Components/ImportedPropSolo.hpp"
+#include "Nexifly/Components/ImportedPropSolo.hpp"
 #include "Components/Playback.hpp"
 #include "Components/Rewinding.hpp"
 #include "Mod.hpp"
-#include "UI/ShotReviewLogic.hpp"
+#include "Nexifly/UI/ShotReviewLogic.hpp"
 #include "UI/Toasts.hpp"
 #include <chrono>
 #include <wrl/client.h>

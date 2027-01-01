@@ -1,5 +1,5 @@
 #pragma once
-#include "Components/RushPinLinks.hpp"
+#include "Nexifly/Components/RushPinLinks.hpp"
 #include "Types/Actor.hpp"
 #include <algorithm>
 #include <limits>

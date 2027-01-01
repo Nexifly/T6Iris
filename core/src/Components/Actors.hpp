@@ -6,7 +6,7 @@
 #include "Components/AnimationCatalogLogic.hpp"
 #include "Components/TransitionLogic.hpp"
 #include "Components/VehicleLogic.hpp"
-#include "Components/SessionDiagnostics.hpp"
+#include "Nexifly/Components/SessionDiagnostics.hpp"
 
 #include <array>
 #include <set>

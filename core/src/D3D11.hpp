@@ -3,8 +3,8 @@
 #include "Types/Particles.hpp"
 #include "Types/ScreenTrack.hpp"
 #include "Utilities/SceneOverrides.hpp"
-#include "Components/RegionalShine.hpp"
-#include "Types/ImageSheet.hpp"
+#include "Nexifly/Components/RegionalShine.hpp"
+#include "Nexifly/Types/ImageSheet.hpp"
 
 // The editor over a game that renders with Direct3D 11 (T6). Core's D3D9 module hooks the device's EndScene; a D3D11
 // game has none, so this hooks the swap chain's Present and ResizeBuffers, found through a swap chain of its own made

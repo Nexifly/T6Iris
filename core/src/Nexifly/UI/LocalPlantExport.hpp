@@ -2,7 +2,7 @@
 
 #include "Components/ExternalMesh.hpp"
 #include "Components/ExternalPropPath.hpp"
-#include "UI/NativeFoliageBrush.hpp"
+#include "Nexifly/UI/NativeFoliageBrush.hpp"
 
 #include <array>
 #include <fstream>

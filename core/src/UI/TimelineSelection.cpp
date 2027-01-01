@@ -7,12 +7,12 @@
 #include "Components/KeyframeManager.hpp"
 #include "Components/Lights.hpp"
 #include "Components/Markers.hpp"
-#include "Components/PropAssemblyScene.hpp"
+#include "Nexifly/Components/PropAssemblyScene.hpp"
 #include "Components/Props.hpp"
 #include "Components/RuntimeProperties.hpp"
 #include "Components/UndoHistory.hpp"
 #include "Components/VisualsLogic.hpp"
-#include "UI/TimelineEditorial.hpp"
+#include "Nexifly/UI/TimelineEditorial.hpp"
 #include "UI/Toasts.hpp"
 
 namespace IWXMVM::UI::TimelineSelection

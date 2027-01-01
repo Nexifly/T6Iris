@@ -1,8 +1,8 @@
 #include "StdInclude.hpp"
 #include "ActorLogic.hpp"
-#include "Types/PropNote.hpp"
-#include "Types/TrackFolderMembership.hpp"
-#include "Types/PropPositionMode.hpp"
+#include "Nexifly/Types/PropNote.hpp"
+#include "Nexifly/Types/TrackFolderMembership.hpp"
+#include "Nexifly/Types/PropPositionMode.hpp"
 
 #include <complex>
 

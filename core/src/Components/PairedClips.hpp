@@ -1,6 +1,6 @@
 #pragma once
-#include "Components/ActorClipTimingBatch.hpp"
-#include "Components/ClipClock.hpp"
+#include "Nexifly/Components/ActorClipTimingBatch.hpp"
+#include "Nexifly/Components/ClipClock.hpp"
 
 #include <algorithm>
 #include <cmath>

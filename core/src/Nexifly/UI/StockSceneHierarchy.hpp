@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Components/StockAssemblyGraph.hpp"
+#include "Nexifly/Components/StockAssemblyGraph.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <map>

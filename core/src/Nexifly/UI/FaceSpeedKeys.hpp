@@ -1,5 +1,5 @@
 #pragma once
-#include "Components/ClipRateCurve.hpp"
+#include "Nexifly/Components/ClipRateCurve.hpp"
 #include <vector>
 
 namespace IWXMVM::UI::FaceSpeedKeys

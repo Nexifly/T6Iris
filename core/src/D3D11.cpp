@@ -13,7 +13,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "UI/Toasts.hpp"
-#include "UI/EnvironmentLayers.hpp"
+#include "Nexifly/UI/EnvironmentLayers.hpp"
 #include "D3D11.hpp"
 #include "Graphics/LensRainShader.hpp"
 #include "Graphics/WeatherMath.hpp"
@@ -32,10 +32,10 @@
 #include "Configuration/PreferencesConfiguration.hpp"
 #include "Components/CaptureManager.hpp"
 #include "Components/ExternalPropRenderer.hpp"
-#include "Components/ImportedPropSolo.hpp"
-#include "Components/StockSurfaceTextures.hpp"
-#include "Components/WeatherArt.hpp"
-#include "Components/WeatherRoof.hpp"
+#include "Nexifly/Components/ImportedPropSolo.hpp"
+#include "Nexifly/Components/StockSurfaceTextures.hpp"
+#include "Nexifly/Components/WeatherArt.hpp"
+#include "Nexifly/Components/WeatherRoof.hpp"
 #include "Components/Playback.hpp"
 #include "Components/LensFlare.hpp"
 #include "Components/Tracking.hpp"

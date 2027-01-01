@@ -2,8 +2,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
-#include "Components/PropFloor.hpp"
-#include "Types/MaterialUv.hpp"
+#include "Nexifly/Components/PropFloor.hpp"
+#include "Nexifly/Types/MaterialUv.hpp"
 #include <array>
 #include <memory>
 #include <string>

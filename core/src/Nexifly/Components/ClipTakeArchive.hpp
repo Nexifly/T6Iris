@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 #include <nlohmann/json.hpp>
-#include "Types/ClipTakeChoice.hpp"
+#include "Nexifly/Types/ClipTakeChoice.hpp"
 
 namespace IWXMVM::ClipTakeArchive
 {

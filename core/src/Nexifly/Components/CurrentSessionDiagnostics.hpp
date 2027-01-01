@@ -1,5 +1,5 @@
 #pragma once
-#include "Components/SessionDiagnostics.hpp"
+#include "Nexifly/Components/SessionDiagnostics.hpp"
 #include "GameInterface.hpp"
 
 namespace IWXMVM::Components::SessionDiagnostics

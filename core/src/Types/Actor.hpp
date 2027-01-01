@@ -3,15 +3,15 @@
 #include <array>
 #include <cmath>
 #include "Types/BoneCamera.hpp"
-#include "Types/MaterialUv.hpp"
+#include "Nexifly/Types/MaterialUv.hpp"
 #include "Types/ScreenTrack.hpp"
-#include "Types/ImageSheet.hpp"
+#include "Nexifly/Types/ImageSheet.hpp"
 #include "Types/Character.hpp"
-#include "Types/ClipTakeChoice.hpp"
+#include "Nexifly/Types/ClipTakeChoice.hpp"
 #include "Types/Particles.hpp"
-#include "Components/ClipRateCurve.hpp"
-#include "Components/FaceChannelLogic.hpp"
-#include "Components/ActorBlink.hpp"
+#include "Nexifly/Components/ClipRateCurve.hpp"
+#include "Nexifly/Components/FaceChannelLogic.hpp"
+#include "Nexifly/Components/ActorBlink.hpp"
 
 namespace IWXMVM::Types
 {

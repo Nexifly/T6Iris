@@ -3,7 +3,7 @@
 #include "UI/Components/CaptureMenu.hpp"
 
 #include "UI/Theme.hpp"
-#include "UI/ScatterGuide.hpp"
+#include "Nexifly/UI/ScatterGuide.hpp"
 #include "Graphics/GizmoState.hpp"
 
 #include "UI/ImGuiEx/ImGuiExtensions.hpp"

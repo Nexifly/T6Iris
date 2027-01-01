@@ -16,7 +16,7 @@
 #include "Components/CaptureManager.hpp"
 #include "Components/DemoFile.hpp"
 #include "Components/KeyframeSerializer.hpp"
-#include "Components/CurrentSessionDiagnostics.hpp"
+#include "Nexifly/Components/CurrentSessionDiagnostics.hpp"
 #include "Components/UndoHistory.hpp"
 #include "Configuration/Configuration.hpp"
 #include "Configuration/PreferencesConfiguration.hpp"

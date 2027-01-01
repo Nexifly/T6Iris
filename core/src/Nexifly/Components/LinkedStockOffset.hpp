@@ -1,5 +1,5 @@
 #pragma once
-#include "Components/PropAssemblyScene.hpp"
+#include "Nexifly/Components/PropAssemblyScene.hpp"
 
 namespace IWXMVM::Components::LinkedStockOffset
 {

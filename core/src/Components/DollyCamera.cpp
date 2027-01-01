@@ -5,7 +5,7 @@
 #include "Components/Rewinding.hpp"
 #include "Components/Playback.hpp"
 #include "Components/Actors.hpp"
-#include "Components/DollyAimFollow.hpp"
+#include "Nexifly/Components/DollyAimFollow.hpp"
 #include "Components/FrozenSpans.hpp"
 #include "Components/Props.hpp"
 #include "Events.hpp"

@@ -1,6 +1,6 @@
 #pragma once
-#include "Components/RushPinLinks.hpp"
-#include "Components/LinkedStockOffset.hpp"
+#include "Nexifly/Components/RushPinLinks.hpp"
+#include "Nexifly/Components/LinkedStockOffset.hpp"
 #include "Components/Actors.hpp"
 #include "Components/Props.hpp"
 #include "Components/Playback.hpp"

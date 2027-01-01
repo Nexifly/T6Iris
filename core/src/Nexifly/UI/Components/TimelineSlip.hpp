@@ -4,7 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
-#include "Components/ClipRateCurve.hpp"
+#include "Nexifly/Components/ClipRateCurve.hpp"
 
 namespace IWXMVM::UI::TimelineSlip
 {
