@@ -140,10 +140,13 @@ namespace IWXMVM::UI::Layout
         const auto display = ImGui::GetIO().DisplaySize;
         const auto top = UIManager::Get().GetUIComponent(Component::MenuBar)->GetSize().y;
         const auto fontSize = ImGui::GetFontSize();
-        const auto railWidth = GetRailWidth();
         const bool inReplay = IsTimelineShown();
-        const auto layout = LayoutMath::Fit(std::max(display.x - railWidth, 0.0f), std::max(display.y - top, 0.0f),
-                                            fontSize, sizes, inReplay, TimelineGraph::IsOpen());
+        // The same room and picture inset Update uses, so a workspace preview matches the look in use.
+        const auto look = Theme::CurrentPlacement();
+        const auto height = std::max(display.y - top, 0.0f);
+        const auto roomNow = LayoutMath::GetRoom(look, display.x, height, fontSize);
+        const auto layout = LayoutMath::Fit(roomNow.width, roomNow.height, fontSize, sizes, inReplay,
+                                            TimelineGraph::IsOpen());
         // In a demo, the view as the game's frame is shaped (its back buffer, else the window): one too wide gives
         // what's over to the panel beside it, so the picture fills it without bars at the sides. One too tall keeps
         // its height, the picture with bars over and under it: the timeline is as high as it is dragged to (it took
@@ -155,7 +158,7 @@ namespace IWXMVM::UI::Layout
             if (const auto backBuffer = Renderer::GetBackBufferSize(); backBuffer && backBuffer->x > 0 && backBuffer->y > 0)
                 aspect = backBuffer->x / backBuffer->y;
             const auto bar = ImGui::GetFrameHeight() + 20.0f;
-            return LayoutMath::FitPicture(layout, aspect, bar, 0.0f);
+            return LayoutMath::FitPicture(layout, aspect, bar, LayoutMath::Pixels(look.inset, fontSize));
         }
         return layout;
     }

@@ -4,6 +4,8 @@ This branch is the Nexifly 1.5.2 release: upstream T6Iris 1.5.1 (`upstream/t6-ph
 
 Owner-only source lives under `core/src/Nexifly/` and `t6/src/Nexifly/`. Upstream files keep thin includes of those headers. The owner's license texts are in `licenses/`, and the owner's notice is `THIRD-PARTY.txt`.
 
+`core/src/Nexifly/UI/ScoreboardImage.hpp` is unused. Nothing includes it. It was already unused in the 1.4.4 source. `LegacyScoreboardOverlay` still recognizes the scoreboard images that header would write. Leave the file in place.
+
 ## Features and where they live
 
 | Feature | Owner-only files | Integration hooks |

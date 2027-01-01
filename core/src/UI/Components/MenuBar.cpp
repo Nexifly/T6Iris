@@ -9,6 +9,7 @@
 #include "UI/Commands.hpp"
 #include "UI/ImGuiEx/KeyframeableControls.hpp"
 #include "UI/Layout.hpp"
+#include "UI/Theme.hpp"
 #include "UI/TimelineMath.hpp"
 #include "UI/Toasts.hpp"
 #include "Components/Actors.hpp"
@@ -429,7 +430,11 @@ namespace IWXMVM::UI
     void WorkspacePicker::DrawPreview(const SavedLayouts::Profile& profile)
     {
         const auto layout = Layout::MeasureWorkspace(profile.sizes);
-        if (const auto fitted = MeasurePreview(layout, Layout::GetRailWidth()))
+        const auto look = Theme::CurrentPlacement();
+        const auto railWidth = look.railTop
+                                   ? 0.0f
+                                   : Layout::GetRailWidth() + LayoutMath::Pixels(look.inset, ImGui::GetFontSize()) * 2.0f;
+        if (const auto fitted = MeasurePreview(layout, railWidth))
         {
             const auto em = ImGui::GetFontSize();
             const auto origin = ImGui::GetCursorScreenPos();
